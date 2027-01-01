@@ -44,7 +44,34 @@ pub(super) fn draw(frame: &mut Frame, panel: &Panel, theme: &Theme) -> bool {
         None => "This project · saved chats only".to_owned(),
     };
     lines.push(Line::styled(scope, muted));
-    lines.push(Line::default());
+    // Reuse the spacer so a short terminal still has room for the exact
+    // selected message. Never offer a page while checking a previous one.
+    let paging = panel
+        .page
+        .as_ref()
+        .filter(|_| !panel.detail && panel.pending.is_none());
+    let older_results = paging.is_some_and(|page| !page.newer.is_empty());
+    let controls = if let Some(page) = paging {
+        let keys = match (page.older.is_some(), older_results) {
+            (true, true) => "Ctrl+O Older · Ctrl+N Newer",
+            (true, false) => "Ctrl+O Older",
+            _ => "Ctrl+N Newer",
+        };
+        let number = page.newer.len() + 1;
+        let mut label = format!("Page {number} · {keys}");
+        if label.chars().count() > cols {
+            label = format!("{keys} · #{number}");
+        }
+        if label.chars().count() + " · F5 Refresh".chars().count() <= cols {
+            label.push_str(" · F5 Refresh");
+        }
+        label
+    } else if panel.detail || panel.pending.is_some() {
+        String::new()
+    } else {
+        "F5 Refresh".to_owned()
+    };
+    lines.push(Line::styled(controls, accent));
     let mut ready = false;
     let hint;
     if panel.pending.is_some() {
@@ -107,6 +134,8 @@ pub(super) fn draw(frame: &mut Frame, panel: &Panel, theme: &Theme) -> bool {
         } else {
             let note = if panel.status.is_empty() {
                 ""
+            } else if older_results {
+                " · limited results"
             } else {
                 " · recent matches"
             };

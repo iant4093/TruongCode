@@ -263,6 +263,7 @@ impl Default for RetryPolicy {
 pub struct OpenAiCompatProvider {
     tool_history: crate::tool_updates::History,
     socket: Option<responses_socket::Pool>,
+    concise_responses: bool,
     client: Result<reqwest::Client, ProviderError>,
     timeouts: ProviderTimeouts,
     config: OpenAiCompatConfig,
@@ -301,6 +302,7 @@ impl OpenAiCompatProvider {
             };
         Self {
             socket,
+            concise_responses: false,
             tool_history: Default::default(),
             client: http_client(roots),
             timeouts: ProviderTimeouts::default(),
@@ -310,6 +312,13 @@ impl OpenAiCompatProvider {
             cache_workspace: None,
             retry: RetryPolicy::default(),
         }
+    }
+
+    /// Prefer shorter generated answers on supported direct OpenAI Responses
+    /// models. This is independent of reasoning effort and the transport.
+    pub fn with_concise_responses(mut self, enabled: bool) -> Self {
+        self.concise_responses = enabled;
+        self
     }
 
     /// Isolate provider-specific replay data when several catalog entries
@@ -754,7 +763,29 @@ impl OpenAiCompatProvider {
         } else {
             self.endpoint()
         };
-        self.prepare_at(request, fast, url)
+        let (url, protocol, mut body) = self.prepare_at(request, fast, url)?;
+        // Only generation is eligible. Native compaction calls prepare_at
+        // directly and accepts a much smaller set of fields.
+        if self.concise_responses
+            && self.provider_id == "openai"
+            && url == responses_socket::ENDPOINT
+            && self.config.base_url.trim_end_matches('/') == responses_socket::ENDPOINT
+            && !self.model_aliases.contains_key(&request.model_id)
+            && matches!(
+                request.model_id.as_str(),
+                "gpt-6.3-astra"
+                    | "gpt-6.2-sol"
+                    | "gpt-6.1-terra"
+                    | "gpt-6-luna"
+                    | "gpt-6-sol"
+                    | "gpt-5.6"
+                    | "gpt-5.4-mini"
+            )
+            && body.pointer("/text/verbosity").is_none()
+        {
+            body["text"]["verbosity"] = Value::String("low".into());
+        }
+        Ok((url, protocol, body))
     }
 
     fn prepare_at(
@@ -3896,6 +3927,90 @@ mod reasoning_wire_tests {
             ));
         }
         assert_eq!(req.reasoning_effort, Some(ReasoningEffort::Persistent));
+    }
+
+    #[test]
+    fn concise_responses_are_opt_in_and_compose_with_typed_output_and_fast_mode() {
+        let base = super::responses_socket::ENDPOINT;
+        let make = |websocket| {
+            OpenAiCompatProvider::with_responses_transport(
+                OpenAiCompatConfig {
+                    base_url: format!("{base}/"),
+                    api_key: String::new(),
+                },
+                Vec::new(),
+                websocket,
+            )
+            .with_provider_id("openai")
+        };
+        let default = make(false);
+        let http = make(false).with_concise_responses(true);
+        let socket = make(true).with_concise_responses(true);
+        for model in [
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            "gpt-6.1-terra",
+            "gpt-6-luna",
+            "gpt-6-sol",
+            "gpt-5.6",
+            "gpt-5.4-mini",
+        ] {
+            let mut req = request(ReasoningEffort::High);
+            req.model_id = model.into();
+            let fast = model == "gpt-6.3-astra";
+            let (_, _, mut expected) = default.prepare(&req, fast).unwrap();
+            assert!(expected.get("text").is_none());
+            let (_, _, compact) = http.prepare_at(&req, fast, base.into()).unwrap();
+            assert_eq!(compact, expected);
+            expected["text"] = json!({"verbosity":"low"});
+            for provider in [&http, &socket] {
+                let (_, protocol, mut body) = provider.prepare(&req, fast).unwrap();
+                assert_eq!(body, expected);
+                let schema = json!({"type":"object","properties":{},"required":[],"additionalProperties":false});
+                protocol.constrain(&mut body, &schema).unwrap();
+                assert_eq!(
+                    body["text"],
+                    json!({"verbosity":"low", "format":{
+                        "name":"answer","type":"json_schema","strict":true,"schema":schema
+                    }})
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn concise_responses_do_not_change_chat_gateways_aliases_or_unlisted_models() {
+        let base = super::responses_socket::ENDPOINT;
+        for (id, url, model) in [
+            ("openai", "https://api.openai.com/v1", "gpt-6.3-astra"),
+            (
+                "openai",
+                "https://example.org/v1/responses",
+                "gpt-6.3-astra",
+            ),
+            ("other", base, "gpt-6.3-astra"),
+            ("openai", base, "gpt-6.3-astra-chat"),
+            ("openai", base, "openai/gpt-6.3-astra"),
+            ("openai", base, "gpt-5.7"),
+            ("openai", base, "gpt-5.6-image"),
+            ("openai", base, "muse-ember-1.1"),
+        ] {
+            let provider = OpenAiCompatProvider::new(OpenAiCompatConfig {
+                base_url: url.into(),
+                api_key: String::new(),
+            })
+            .with_provider_id(id);
+            let mut req = request(ReasoningEffort::High);
+            req.reasoning_effort = None;
+            req.model_id = model.into();
+            let (_, _, expected) = provider.prepare(&req, false).unwrap();
+            let (_, _, actual) = provider
+                .with_concise_responses(true)
+                .prepare(&req, false)
+                .unwrap();
+            assert_eq!(actual, expected, "{id} {url} {model}");
+            assert!(actual.pointer("/text/verbosity").is_none());
+        }
     }
 
     #[test]

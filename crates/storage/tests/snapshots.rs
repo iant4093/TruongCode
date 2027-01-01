@@ -316,6 +316,86 @@ async fn hidden_git_dir_lives_under_state_root_and_leaves_existing_git_untouched
 }
 
 #[tokio::test]
+async fn independent_snapshots_restore_across_unlike_git_object_formats() {
+    for (project, store, width) in [("sha256", "sha1", 40), ("sha1", "sha256", 64)] {
+        let fixture = fixture().await;
+        let hidden = fixture.manager.git_dir();
+        std::fs::create_dir_all(hidden).unwrap();
+        let empty = fixture.root.path().join("empty-config");
+        std::fs::write(&empty, "").unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let mut command = Command::new("git");
+            for (key, _) in std::env::vars_os() {
+                if key
+                    .to_string_lossy()
+                    .to_ascii_uppercase()
+                    .starts_with("GIT_")
+                {
+                    command.env_remove(key);
+                }
+            }
+            let out = command
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", &empty)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?} {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(
+            &fixture.workspace,
+            &[
+                "init",
+                "--quiet",
+                "--template=",
+                &format!("--object-format={project}"),
+            ],
+        );
+        git(
+            hidden,
+            &[
+                "init",
+                "--bare",
+                "--quiet",
+                "--template=",
+                &format!("--object-format={store}"),
+            ],
+        );
+        let tracked = fixture.write("entry.txt", "staged\n");
+        git(&fixture.workspace, &["add", "--", "entry.txt"]);
+        let metadata = fixture.workspace.join(".git");
+        let before = dir_snapshot(&metadata);
+        let mut records = Vec::new();
+        for text in ["original unstaged\n", "subsequent edit\n"] {
+            fixture.write("entry.txt", text);
+            let record = fixture
+                .manager
+                .snapshot(
+                    fixture.session_id,
+                    Uuid::new_v4(),
+                    std::slice::from_ref(&tracked),
+                )
+                .await
+                .unwrap();
+            assert_eq!(record.git_tree_oid.len(), width);
+            records.push((record.id, text));
+        }
+        fixture.write("entry.txt", "after snapshots\n");
+        for (id, text) in records {
+            fixture.manager.restore(id).await.unwrap();
+            assert_eq!(fixture.read("entry.txt"), text);
+            assert_eq!(dir_snapshot(&metadata), before);
+        }
+        assert!(!hidden.join("objects/info/alternates").exists());
+    }
+}
+
+#[tokio::test]
 async fn multi_file_snapshot_persists_row_and_latest_orders_by_created_at_then_rowid() {
     let fixture = fixture().await;
     fixture.write("a.txt", "a0\n");

@@ -521,6 +521,9 @@ pub const SESSION_TITLE_MAX_CHARS: usize = 120;
 #[derive(PartialEq, Eq, serde::Deserialize)]
 pub struct TitleTarget {
     pub session_id: Uuid,
+    /// Supplied by current desktop builds. Earlier clients reviewed just the ID, workspace and title.
+    #[serde(default)]
+    pub created_at: Option<i64>,
     pub workspace: String,
     pub title: String,
 }
@@ -580,7 +583,12 @@ impl TitleTarget {
         }
         state
             .reviewed_primary(runtime)
-            .filter(|row| row.title == self.title)
+            .filter(|row| {
+                row.title == self.title
+                    && self
+                        .created_at
+                        .is_none_or(|created| row.created_at == created)
+            })
             .ok_or_else(changed)
     }
 }
@@ -1950,6 +1958,8 @@ fn overview_with_custom_agents(runtime: &Runtime, raw: &toml::Table) -> Settings
         overview.anthropic_thinking_updates && !runtime.loaded.config.anthropic_thinking_updates;
     overview.openai_responses_websocket_blocked =
         overview.openai_responses_websocket && !runtime.loaded.config.openai_responses_websocket;
+    overview.openai_concise_responses_blocked =
+        overview.openai_concise_responses && !runtime.loaded.config.openai_concise_responses;
     overview.mcp_app_views_blocked = overview.mcp_app_views && !runtime.loaded.config.mcp_app_views;
     overview.session_control_blocked =
         overview.session_control && !runtime.loaded.config.session_control;

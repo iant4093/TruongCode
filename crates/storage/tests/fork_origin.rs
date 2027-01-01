@@ -98,6 +98,10 @@ fn all_fork_paths_persist_the_original_before_or_through_boundary() {
         let id = fork.session.id;
         assert_eq!(fork.session.parent_id, None);
         assert_eq!(fork.message_ids.len() as u64, copied_messages);
+        assert_eq!(
+            db.has_inherited_history(&fork.session).unwrap(),
+            copied_messages > 0
+        );
         assert!(fork
             .message_ids
             .iter()
@@ -123,6 +127,49 @@ fn all_fork_paths_persist_the_original_before_or_through_boundary() {
     db.apply_rewind(&plan).unwrap();
     assert!(db.load_messages(src.id).unwrap().is_empty());
     assert_eq!(db.workspace_fork_origins(HERE).unwrap(), map);
+}
+
+#[test]
+fn inherited_context_is_bound_to_the_current_root_and_retained_prefix() {
+    let db = SqliteRepository::open_in_memory().unwrap();
+    let (src, _) = source(&db, None);
+    let (worker, _) = source(&db, Some(src.id));
+    assert!(!db.has_inherited_history(&src).unwrap());
+    assert!(!db.has_inherited_history(&worker).unwrap());
+    let fork = db
+        .fork_session_copy(&worker, "independent", None, false)
+        .unwrap();
+    let copy = &fork.session;
+    assert!(db.has_inherited_history(copy).unwrap());
+    let mut stale = copy.clone();
+    stale.parent_id = Some(src.id);
+    assert!(!db.has_inherited_history(&stale).unwrap());
+    stale.parent_id = None;
+    stale.created_at += 1;
+    assert!(!db.has_inherited_history(&stale).unwrap());
+    db.move_session_to_workspace(copy.id, OTHER).unwrap();
+    assert!(!db.has_inherited_history(copy).unwrap());
+    let moved = db.get_session(copy.id).unwrap().unwrap();
+    assert!(db.has_inherited_history(&moved).unwrap());
+    db.delete_workspace_session_tree(src.id, HERE).unwrap();
+    assert!(db.has_inherited_history(&moved).unwrap());
+
+    let new = Message::text(moved.id, Role::User, "independent turn", now_millis());
+    db.append_message(&new).unwrap();
+    assert!(db.has_inherited_history(&moved).unwrap());
+    let plan = db
+        .plan_rewind_to_message(moved.id, fork.message_ids[0])
+        .unwrap();
+    db.apply_rewind(&plan).unwrap();
+    assert!(!db.has_inherited_history(&moved).unwrap());
+    db.append_message(&Message::text(
+        moved.id,
+        Role::User,
+        "start fresh",
+        now_millis(),
+    ))
+    .unwrap();
+    assert!(!db.has_inherited_history(&moved).unwrap());
 }
 
 #[test]

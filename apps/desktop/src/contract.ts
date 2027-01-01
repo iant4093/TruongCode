@@ -2403,6 +2403,7 @@ export function renameSession(title: string, expected?: TitleTarget): Promise<Wo
 
 export interface TitleTarget {
   session_id: string;
+  created_at?: number;
   workspace: string;
   title: string;
 }
@@ -2752,6 +2753,8 @@ export interface SettingsOverview {
   thinking_updates_blocked?: boolean;
   openai_responses_websocket?: boolean;
   openai_responses_websocket_blocked?: boolean;
+  openai_concise_responses?: boolean;
+  openai_concise_responses_blocked?: boolean;
   mcp_app_views?: boolean;
   mcp_app_views_blocked?: boolean;
   /** Global handoff opt-in and project veto. Both are absent on older hosts. */
@@ -3411,7 +3414,7 @@ export function setOpenaiDecisions(enabled: boolean): Promise<SettingsOverview> 
 }
 
 export type LocalFeature = 'anthropic_thinking_titles' | 'anthropic_thinking_updates'
-  | 'openai_responses_websocket' | 'mcp_app_views';
+  | 'openai_responses_websocket' | 'openai_concise_responses' | 'mcp_app_views';
 
 export function setLspNavigation(workspacePath: string, enabled: boolean): Promise<SettingsOverview> {
   return invoke<SettingsOverview>('set_lsp_navigation', { workspacePath, enabled });

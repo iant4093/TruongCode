@@ -5,9 +5,11 @@ import { middleClose, type DismissRow } from '../lib/sessionTabs';
 import { pointFromElement } from '../lib/fieldEdit';
 import { SESSION_MENU_ID } from './SessionMenu';
 import type { SectionRowProps } from './TabSections';
+import { SidebarRename, type useSidebarRename } from './SidebarRename';
 
 export interface SidebarSessionActions {
   handlers: ReadonlyMap<string, SectionRowProps['handle']>;
+  rename: ReturnType<typeof useSidebarRename>;
   openMenu: (id: string, movable: boolean, anchor: HTMLElement, point?: ContextMenuPoint) => void;
   select: (id: string) => void;
   dismiss?: DismissRow;
@@ -15,6 +17,7 @@ export interface SidebarSessionActions {
 
 type Props = SectionRowProps['attributes'] & {
   identity: string;
+  editing?: SidebarSessionActions['rename']['editing'];
   digit?: string;
   shortcut?: string;
   createdAt: number;
@@ -45,13 +48,18 @@ type Props = SectionRowProps['attributes'] & {
 // only when invoked, even after a parent-only update.
 export const SidebarSession = memo(function SidebarSession({
   identity, digit, shortcut, createdAt, actions, id, path, title, detail, child, depth, active, loading, disabled,
-  menuOpen, pinned, movable, muted, unread, running, stopping, mark,
+  menuOpen, pinned, movable, muted, unread, running, stopping, mark, editing,
   'data-moving-pin': dragging, 'data-pin-drop': drop, ...section
 }: Props) {
   function openMenu(anchor: HTMLElement, point?: ContextMenuPoint) {
     const current = actions.current;
     if (current?.handlers.has(identity)) current.openMenu(id, !!movable, anchor, point);
   }
+  if (editing) return (
+    <div className="session-row-wrap" data-session-id={id} data-session-owner={identity} data-project-path={path}>
+      <SidebarRename edit={editing} />
+    </div>
+  );
   return (
     <div
       className={`session-row-wrap${menuOpen ? ' is-menu-open' : ''}`}
@@ -60,6 +68,8 @@ export const SidebarSession = memo(function SidebarSession({
       data-project-path={path}
       data-moving-pin={dragging}
       data-pin-drop={drop}
+      onClickCapture={event => actions.current?.rename.repeat(event)}
+      onDoubleClick={event => actions.current?.rename.repeat(event)}
       onContextMenu={(event) => {
         event.preventDefault();
         event.stopPropagation();
@@ -100,7 +110,10 @@ export const SidebarSession = memo(function SidebarSession({
         onClick={(event) => {
           const current = actions.current;
           const handle = current?.handlers.get(identity);
-          if (current && handle && !handle(event)) current.select(id);
+          if (!current || !handle || handle(event)) return;
+          if (!disabled && !child && !running && !dragging && !menuOpen &&
+              current.rename.start(event, { id, workspace: path, createdAt, label: title })) return;
+          current.select(id);
         }}
         onKeyDown={(event) => {
           const current = actions.current;

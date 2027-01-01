@@ -102,10 +102,11 @@ function plain(event: MouseEvent<HTMLElement>) {
 
 /** Observe the original selection, even if the native session load finishes
  * after the double-click. No second activation or delayed synthetic click. */
-function begin(anchor: HTMLElement, action: TabRenameAction, fromMenu = false) {
+export function beginRename(anchor: HTMLElement, action: TabRenameAction, from: 'tab' | 'menu' | 'recent') {
   const control = new AbortController();
   const options = { capture: true, signal: control.signal };
-  let second = fromMenu;
+  const recent = from === 'recent';
+  let second = from === 'menu';
   let confirmed = false;
   const cancel = () => control.abort();
   const live = () => !control.signal.aborted && anchor.isConnected &&
@@ -116,7 +117,7 @@ function begin(anchor: HTMLElement, action: TabRenameAction, fromMenu = false) {
   };
   window.addEventListener('pointerdown', outside, options);
   window.addEventListener('focusin', (event) => {
-    if (event.target === anchor) return;
+    if (event.target === anchor || (recent && event.target === anchor.querySelector('.session-row'))) return;
     // A single click may normally focus the composer as its chat loads.
     if (!second && event.target instanceof Element && event.target.matches('.composer-input')) return;
     cancel();
@@ -130,7 +131,15 @@ function begin(anchor: HTMLElement, action: TabRenameAction, fromMenu = false) {
   // lone click retains the captured view and listeners on an idle strip.
   const timer = window.setTimeout(cancel, 4_000);
   control.signal.addEventListener('abort', () => window.clearTimeout(timer));
-  const activation = action.activate(() => !second && live() && document.activeElement === anchor);
+  // Recent keeps its native button disabled throughout a load. Only this
+  // wrapper can receive the rest of the original browser double-click.
+  if (recent) {
+    anchor.setAttribute('data-rename-press', '');
+    window.addEventListener('dragstart', cancel, options);
+    window.addEventListener('wheel', cancel, { ...options, passive: true });
+    control.signal.addEventListener('abort', () => anchor.removeAttribute('data-rename-press'));
+  }
+  const activation = action.activate(() => !second && live() && (recent || document.activeElement === anchor));
   return {
     anchor, cancel, signal: control.signal,
     repeat() { second = true; },
@@ -140,7 +149,11 @@ function begin(anchor: HTMLElement, action: TabRenameAction, fromMenu = false) {
       window.clearTimeout(timer);
       try {
         await activation;
-        if (live() && document.activeElement === anchor && !document.querySelector(OVERLAY)) action.rename();
+        // WebKit leaves focus on the document for a clicked native button.
+        const active = document.activeElement;
+        const ownsFocus = active === anchor || (recent &&
+          (active === document.body || active === anchor.querySelector('.session-row')));
+        if (live() && ownsFocus && !document.querySelector(OVERLAY)) action.rename();
       } finally {
         cancel();
       }
@@ -151,13 +164,13 @@ function begin(anchor: HTMLElement, action: TabRenameAction, fromMenu = false) {
 export function renameFromTabMenu(anchor: HTMLElement, action: TabRenameAction) {
   if (!anchor.isConnected || anchor.closest('[hidden], [inert]')) return;
   anchor.focus({ preventScroll: true });
-  void begin(anchor, action, true).open();
+  void beginRename(anchor, action, 'menu').open();
 }
 
 // Keep only the pending gesture in the unmount handler, never the first
 // render's activation and rename callbacks.
-function usePendingRename() {
-  const pending = useRef<ReturnType<typeof begin> | null>(null);
+export function usePendingRename() {
+  const pending = useRef<ReturnType<typeof beginRename> | null>(null);
   useLayoutEffect(() => () => pending.current?.cancel(), []);
   return pending;
 }
@@ -174,7 +187,7 @@ export function useTabRename(prepare: PrepareTabRename | undefined, disabled: bo
     if (!prepare || disabled || event.detail !== 1 || !plain(event)) return false;
     const action = prepare(id);
     if (!action) return false;
-    const attempt = begin(event.currentTarget, action);
+    const attempt = beginRename(event.currentTarget, action, 'tab');
     pending.current = attempt;
     attempt.signal.addEventListener('abort', () => {
       if (pending.current === attempt) pending.current = null;

@@ -858,6 +858,10 @@ pub struct SettingsOverview {
     #[serde(default)]
     pub openai_responses_websocket_blocked: bool,
     #[serde(default)]
+    pub openai_concise_responses: bool,
+    #[serde(default)]
+    pub openai_concise_responses_blocked: bool,
+    #[serde(default)]
     pub mcp_app_views: bool,
     #[serde(default)]
     pub mcp_app_views_blocked: bool,

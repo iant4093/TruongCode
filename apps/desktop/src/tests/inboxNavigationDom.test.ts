@@ -22,6 +22,7 @@ const id = (i: number) => sessions[i].id;
 const initial = snapshot({ sessions, session: sessions[0] });
 const scroll = Element.prototype.scrollIntoView;
 const open = vi.fn();
+const archives = vi.fn();
 let displayed = initial;
 let holder: HTMLDivElement;
 let root: Root;
@@ -49,11 +50,13 @@ beforeEach(() => {
   holder = document.body.appendChild(document.createElement('div'));
   root = createRoot(holder);
   displayed = initial;
+  archives.mockReset().mockResolvedValue({});
   open.mockReset().mockImplementation(async ({ sessionId }) =>
     displayed = { ...initial, session: sessions.find(chat => chat.id === sessionId)! });
   invoke.mockReset().mockImplementation(async (name, args) => {
     switch (name) {
       case 'bootstrap': return displayed;
+      case 'get_session_archives': return archives();
       case 'open_session_anywhere': return open(args);
       case 'get_home_overview': return { workspace_path: initial.workspace_path, projects: [], sessions: [] };
       case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
@@ -107,11 +110,124 @@ it('retains the archived display path without restoring the chat or dropping its
   expect(saveSessionState(parseSessionState({ archived: [id(1)], unread: [id(1)] }))).toBe(true);
   await mount('inbox', true);
   await step('ArrowDown');
-  expect(open).toHaveBeenCalledExactlyOnceWith({ sessionId: id(1) });
+  expect(open).toHaveBeenCalledExactlyOnceWith({
+    sessionId: id(1), expectedWorkspace: initial.workspace_path, expectedCreatedAt: sessions[1].created_at,
+    expectedArchived: 'legacy',
+  });
   expect(row(1)?.dataset.inboxSection).toBe('archived');
   expect(row(1)?.getAttribute('aria-current')).toBe('true');
   expect(loadSessionState()).toMatchObject({ archived: [id(1)], unread: [] });
 });
+
+const archiveWrites = () => invoke.mock.calls.filter(([cmd]) =>
+  ['replay_session_archives', 'set_session_archived', 'load_session', 'send_prompt'].includes(cmd));
+const archiveDrafts = {
+  [draftStorageKey(id(0))]: 'Keep this exact selection',
+  [draftStorageKey(id(1))]: 'Only for the original owner',
+};
+async function mountArchive() {
+  expect(saveSessionState(parseSessionState({ archived: [id(1)], unread: [id(1)] }))).toBe(true);
+  saveDrafts(archiveDrafts);
+  archives.mockResolvedValue({ [id(1)]: true });
+  await mount('inbox', true);
+  archives.mockClear();
+  composer().focus();
+  composer().setSelectionRange(2, 10, 'backward');
+}
+
+it.each(['read', 'legacy', 'draft'])('binds a %s Inbox archive to its displayed owner without restoring', async kind => {
+  if (kind === 'draft') await mountArchive();
+  else {
+    expect(saveSessionState(parseSessionState({ archived: [id(1)] }))).toBe(true);
+    if (kind === 'read') archives.mockResolvedValue({ [id(1)]: true });
+    await mount('inbox', true);
+    await act(async () => holder.querySelector<HTMLElement>('[data-testid="inbox-archived-toggle"]')!.click());
+  }
+  expect(row(1)?.dataset.inboxSection).toBe(kind === 'draft' ? 'drafts' : 'archived');
+  await act(async () => { row(1)!.focus(); row(1)!.click(); });
+  expect(open).toHaveBeenCalledExactlyOnceWith({
+    sessionId: id(1), expectedWorkspace: initial.workspace_path, expectedCreatedAt: sessions[1].created_at,
+    expectedArchived: kind === 'legacy' ? 'legacy' : true,
+  });
+  expect(row(1)?.getAttribute('aria-current')).toBe('true');
+  if (kind === 'draft') {
+    expect(composer().value).toBe(archiveDrafts[draftStorageKey(id(1))]);
+    expect(loadDrafts()).toMatchObject(archiveDrafts);
+  }
+  await act(async () => row(1)!.click());
+  expect(open).toHaveBeenCalledOnce();
+  expect(loadSessionState()).toMatchObject({ archived: [id(1)], unread: [] });
+  expect(archiveWrites()).toEqual([]);
+});
+
+it.each(['removed', 'unarchived', 'failure', 'reused', 'changed response'])(
+  'never applies a saved archived draft to an unreviewed Inbox owner (%s)', async change => {
+    await mountArchive();
+    let release!: (value: unknown) => void;
+    archives.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    if (change === 'reused') open.mockRejectedValueOnce(new Error('The closed chat has moved or changed.'));
+    if (change === 'changed response') {
+      const replacement = { ...sessions[1], created_at: sessions[1].created_at + 12 };
+      open.mockResolvedValueOnce({ ...initial, session: replacement, sessions: [replacement] });
+    }
+    const button = row(1)!;
+    await act(async () => button.click());
+    expect(open).not.toHaveBeenCalled();
+    expect(archives).toHaveBeenCalledOnce();
+    if (change === 'removed') await act(async () => {
+      holder.querySelector<HTMLElement>('[data-testid="inbox-toggle-drafts"]')!.click();
+    });
+    if (change === 'unarchived') expect(saveSessionState(parseSessionState({ unread: [id(1)] }))).toBe(true);
+    await act(async () => release(change === 'failure' ? undefined : { [id(1)]: true }));
+    expect(open).toHaveBeenCalledTimes(change === 'reused' || change === 'changed response' ? 1 : 0);
+    expect(composer().value).toBe(archiveDrafts[draftStorageKey(id(0))]);
+    expect(loadDrafts()).toMatchObject(archiveDrafts);
+    expect(loadSessionState().unread).toEqual([id(1)]);
+    expect(archiveWrites()).toEqual([]);
+  },
+);
+
+it('checks both native archive state and history owner before displaying an archived unseen chat', async () => {
+  await mountArchive();
+  await step('ArrowUp');
+  expect(archives).toHaveBeenCalled();
+  expect(open).toHaveBeenCalledExactlyOnceWith({
+    sessionId: id(1), expectedWorkspace: initial.workspace_path, expectedCreatedAt: sessions[1].created_at,
+    expectedArchived: true,
+  });
+  expect(composer().value).toBe(archiveDrafts[draftStorageKey(id(1))]);
+  expect(loadSessionState()).toMatchObject({ archived: [id(1)], unread: [] });
+  expect(archiveWrites()).toEqual([]);
+});
+
+it.each(['failure', 'missing', 'false', 'changed', 'read', 'rejected', 'replacement'])(
+  'keeps the prior draft, selection and ownership when archived unseen navigation is refused (%s)', async scenario => {
+    await mountArchive();
+    let release!: (reply: unknown) => void;
+    archives.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    if (scenario === 'rejected') open.mockRejectedValueOnce(new Error('The closed chat has moved or changed.'));
+    if (scenario === 'replacement') {
+      const next = { ...sessions[1], created_at: sessions[1].created_at + 1 };
+      open.mockResolvedValueOnce({ ...initial, sessions: [next], session: next,
+        messages: [userMessage('wrong', 'Replacement text', NOW, next.id)] });
+    }
+    await step('ArrowDown');
+    expect(archives).toHaveBeenCalledOnce();
+    expect(open).not.toHaveBeenCalled();
+    if (scenario === 'changed') expect(saveSessionState(parseSessionState({ unread: [id(1)] }))).toBe(true);
+    if (scenario === 'read') expect(saveSessionState(parseSessionState({ archived: [id(1)] }))).toBe(true);
+    await act(async () => release(scenario === 'failure' ? Promise.reject(new Error('Private lookup')) :
+      scenario === 'missing' ? undefined : { [id(1)]: scenario !== 'false' }));
+    expect(open).toHaveBeenCalledTimes(['rejected', 'replacement'].includes(scenario) ? 1 : 0);
+    expect(document.activeElement).toBe(composer());
+    expect(composer().value).toBe(archiveDrafts[draftStorageKey(id(0))]);
+    expect([composer().selectionStart, composer().selectionEnd, composer().selectionDirection]).toEqual([2, 10, 'backward']);
+    expect(loadSessionState().unread).toEqual(scenario === 'read' ? [] : [id(1)]);
+    expect(loadDrafts()).toMatchObject(archiveDrafts);
+    expect(holder.textContent).not.toMatch(/Private lookup|Replacement text/);
+    expect(archiveWrites()).toEqual([]);
+  },
+);
 
 it.each(['rejected', 'replaced', 'other display', 'ambiguous'])(
   'keeps local drafts and unread marks after a stale unseen selection (%s)', async scenario => {

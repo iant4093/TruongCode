@@ -515,6 +515,7 @@ async fn remote_new_is_bound_to_the_reviewed_project_and_never_starts_from_a_wor
         );
     }
     let expected = crate::app::TitleTarget {
+        created_at: None,
         session_id: child,
         workspace: workspace_key(&other),
         title: "Review".into(),
@@ -538,6 +539,7 @@ async fn remote_rename_preserves_a_newer_persisted_title_and_refreshes_it_on_the
     let (app, _) = start_runtime(&fixture).await;
     let original = app.new_session().await.unwrap().session;
     let reviewed = |title: &str| crate::app::TitleTarget {
+        created_at: None,
         session_id: original.id,
         workspace: workspace_key(&fixture.workspace),
         title: title.into(),
@@ -590,6 +592,7 @@ async fn remote_new_can_leave_a_reviewed_turn_running_while_rename_requires_idle
     wait_for_turn_requests(&provider, 1, EVENT_TIMEOUT).await;
     let running = action(&app).await;
     let reviewed = crate::app::TitleTarget {
+        created_at: None,
         session_id: original.id,
         workspace: running.chat.workspace.clone(),
         title: original.title,
@@ -638,6 +641,7 @@ async fn reviewed_title_requests_and_renames_reject_archived_or_rerouted_chats()
     wait_for_turn_finished(&sink, sent.session_id, EVENT_TIMEOUT).await;
     wait_until_idle(&app, EVENT_TIMEOUT).await;
     let reviewed = || crate::app::TitleTarget {
+        created_at: Some(row.created_at),
         session_id: row.id,
         workspace: workspace.clone(),
         title: title.to_owned(),
@@ -696,6 +700,7 @@ async fn title_preview_rejects_unseen_parts_and_background_reports_before_contac
     let title = "Original local title";
     let workspace = app.rename_session(title).await.unwrap().workspace_path;
     let reviewed = || crate::app::TitleTarget {
+        created_at: None,
         session_id: id,
         workspace: workspace.clone(),
         title: title.into(),
@@ -754,6 +759,7 @@ async fn title_preview_discards_a_late_response_when_the_same_session_is_archive
     let host = Arc::clone(&app);
     let pending = tokio::spawn(async move {
         host.generate_title(crate::app::TitleTarget {
+            created_at: None,
             session_id: id,
             workspace,
             title: title.into(),
@@ -776,4 +782,65 @@ async fn title_preview_discards_a_late_response_when_the_same_session_is_archive
     assert!(pending.await.unwrap().is_err());
     assert_eq!(repo.get_session(id).unwrap().unwrap().title, title);
     app.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reviewed_title_ipc_rejects_a_reused_id_even_when_workspace_and_title_match() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (app, _) = start_runtime(&fixture).await;
+    let shell = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    shell.manage(Arc::clone(&app));
+    let window = WebviewWindowBuilder::new(&shell, "main", Default::default())
+        .build()
+        .unwrap();
+    let chat = app.new_session().await.unwrap().session;
+    let repo =
+        opencode_storage::repository::SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    let mut target = json!({
+        "session_id": chat.id, "created_at": chat.created_at + 1,
+        "workspace": workspace_key(&fixture.workspace), "title": chat.title,
+    });
+    for (command, args) in [
+        ("generate_title", json!({"target":target})),
+        (
+            "rename_session",
+            json!({"expected":target,"title":"Unreviewed title"}),
+        ),
+    ] {
+        assert_eq!(
+            invoke_ipc(&window, command, args).unwrap_err(),
+            "The chat changed. Request a new title suggestion."
+        );
+        assert_eq!(
+            repo.get_session(chat.id).unwrap().unwrap().title,
+            chat.title
+        );
+    }
+    target["created_at"] = json!(chat.created_at);
+    let rename = |expected, title: &str| {
+        invoke_ipc(
+            &window,
+            "rename_session",
+            json!({"expected":expected, "title":title}),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        rename(target.clone(), "Reviewed title")["session"]["title"],
+        "Reviewed title"
+    );
+    let earlier =
+        json!({"session_id":chat.id,"workspace":target["workspace"],"title":"Reviewed title"});
+    assert_eq!(
+        rename(earlier, "Older client")["session"]["title"],
+        "Older client"
+    );
+    assert_eq!(
+        repo.get_session(chat.id).unwrap().unwrap().title,
+        "Older client"
+    );
+    assert_eq!(provider.request_count(), 0);
 }

@@ -11545,6 +11545,288 @@ max_output=2048
 }
 
 #[test]
+fn saved_search_limit_stays_visible_after_private_titles_in_both_layouts() {
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let (mut cmd, oldest) =
+            Pty::session_fixture(dir, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let workspace = db.get_session(oldest).unwrap().unwrap().workspace_path;
+        let make = |title: &str| {
+            db.create_session(&NewSession::new(&workspace, "fixture").with_title(title))
+                .unwrap()
+        };
+        let edge = make("Visible boundary");
+        for _ in 0..497 {
+            make("Unrelated");
+        }
+        let private = make("Notes /private/path");
+        let owner = make("Search owner");
+        for (row, text) in [
+            (&edge, "harbor allowed"),
+            (&private, "harbor hidden"),
+            (&owner, "SEARCH_READY"),
+        ] {
+            db.append_message(&Message::text(
+                row.id,
+                Role::Assistant,
+                text,
+                row.created_at,
+            ))
+            .unwrap();
+        }
+        rusqlite::Connection::open(database_path(&paths))
+            .unwrap()
+            .execute(
+                "UPDATE sessions SET updated_at=?1",
+                [opencode_core::now_millis()],
+            )
+            .unwrap();
+        let before = db.list_sessions().unwrap();
+        assert_eq!(before.len(), 501);
+        assert_eq!(before[500].id, oldest);
+        cmd.args(["-s", &owner.id.to_string()]);
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["SEARCH_READY"]);
+        term.send(if mode == "mini" { b"\x12" } else { b"\x0c" });
+        screen.wait(&mut term, &["sessions · newest first", "501 sessions"]);
+        term.send(b"\x07");
+        screen.wait(&mut term, &["Find in saved messages", "Enter Search"]);
+        term.send(b"harbor");
+        screen.wait(&mut term, &["harbor▏"]);
+        term.send(b"\r");
+        screen.check(
+            &mut term,
+            &["harbor allowed", "1 of 1 · recent matches"],
+            &["harbor hidden"],
+        );
+        term.send(b"\x15RECENT");
+        screen.check(&mut term, &["RECENT▏", "Enter Search"], &["harbor allowed"]);
+        term.send(b"\r");
+        screen.wait(&mut term, &["No matches within the search limit."]);
+        term.send(b"\x1b");
+        screen.wait(&mut term, &["sessions · newest first"]);
+        term.send(b"\x1b");
+        screen.check(&mut term, &["SEARCH_READY"], &["sessions · newest first"]);
+        term.shutdown();
+        let capture = String::from_utf8_lossy(&term.bytes);
+        assert!(!capture.contains("harbor hidden") && !capture.contains("RECENT_REPLY"));
+        assert!(!Pty::primary(&term.bytes).contains("harbor"));
+        assert_eq!(db.list_sessions().unwrap(), before);
+    }
+}
+
+#[test]
+fn saved_search_pages_require_visible_steps_across_empty_chats_in_both_layouts() {
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let (mut cmd, oldest) =
+            Pty::session_fixture(dir, "http://127.0.0.1:1", &[mode], None, None, None, None);
+        let paths =
+            ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let workspace = db.get_session(oldest).unwrap().unwrap().workspace_path;
+        let make = |title: &str| {
+            db.create_session(&NewSession::new(&workspace, "fixture").with_title(title))
+                .unwrap()
+        };
+        // Three whole windows precede the only match. Private titles consume
+        // positions without making any of their messages searchable.
+        for _ in 0..1499 {
+            make("Notes /private/path");
+        }
+        let owner = make("Search owner");
+        db.append_message(&Message::text(
+            owner.id,
+            Role::Assistant,
+            "SEARCH_READY",
+            owner.created_at,
+        ))
+        .unwrap();
+        rusqlite::Connection::open(database_path(&paths))
+            .unwrap()
+            .execute(
+                "UPDATE sessions SET updated_at=?1",
+                [opencode_core::now_millis()],
+            )
+            .unwrap();
+        let before = db.list_sessions().unwrap();
+        assert_eq!(before.len(), 1501);
+        assert_eq!(before[1500].id, oldest);
+        cmd.args(["-s", &owner.id.to_string()]);
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["SEARCH_READY"]);
+        term.send(if mode == "mini" { b"\x12" } else { b"\x0c" });
+        screen.wait(&mut term, &["sessions · newest first"]);
+        term.send(b"\x07");
+        screen.wait(&mut term, &["Find in saved messages", "Enter Search"]);
+        term.send(b"RECENT");
+        screen.wait(&mut term, &["RECENT▏"]);
+        term.send(b"\r");
+        let empty = "No matches within the search limit.";
+        screen.check(
+            &mut term,
+            &[empty, "Page 1", "Ctrl+O Older"],
+            &["Ctrl+N Newer", "RECENT_REPLY"],
+        );
+        // Buffered keys cannot skip an empty middle page or visit an unseen result.
+        term.send(b"\x0f\x0f");
+        screen.check(
+            &mut term,
+            &[empty, "Page 2", "Ctrl+O Older", "Ctrl+N Newer"],
+            &["RECENT_REPLY"],
+        );
+        term.send(b"\x0f");
+        for turn in 0..2 {
+            screen.check(
+                &mut term,
+                &[empty, "Page 3", "Ctrl+O Older", "Ctrl+N Newer"],
+                &["RECENT_REPLY"],
+            );
+            term.send(b"\x0f\r");
+            screen.check(
+                &mut term,
+                &["RECENT_REPLY", "Page 4", "Ctrl+N Newer", "Enter Visit"],
+                &["Ctrl+O Older", empty],
+            );
+            if turn == 0 {
+                term.send(b"\x0e");
+            }
+        }
+        term.send(b"\r");
+        screen.check(
+            &mut term,
+            &["RECENT_REPLY"],
+            &["Find in saved messages", "Ctrl+N Newer", "SEARCH_READY"],
+        );
+        term.shutdown();
+        let primary = Pty::primary(&term.bytes);
+        for marker in [
+            "RECENT",
+            "Ctrl+O Older",
+            "Ctrl+N Newer",
+            "Find in saved messages",
+        ] {
+            assert!(!primary.contains(marker), "{primary}");
+        }
+        assert_eq!(db.list_sessions().unwrap(), before);
+    }
+}
+
+#[test]
+fn saved_search_dense_hits_resume_across_and_inside_chats_in_both_layouts() {
+    for mode in ["tui", "mini"] {
+        for split in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path();
+            let (mut cmd, oldest) =
+                Pty::session_fixture(dir, "http://127.0.0.1:1", &[mode], None, None, None, None);
+            let paths =
+                ConfigPaths::from_roots(dir.join("config"), dir.join("data"), dir.join("project"));
+            let db = SqliteRepository::open(database_path(&paths)).unwrap();
+            let workspace = db.get_session(oldest).unwrap().unwrap().workspace_path;
+            let make = |title: &str| {
+                db.create_session(&NewSession::new(&workspace, "fixture").with_title(title))
+                    .unwrap()
+                    .id
+            };
+            let add = |id, text: &str| {
+                db.append_message(&Message::text(
+                    id,
+                    Role::Assistant,
+                    text,
+                    opencode_core::now_millis(),
+                ))
+                .unwrap();
+            };
+            // Eight chats with six hits stop exactly at 48. Nine with
+            // five leave room for just the three newest hits in the last chat.
+            for n in 0..if split { 5 } else { 2 } {
+                add(oldest, &format!("Aster tail {n}"));
+            }
+            add(make("Notes /private/path"), "Aster hidden");
+            let (chats, hits) = if split { (9, 5) } else { (8, 6) };
+            for i in 0..chats {
+                let id = make("Other notes");
+                for n in 0..hits {
+                    add(id, &format!("Aster group {i} item {n}"));
+                }
+            }
+            let owner = make("Search owner");
+            add(owner, "SEARCH_READY");
+            rusqlite::Connection::open(database_path(&paths))
+                .unwrap()
+                .execute(
+                    "UPDATE sessions SET updated_at=?1",
+                    [opencode_core::now_millis()],
+                )
+                .unwrap();
+            let before = db.list_sessions().unwrap();
+            cmd.args(["-s", &owner.to_string()]);
+            let mut term = Pty::attach(cmd, false);
+            let mut screen = WorkbenchScreen::new();
+            screen.wait(&mut term, &["SEARCH_READY"]);
+            term.send(if mode == "mini" { b"\x12" } else { b"\x0c" });
+            screen.wait(&mut term, &["sessions · newest first"]);
+            term.send(b"\x07");
+            screen.wait(&mut term, &["Find in saved messages", "Enter Search"]);
+            term.send(b"Aster");
+            screen.wait(&mut term, &["Aster▏"]);
+            term.send(b"\r");
+            for turn in 0..2 {
+                screen.check(
+                    &mut term,
+                    &["Page 1", "1 of 48", "Ctrl+O Older", "Aster group"],
+                    &["Ctrl+N Newer", "Aster tail 1"],
+                );
+                term.send(b"\x1b[F");
+                let edge = if split {
+                    "Aster tail 2"
+                } else {
+                    "Aster group 0 item 0"
+                };
+                screen.check(
+                    &mut term,
+                    &["48 of 48", edge],
+                    &["Aster tail 1", "Aster tail 0"],
+                );
+                term.send(b"\x0f\r");
+                screen.check(
+                    &mut term,
+                    &[
+                        "Page 2",
+                        "Ctrl+N Newer",
+                        "1 of 2",
+                        "Aster tail 1",
+                        "Aster tail 0",
+                    ],
+                    &["Ctrl+O Older", "Aster tail 2", "Aster group"],
+                );
+                if turn == 0 {
+                    term.send(b"\x0e");
+                }
+            }
+            term.send(b"\r");
+            screen.check(
+                &mut term,
+                &["Aster tail 1", "RECENT_REPLY"],
+                &["Find in saved messages", "SEARCH_READY"],
+            );
+            term.shutdown();
+            assert!(!Pty::primary(&term.bytes).contains("Aster"));
+            assert!(!String::from_utf8_lossy(&term.bytes).contains("Aster hidden"));
+            assert_eq!(db.list_sessions().unwrap(), before);
+        }
+    }
+}
+
+#[test]
 fn saved_message_search_is_explicit_and_never_prints_other_chats_to_scrollback() {
     for mini in [true, false] {
         let root = tempfile::tempdir().unwrap();

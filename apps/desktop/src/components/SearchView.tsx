@@ -149,7 +149,7 @@ export function SearchView({
   /** T31: pending-delete ids — always omitted until the undo window settles. */
   pendingDeletedIds?: readonly string[];
   canActivate?: (row: HomeSession) => boolean;
-  onOpenSession: (row: HomeSession, current: () => boolean) => void;
+  onOpenSession: (row: HomeSession, current: () => boolean, archived?: true) => void;
   onOpenMatch?: (target: SearchTarget, current: () => boolean) => void;
   onBackground?: BackgroundOpen;
   /** Restore an archived session from a "Show archived" result row. */
@@ -175,6 +175,9 @@ export function SearchView({
   const unavailable = workspace !== '' && !options.has(workspace);
   const [showArchived, setShowArchived] = useState(false);
   const [showHidden, setShowHidden] = useState(false);
+  // Empty searches and legacy arrays filter locally, without a new search
+  // sequence. Toggling back must not revive an earlier activation.
+  const visibilityRevision = useRef(0);
   const [now] = useState(() => Date.now());
   const [search, setSearch] = useState<SearchState>({ status: 'idle' });
   const [retryNonce, setRetryNonce] = useState(0);
@@ -474,12 +477,17 @@ export function SearchView({
   }
   function choose(row: HomeSession | SessionSearchHit, snippet = 0) {
     const sequence = searchSeq.current;
-    const current = () => searchSeq.current === sequence && currentRow(row);
+    const visibility = visibilityRevision.current;
+    const current = () => searchSeq.current === sequence && visibilityRevision.current === visibility && currentRow(row);
     if (row === reference && historyOverview && onPickReference) {
       onPickReference(row, historyOverview, current);
       return;
     }
-    const target = onOpenMatch && 'match_count' in row && !hiddenSet.has(row.id) && !archivedSet.has(row.id) &&
+    if (archivedSet.has(row.id)) {
+      if (showArchived) onOpenSession(row, current, true);
+      return;
+    }
+    const target = onOpenMatch && 'match_count' in row && !hiddenSet.has(row.id) &&
       searchTarget(row, trimmed, snippet);
     if (!target || !onOpenMatch) {
       onOpenSession(row, current);
@@ -593,7 +601,7 @@ export function SearchView({
         className="search-archived-toggle"
         aria-pressed={showArchived}
         title="Include archived sessions"
-        onClick={() => setShowArchived((current) => !current)}
+        onClick={() => { visibilityRevision.current += 1; setShowArchived((current) => !current); }}
       >
         <Archive size={12} aria-hidden="true" />
         <span>Show archived</span>
@@ -604,7 +612,7 @@ export function SearchView({
         className="search-archived-toggle search-hidden-toggle"
         aria-pressed={showHidden}
         title="Include hidden sessions"
-        onClick={() => setShowHidden((current) => !current)}
+        onClick={() => { visibilityRevision.current += 1; setShowHidden((current) => !current); }}
       >
         <Eye size={12} aria-hidden="true" />
         <span>Show hidden</span>

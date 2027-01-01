@@ -231,6 +231,9 @@ pub struct Config {
     /// Reuse direct OpenAI Responses connections over WebSocket. Only a
     /// trusted global opt-in enables this, and the project may disable it.
     pub openai_responses_websocket: bool,
+    /// Request lower text verbosity on supported direct OpenAI models.
+    /// Requires global opt-in and honors project vetoes.
+    pub openai_concise_responses: bool,
     /// Optional user-selected limits for provider generation, never set by a workspace.
     pub provider_timeouts: ProviderTimeoutSettings,
     /// Let the desktop offer read-only MCP App views on explicit user action.
@@ -316,6 +319,7 @@ impl Default for Config {
             anthropic_thinking_titles: false,
             anthropic_thinking_updates: false,
             openai_responses_websocket: false,
+            openai_concise_responses: false,
             provider_timeouts: ProviderTimeoutSettings::default(),
             mcp_app_views: false,
             subagent_depth: 1,
@@ -552,6 +556,7 @@ struct RawConfig {
     anthropic_thinking_titles: Option<toml::Value>,
     anthropic_thinking_updates: Option<toml::Value>,
     openai_responses_websocket: Option<toml::Value>,
+    openai_concise_responses: Option<toml::Value>,
     mcp_app_views: Option<toml::Value>,
     experimental: Option<toml::Value>,
     session_control: Option<toml::Value>,
@@ -701,6 +706,7 @@ struct ConfigLayer {
     anthropic_thinking_titles: Option<bool>,
     anthropic_thinking_updates: Option<bool>,
     openai_responses_websocket: Option<bool>,
+    openai_concise_responses: Option<bool>,
     mcp_app_views: Option<bool>,
     subagent_depth: Option<u8>,
     session_control: Option<bool>,
@@ -744,6 +750,7 @@ fn load_layer(
             anthropic_thinking_titles: None,
             anthropic_thinking_updates: None,
             openai_responses_websocket: None,
+            openai_concise_responses: None,
             mcp_app_views: None,
             subagent_depth: None,
             session_control: None,
@@ -943,6 +950,9 @@ fn parse_layer(
             .map(|v| v.as_bool() == Some(true)),
         openai_responses_websocket: raw
             .openai_responses_websocket
+            .map(|v| v.as_bool() == Some(true)),
+        openai_concise_responses: raw
+            .openai_concise_responses
             .map(|v| v.as_bool() == Some(true)),
         mcp_app_views: raw.mcp_app_views.map(|v| v.as_bool() == Some(true)),
         subagent_depth: raw
@@ -1203,6 +1213,8 @@ fn merge_layers(
             && project.anthropic_thinking_updates != Some(false),
         openai_responses_websocket: global.openai_responses_websocket == Some(true)
             && project.openai_responses_websocket != Some(false),
+        openai_concise_responses: global.openai_concise_responses == Some(true)
+            && project.openai_concise_responses != Some(false),
         mcp_app_views: global.mcp_app_views == Some(true) && project.mcp_app_views != Some(false),
         subagent_depth: global
             .subagent_depth

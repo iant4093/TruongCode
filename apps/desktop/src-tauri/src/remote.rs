@@ -1007,6 +1007,7 @@ fn displayed_title(snapshot: &Value) -> Result<TitleTarget, ApiError> {
         return Err(stale());
     }
     Ok(TitleTarget {
+        created_at: None,
         workspace: owner.workspace,
         session_id: owner.session_id.ok_or_else(stale)?,
         title: snapshot["session"]["title"]

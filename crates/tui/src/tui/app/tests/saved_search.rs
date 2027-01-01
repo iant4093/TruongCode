@@ -665,3 +665,751 @@ async fn windows_home_paths_are_private_in_saved_titles_and_excerpts_on_every_pl
     assert!(paint(&mut host).contains("No matching visible text"));
     assert!(provider.turn_requests().is_empty());
 }
+
+#[tokio::test]
+async fn saved_search_limit_counts_active_roots_before_visibility_filters() {
+    let provider = MockAnthropic::start().await;
+    for (count, hidden) in [(499, false), (500, false), (501, false), (501, true)] {
+        let fixture = TuiFixture::new(&provider.base_url);
+        let seed = test_host(&fixture).await;
+        let repo = seed.runtime.repository.clone();
+        let oldest = seed.session_id;
+        add(&seed, oldest, Role::Assistant, "boundary oldest");
+        let edge = saved_session(&seed, "Edge", None);
+        add(&seed, edge.id, Role::Assistant, "boundary visible");
+
+        let peer = if hidden {
+            let private = saved_session(&seed, "Path /private/example", None);
+            let denied = saved_session(&seed, "Denied", None);
+            let peer = test_host(&fixture).await;
+            for id in [private.id, denied.id, peer.session_id] {
+                add(&seed, id, Role::Assistant, "excluded answer");
+            }
+            fixture.write_global_config(&format!(
+                "[permissions.read]\n'history://{}'='deny'\n",
+                denied.id
+            ));
+            Some(peer)
+        } else {
+            None
+        };
+        let mut host = test_host(&fixture).await;
+        if let Some(peer) = peer {
+            host.live_tabs.insert(peer.session_id, Box::new(peer));
+        }
+        for _ in repo.list_sessions().unwrap().len()..count {
+            saved_session(&host, "Unrelated", None);
+        }
+        let worker = saved_session(&host, "Worker", Some(edge.id));
+        let other = repo
+            .create_session(&NewSession::new("elsewhere", "test-model"))
+            .unwrap();
+        for id in [worker.id, other.id] {
+            add(&host, id, Role::User, "excluded answer");
+        }
+        for _ in 0..201 {
+            let archive = saved_session(&host, "Archived", None);
+            repo.set_session_archived(archive.id, true).unwrap();
+        }
+        // Ties make rowid the only ordering key, including the archive-only prefix.
+        rusqlite::Connection::open(&host.runtime.db_path)
+            .unwrap()
+            .execute(
+                "UPDATE sessions SET updated_at=?1",
+                [opencode_core::now_millis()],
+            )
+            .unwrap();
+        let before = repo.list_sessions().unwrap();
+        begin(&mut host, "boundary").await;
+        submit(&mut host).await;
+        let screen = paint(&mut host);
+        let ids: Vec<_> = host
+            .state
+            .saved_search
+            .as_ref()
+            .unwrap()
+            .hits
+            .iter()
+            .map(|hit| hit.owner.id)
+            .collect();
+        if count > 500 {
+            assert_eq!(ids, [edge.id]);
+            assert!(screen.contains("1 of 1 · recent matches"), "{screen}");
+        } else {
+            assert_eq!(ids, [edge.id, oldest]);
+            assert!(
+                screen.contains("1 of 2") && !screen.contains("recent matches"),
+                "{screen}"
+            );
+        }
+
+        ctrl(&mut host, 'u').await;
+        host.state.handle_paste("excluded");
+        paint(&mut host);
+        submit(&mut host).await;
+        let screen = paint(&mut host);
+        let expected = if count > 500 {
+            "No matches within the search limit."
+        } else {
+            "No matching visible text in this project."
+        };
+        assert!(
+            screen.contains(expected) && !screen.contains("excluded answer"),
+            "{screen}"
+        );
+        assert_eq!(repo.list_sessions().unwrap(), before);
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn saved_search_limit_marks_hits_trimmed_in_the_final_chat() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let seed = test_host(&fixture).await;
+    // Five hits per chat stays below the per-chat cap. Only the final
+    // chat overflows the combined 48-hit result window.
+    for index in 0..10 {
+        let id = if index == 0 {
+            seed.session_id
+        } else {
+            saved_session(&seed, "More", None).id
+        };
+        for n in 0..5 {
+            add(
+                &seed,
+                id,
+                Role::Assistant,
+                &format!("harbor {index} line {n}"),
+            );
+        }
+    }
+    let mut host = test_host(&fixture).await;
+    begin(&mut host, "harbor").await;
+    submit(&mut host).await;
+    let screen = paint(&mut host);
+    assert!(screen.contains("1 of 48 · recent matches"), "{screen}");
+}
+
+async fn change_saved_page(host: &mut Host, key: char) -> String {
+    ctrl(host, key).await;
+    let reply = receive(host).await;
+    let pending = paint(host);
+    assert!(pending.contains("Searching saved text") && !pending.contains("Ctrl+O Older"));
+    host_key_plain(host, KeyCode::Enter).await;
+    ctrl(host, 'o').await;
+    host.handle_background(reply).await;
+    // No queued key may open a chat or chain another page before the new frame.
+    host_key_plain(host, KeyCode::Enter).await;
+    ctrl(host, 'n').await;
+    let panel = host.state.saved_search.as_ref().unwrap();
+    assert!(!panel.painted && panel.pending.is_none());
+    paint(host)
+}
+
+#[tokio::test]
+async fn saved_search_windows_walk_ties_both_ways_without_reading_excluded_messages() {
+    use crossterm::event::KeyEventKind;
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let seed = test_host(&fixture).await;
+    let oldest = seed.session_id;
+    let target = add(&seed, oldest, Role::Assistant, "quartz solstice oldest");
+    let mut hidden = Vec::new();
+    for rank in (2..=1002).rev() {
+        let title = if rank == 1002 {
+            "Path /private/project"
+        } else {
+            "Notes"
+        };
+        let row = saved_session(&seed, title, None);
+        match rank {
+            500 | 501 | 1000 => {
+                add(
+                    &seed,
+                    row.id,
+                    Role::Assistant,
+                    &format!("quartz rank {rank}"),
+                );
+            }
+            1001 | 1002 => {
+                if rank == 1001 {
+                    fixture.write_global_config(&format!(
+                        "[permissions.read]\n'history://{}'='deny'\n",
+                        row.id
+                    ));
+                }
+                hidden.push(row.id);
+            }
+            _ => {}
+        }
+    }
+    let mut host = test_host(&fixture).await;
+    let source = host.session_id;
+    let repo = host.runtime.repository.clone();
+    hidden.push(saved_session(&host, "Worker", Some(oldest)).id);
+    let archived = saved_session(&host, "Archived", None);
+    repo.set_session_archived(archived.id, true).unwrap();
+    hidden.push(archived.id);
+    let sql = rusqlite::Connection::open(&host.runtime.db_path).unwrap();
+    for id in hidden {
+        let msg = add(&host, id, Role::Assistant, "quartz hidden");
+        // The text reader must skip these chats completely. Reading even
+        // one of these synthetic timestamps would cause a conversion error.
+        assert_eq!(
+            sql.execute(
+                "UPDATE messages SET created_at='unreadable' WHERE id=?1",
+                [msg.id.to_string()]
+            )
+            .unwrap(),
+            1
+        );
+    }
+    sql.execute(
+        "UPDATE sessions SET updated_at=?1",
+        [opencode_core::now_millis()],
+    )
+    .unwrap();
+    drop(sql);
+    let before = repo.list_sessions().unwrap();
+    host.state.composer.set_text("preserve unsent work");
+    begin(&mut host, "quartz").await;
+    ctrl(&mut host, 'o').await;
+    assert!(host.state.saved_search.as_ref().unwrap().pending.is_none());
+    submit(&mut host).await;
+    ctrl(&mut host, 'o').await;
+    let first = paint(&mut host);
+    assert!(
+        first.contains("quartz rank 500")
+            && first.contains("Ctrl+O Older")
+            && !first.contains("Ctrl+N Newer")
+            && !first.contains("quartz rank 501"),
+        "{first}"
+    );
+    for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+        let key = KeyEvent::new_with_kind(KeyCode::Char('o'), KeyModifiers::CONTROL, kind);
+        assert!(host.state.handle_key(key, Instant::now()).is_empty());
+    }
+    ctrl(&mut host, 'n').await;
+    let middle = change_saved_page(&mut host, 'o').await;
+    assert!(
+        middle.contains("Ctrl+O Older · Ctrl+N Newer")
+            && middle.contains("quartz rank 501")
+            && middle.contains("quartz rank 1000")
+            && !middle.contains("rank 500")
+            && !middle.contains("solstice"),
+        "{middle}"
+    );
+    assert!(change_saved_page(&mut host, 'n')
+        .await
+        .contains("quartz rank 500"));
+    ctrl(&mut host, 'u').await;
+    host.state.handle_paste("solstice");
+    paint(&mut host);
+    submit(&mut host).await;
+    let first = paint(&mut host);
+    assert!(
+        first.contains("No matches within the search limit.") && first.contains("Ctrl+O Older")
+    );
+    let empty = change_saved_page(&mut host, 'o').await;
+    assert!(
+        empty.contains("No matches within the search limit.")
+            && empty.contains("Ctrl+O Older · Ctrl+N Newer")
+    );
+    let last = change_saved_page(&mut host, 'o').await;
+    assert!(
+        last.contains("quartz solstice oldest")
+            && last.contains("Ctrl+N Newer")
+            && !last.contains("Ctrl+O Older"),
+        "{last}"
+    );
+    ctrl(&mut host, 'o').await;
+    assert_eq!(host.session_id, source);
+    assert_eq!(host.state.composer.text(), "preserve unsent work");
+    submit(&mut host).await;
+    assert_eq!(host.session_id, oldest);
+    let index = host.state.navigation_cursor.unwrap();
+    assert!(
+        matches!(host.state.transcript[index], TranscriptEntry::Assistant { message_id, .. }
+        if message_id == target.id)
+    );
+    assert_eq!(repo.list_sessions().unwrap(), before);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn saved_search_windows_reject_stale_boundaries_owners_and_access_before_scanning() {
+    use opencode_core::permission::{
+        PermissionAction, PermissionEffect, PermissionRule, PermissionScope,
+    };
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let seed = test_host(&fixture).await;
+    let target = seed.session_id;
+    let msg = add(&seed, target, Role::Assistant, "horizon older");
+    for _ in 0..499 {
+        saved_session(&seed, "Path /private/skip", None);
+    }
+    let mut host = test_host(&fixture).await;
+    let source = host.session_id;
+    let repo = host.runtime.repository.clone();
+    let path = host.runtime.db_path.clone();
+    for case in [
+        "boundary",
+        "query",
+        "width",
+        "connection",
+        "profile",
+        "credentials",
+        "revision",
+        "policy",
+    ] {
+        begin(&mut host, "horizon").await;
+        submit(&mut host).await;
+        assert!(paint(&mut host).contains("Ctrl+O Older"));
+        let width = host.state.transcript_width;
+        match case {
+            "boundary" => {
+                let Overlay::Sessions { sessions, .. } = &mut host.state.overlay else {
+                    panic!()
+                };
+                let edge = sessions.last_mut().unwrap();
+                assert_eq!(edge.id, target);
+                edge.title.push('!');
+            }
+            "query" => host.state.saved_search.as_mut().unwrap().query.push('x'),
+            "width" => host.state.transcript_width += 1,
+            "connection" => host.runtime.repository = SqliteRepository::open(&path).unwrap(),
+            "profile" => host.runtime.db_path = path.with_file_name("other.db"),
+            "credentials" => fixture
+                .paths
+                .auth_store()
+                .save_api_key("anthropic", "rotated-test-key")
+                .unwrap(),
+            "revision" => {
+                repo.save_message(&msg).unwrap();
+            }
+            "policy" => host
+                .runtime
+                .permission_engine
+                .add_rule(PermissionRule {
+                    action: PermissionAction::Read,
+                    pattern: format!("history://{target}"),
+                    effect: PermissionEffect::Deny,
+                    scope: PermissionScope::Global,
+                })
+                .unwrap(),
+            _ => unreachable!(),
+        }
+        ctrl(&mut host, 'o').await;
+        let panel = host.state.saved_search.as_ref().unwrap();
+        assert!(
+            panel.pending.is_none() && panel.page.is_none() && panel.hits.is_empty(),
+            "{case}"
+        );
+        assert!(
+            panel.status.contains("Search again"),
+            "{case} {}",
+            panel.status
+        );
+        host.state.transcript_width = width;
+        host.runtime.repository = repo.clone();
+        host.runtime.db_path = path.clone();
+        assert!(!path.with_file_name("other.db").exists());
+        host.state.close_overlay();
+        assert_eq!(host.session_id, source);
+    }
+}
+
+#[tokio::test]
+async fn saved_search_windows_refresh_without_auto_search_and_discard_late_pages() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let seed = test_host(&fixture).await;
+    let target = seed.session_id;
+    let msg = add(&seed, target, Role::Assistant, "frost window");
+    for _ in 0..499 {
+        saved_session(&seed, "Path /private/skip", None);
+    }
+    let mut host = test_host(&fixture).await;
+    let original = host.session_id;
+    begin(&mut host, "absent").await;
+    submit(&mut host).await;
+    assert!(paint(&mut host).contains("Page 1"));
+    let last = change_saved_page(&mut host, 'o').await;
+    assert!(
+        last.contains("No matches in these older chats.")
+            && last.contains("Page 2")
+            && last.contains("Ctrl+N Newer")
+            && !last.contains("Ctrl+O Older"),
+        "{last}"
+    );
+    assert!(change_saved_page(&mut host, 'n').await.contains("Page 1"));
+
+    ctrl(&mut host, 'u').await;
+    host.state.handle_paste("frost");
+    paint(&mut host);
+    submit(&mut host).await;
+    assert!(paint(&mut host).contains("Page 1"));
+    assert!(change_saved_page(&mut host, 'o')
+        .await
+        .contains("frost window"));
+    // Even a rewrite with the same text invalidates a settled visit.
+    host.runtime.repository.save_message(&msg).unwrap();
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    assert_eq!(host.session_id, original);
+    assert!(paint(&mut host).contains("Search again"));
+    let panel = host.state.saved_search.as_ref().unwrap();
+    assert!(panel.hits.is_empty() && panel.page.is_none() && panel.pending.is_none());
+    host_key_plain(&mut host, KeyCode::F(5)).await;
+
+    for case in ["edit", "resize", "write", "archive"] {
+        paint(&mut host);
+        submit(&mut host).await;
+        assert!(paint(&mut host).contains("Ctrl+O Older"));
+        ctrl(&mut host, 'o').await;
+        let reply = receive(&mut host).await;
+        match case {
+            "edit" => {
+                host_key_plain(&mut host, KeyCode::Char('x')).await;
+                host_key_plain(&mut host, KeyCode::Backspace).await;
+            }
+            "resize" => {
+                host.handle_terminal_event(Event::Resize(80, 20)).await;
+            }
+            "write" => {
+                host.runtime.repository.save_message(&msg).unwrap();
+            }
+            "archive" => host
+                .runtime
+                .repository
+                .set_session_archived(target, true)
+                .unwrap(),
+            _ => unreachable!(),
+        }
+        host.handle_background(reply).await;
+        let frame = paint(&mut host);
+        assert!(
+            !frame.contains("frost window") && !frame.contains("Ctrl+O Older"),
+            "{case}: {frame}"
+        );
+        assert_eq!(host.session_id, original);
+        host_key_plain(&mut host, KeyCode::F(5)).await;
+        let frame = paint(&mut host);
+        assert!(
+            frame.contains("frost") && frame.contains("Enter Search"),
+            "{frame}"
+        );
+        let panel = host.state.saved_search.as_ref().unwrap();
+        assert!(panel.hits.is_empty() && panel.page.is_none() && panel.pending.is_none());
+    }
+    submit(&mut host).await;
+    let frame = paint(&mut host);
+    assert!(
+        frame.contains("No matching visible text in this project.")
+            && !frame.contains("Ctrl+O Older")
+    );
+}
+
+fn saved_result_ids(host: &Host) -> Vec<Uuid> {
+    host.state
+        .saved_search
+        .as_ref()
+        .unwrap()
+        .hits
+        .iter()
+        .map(|hit| hit.message)
+        .collect()
+}
+
+fn tie_saved_roots(host: &Host) {
+    rusqlite::Connection::open(&host.runtime.db_path)
+        .unwrap()
+        .execute(
+            "UPDATE sessions SET updated_at=?1",
+            [opencode_core::now_millis()],
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn saved_search_dense_split_preserves_the_six_hit_cap_and_rewinds_exactly() {
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let seed = test_host(&fixture).await;
+    let mut all = Vec::new();
+    for group in 0..10 {
+        let session = if group == 0 {
+            seed.session_id
+        } else {
+            saved_session(&seed, "Notes", None).id
+        };
+        let size = if group == 0 { 8 } else { 5 };
+        for n in 0..size {
+            all.push(
+                add(
+                    &seed,
+                    session,
+                    Role::Assistant,
+                    &format!("ripple {group} line {n}"),
+                )
+                .id,
+            );
+        }
+    }
+    all.reverse();
+    let mut host = test_host(&fixture).await;
+    tie_saved_roots(&host);
+    let original = host.session_id;
+    host.state.composer.set_text("stay unsent");
+    begin(&mut host, "ripple").await;
+    submit(&mut host).await;
+    assert!(paint(&mut host).contains("Ctrl+O Older"));
+    // 45 hits from nine chats, then three from the oldest chat. Only
+    // another three of its eight hits belong in the six-hit allowance.
+    assert_eq!(saved_result_ids(&host), all[..48]);
+    let last = change_saved_page(&mut host, 'o').await;
+    assert!(
+        last.contains("Page 2") && last.contains("Ctrl+N Newer") && !last.contains("Ctrl+O Older"),
+        "{last}"
+    );
+    assert_eq!(saved_result_ids(&host), all[48..51]);
+    assert!(change_saved_page(&mut host, 'n').await.contains("Page 1"));
+    assert_eq!(saved_result_ids(&host), all[..48]);
+    assert!(change_saved_page(&mut host, 'o').await.contains("Page 2"));
+    assert_eq!(saved_result_ids(&host), all[48..51]);
+    assert_eq!(host.session_id, original);
+    assert_eq!(host.state.composer.text(), "stay unsent");
+    submit(&mut host).await;
+    assert_eq!(host.session_id, seed.session_id);
+    let index = host.state.navigation_cursor.unwrap();
+    assert!(
+        matches!(host.state.transcript[index], TranscriptEntry::Assistant { message_id, .. }
+        if message_id == all[48])
+    );
+}
+
+#[tokio::test]
+async fn saved_search_dense_windows_include_unseen_slots_before_empty_and_later_roots() {
+    let provider = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&provider.base_url);
+    let seed = test_host(&fixture).await;
+    let oldest = add(&seed, seed.session_id, Role::Assistant, "cobalt last");
+    let mut hidden = Vec::new();
+    let mut expected = Vec::new();
+    for rank in (2..=1000).rev() {
+        let title = if rank < 11 || rank == 12 || rank == 500 {
+            "Notes"
+        } else {
+            "Path /private/skip"
+        };
+        let row = saved_session(&seed, title, None);
+        match rank {
+            2..=9 | 12 | 500 => {
+                let count = if rank <= 9 { 6 } else { 1 };
+                for i in 0..count {
+                    expected.push(
+                        add(
+                            &seed,
+                            row.id,
+                            Role::Assistant,
+                            &format!("cobalt root {rank} line {i}"),
+                        )
+                        .id,
+                    );
+                }
+            }
+            10 | 11 => {
+                if rank == 10 {
+                    fixture.write_global_config(&format!(
+                        "[permissions.read]\n'history://{}'='deny'\n",
+                        row.id
+                    ));
+                }
+                hidden.push(add(&seed, row.id, Role::Assistant, "cobalt hidden").id);
+            }
+            _ => {}
+        }
+    }
+    expected.reverse();
+    let mut host = test_host(&fixture).await;
+    let sql = rusqlite::Connection::open(&host.runtime.db_path).unwrap();
+    for id in hidden {
+        assert_eq!(
+            sql.execute(
+                "UPDATE messages SET created_at='unreadable' WHERE id=?1",
+                [id.to_string()]
+            )
+            .unwrap(),
+            1
+        );
+    }
+    drop(sql);
+    tie_saved_roots(&host);
+    let before = host.runtime.repository.list_sessions().unwrap();
+    begin(&mut host, "cobalt").await;
+    submit(&mut host).await;
+    assert!(paint(&mut host).contains("1 of 48"));
+    assert_eq!(saved_result_ids(&host), expected[..48]);
+    assert!(change_saved_page(&mut host, 'o').await.contains("Page 2"));
+    assert_eq!(saved_result_ids(&host), expected[48..]);
+    let middle = change_saved_page(&mut host, 'o').await;
+    assert!(
+        middle.contains("Page 3") && middle.contains("No matches within the search limit."),
+        "{middle}"
+    );
+    assert!(saved_result_ids(&host).is_empty());
+    let end = change_saved_page(&mut host, 'o').await;
+    assert!(
+        end.contains("Page 4") && !end.contains("Ctrl+O Older"),
+        "{end}"
+    );
+    assert_eq!(saved_result_ids(&host), [oldest.id]);
+    assert!(change_saved_page(&mut host, 'n').await.contains("Page 3"));
+    assert!(saved_result_ids(&host).is_empty());
+    assert!(change_saved_page(&mut host, 'n').await.contains("Page 2"));
+    assert_eq!(saved_result_ids(&host), expected[48..]);
+    assert!(change_saved_page(&mut host, 'n').await.contains("Page 1"));
+    assert_eq!(saved_result_ids(&host), expected[..48]);
+    assert_eq!(host.runtime.repository.list_sessions().unwrap(), before);
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn saved_search_dense_continuations_reject_reordered_roots_edits_and_policy_changes() {
+    use opencode_core::permission::{
+        PermissionAction, PermissionEffect, PermissionRule, PermissionScope,
+    };
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let seed = test_host(&fixture).await;
+    let split = saved_session(&seed, "Split", None);
+    for group in 0..10 {
+        let id = if group == 0 {
+            split.id
+        } else {
+            saved_session(&seed, "Notes", None).id
+        };
+        for i in 0..5 {
+            add(&seed, id, Role::Assistant, &format!("opal {group} row {i}"));
+        }
+    }
+    let mut host = test_host(&fixture).await;
+    tie_saved_roots(&host);
+    let source = host.session_id;
+    begin(&mut host, "opal").await;
+    for case in ["reorder", "edit", "policy"] {
+        paint(&mut host);
+        submit(&mut host).await;
+        assert!(paint(&mut host).contains("Ctrl+O Older"));
+        match case {
+            "reorder" => {
+                let Overlay::Sessions { sessions, .. } = &mut host.state.overlay else {
+                    panic!()
+                };
+                // Leave the first, last, and neighboring window edges intact.
+                sessions.swap(4, 5);
+                ctrl(&mut host, 'o').await;
+            }
+            "edit" => {
+                ctrl(&mut host, 'o').await;
+                assert!(saved_result_ids(&host).is_empty());
+                let delayed = receive(&mut host).await;
+                host_key_plain(&mut host, KeyCode::Char('x')).await;
+                host_key_plain(&mut host, KeyCode::Backspace).await;
+                host.handle_background(delayed).await;
+            }
+            "policy" => {
+                host.runtime
+                    .permission_engine
+                    .add_rule(PermissionRule {
+                        action: PermissionAction::Read,
+                        pattern: format!("history://{}", split.id),
+                        effect: PermissionEffect::Deny,
+                        scope: PermissionScope::Global,
+                    })
+                    .unwrap();
+                ctrl(&mut host, 'o').await;
+            }
+            _ => unreachable!(),
+        }
+        let panel = host.state.saved_search.as_ref().unwrap();
+        assert!(
+            panel.hits.is_empty() && panel.page.is_none() && panel.pending.is_none(),
+            "{case}"
+        );
+        if case != "edit" {
+            assert!(
+                panel.status.contains("Search again"),
+                "{case} {}",
+                panel.status
+            );
+        }
+        assert_eq!(host.session_id, source);
+        let frame = paint(&mut host);
+        assert!(
+            frame.contains("opal")
+                && !frame.contains("Ctrl+O Older")
+                && !frame.contains("opal 0 row")
+        );
+        host_key_plain(&mut host, KeyCode::F(5)).await;
+    }
+    paint(&mut host);
+    submit(&mut host).await;
+    let frame = paint(&mut host);
+    assert!(
+        frame.contains("1 of 45") && !frame.contains("Ctrl+O Older"),
+        "{frame}"
+    );
+}
+
+#[tokio::test]
+async fn saved_search_dense_message_budget_retries_partial_chats_but_advances_past_oversized_ones()
+{
+    let fixture = TuiFixture::new("http://127.0.0.1:1");
+    let seed = test_host(&fixture).await;
+    let last = add(&seed, seed.session_id, Role::Assistant, "nectar last");
+    let oversized = saved_session(&seed, "Entire budget", None);
+    let partial = saved_session(&seed, "Split budget", None);
+    let wanted = add(&seed, partial.id, Role::Assistant, "nectar retry");
+    let recent = saved_session(&seed, "Nearly full", None);
+    let mut host = test_host(&fixture).await;
+    // Even empty messages consume budget. The first page has room to
+    // read the matching row but cannot prove the whole chat was checked.
+    let sql = rusqlite::Connection::open(&host.runtime.db_path).unwrap();
+    for (id, count, prefix) in [(recent.id, 19_999, 1), (oversized.id, 20_000, 2)] {
+        let changed = sql
+            .execute(
+                "WITH RECURSIVE nums(n) AS (
+             SELECT 0 UNION ALL SELECT n+1 FROM nums WHERE n+1 < ?2
+             ) INSERT INTO messages (id, session_id, seq, role, created_at)
+             SELECT printf('%08d-0000-4000-8000-%012d', ?3, n), ?1, n, 'assistant', n FROM nums",
+                rusqlite::params![id.to_string(), i64::try_from(count).unwrap(), prefix],
+            )
+            .unwrap();
+        assert_eq!(changed, count);
+    }
+    drop(sql);
+    tie_saved_roots(&host);
+    begin(&mut host, "nectar").await;
+    submit(&mut host).await;
+    let first = paint(&mut host);
+    assert!(
+        first.contains("Page 1")
+            && first.contains("Ctrl+O Older")
+            && saved_result_ids(&host).is_empty()
+    );
+    let second = change_saved_page(&mut host, 'o').await;
+    assert!(second.contains("Page 2") && second.contains("Ctrl+O Older"));
+    assert_eq!(saved_result_ids(&host), [wanted.id]);
+    let third = change_saved_page(&mut host, 'o').await;
+    assert!(
+        third.contains("Page 3")
+            && third.contains("Ctrl+O Older")
+            && saved_result_ids(&host).is_empty()
+    );
+    let fourth = change_saved_page(&mut host, 'o').await;
+    assert!(fourth.contains("Page 4") && !fourth.contains("Ctrl+O Older"));
+    assert_eq!(saved_result_ids(&host), [last.id]);
+    assert!(change_saved_page(&mut host, 'n').await.contains("Page 3"));
+    assert!(change_saved_page(&mut host, 'n').await.contains("Page 2"));
+    assert_eq!(saved_result_ids(&host), [wanted.id]);
+}

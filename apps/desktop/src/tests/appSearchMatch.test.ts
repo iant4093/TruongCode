@@ -6,7 +6,7 @@ import { App } from '../App';
 import type { SessionSearchHit, WorkspaceSnapshot } from '../contract';
 import { setFieldValue } from '../lib/fieldEdit';
 import { SEARCH_DEBOUNCE_MS } from '../lib/search';
-import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
+import { loadSessionState, SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
 import {
   assistantMessage, MESSAGE_ID, MESSAGE_ID_2, NOW, SESSION_ID, SESSION_ID_2, session, snapshot, textPart, userMessage,
 } from './fixtures';
@@ -250,6 +250,124 @@ const byId = () => one('.search-reference button');
 const owner = { id: chat.id, workspace_path: away, created_at: chat.created_at };
 const lookups = () => invoke.mock.calls.filter(([name]) => name === 'closed_chat_owners');
 const opens = () => invoke.mock.calls.filter(([name]) => name === 'open_session_anywhere');
+const toggleArchive = () => act(async () => one('.search-archived-toggle:not(.search-hidden-toggle)').click());
+const archivedMutations = () => invoke.mock.calls.filter(([name]) =>
+  ['set_session_archived', 'replay_session_archives', 'load_session'].includes(name));
+
+async function archivedSearch(mode: 'local' | 'legacy' | 'native', open = () => Promise.resolve(opened())) {
+  const projects = [away, '/work/demo'].map(path => ({ path, name: 'Project', session_count: 1, updated_at: NOW }));
+  const review = vi.fn().mockResolvedValue({});
+  const local = mode !== 'native';
+  localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({
+    archived: local ? [chat.id] : [], unread: [chat.id],
+  }));
+  invoke.mockReset().mockImplementation(async (name, args) => {
+    switch (name) {
+      case 'bootstrap': return snapshot({ session: session({ id: SESSION_ID }) });
+      case 'get_session_archives': return review();
+      case 'get_home_overview': return { workspace_path: '/work/demo', projects,
+        sessions: local ? [{ ...chat, workspace_path: away }] : [] };
+      case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
+      case 'list_empty_sessions': case 'prune_empty_sessions': case 'list_projects':
+      case 'pending_questions': case 'pending_secret_requests': return [];
+      case 'search_sessions': return { hits: args.visibility.showArchived ? [{ ...result, archived: true }] : [],
+        archived_count: 1, hidden_count: 0 };
+      case 'open_session_anywhere': return open();
+      default: throw new Error('Unexpected request ' + name);
+    }
+  });
+  await act(async () => root.render(createElement(App)));
+  await key('F', { ctrlKey: true, shiftKey: true, code: 'KeyF' });
+  expect(row()).toBeNull();
+  if (!local) {
+    await act(async () => setFieldValue(query(), 'match', 5));
+    await act(async () => { await vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS + 10); });
+  }
+  await toggleArchive();
+  if (!local) await act(async () => { await vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS + 10); });
+  expect(row().classList.contains('is-archived')).toBe(true);
+  review.mockClear().mockResolvedValue(mode === 'legacy' ? {} : { [chat.id]: true });
+  return review;
+}
+
+it.each(['legacy', 'local', 'native'] as const)('displays the exact %s archive without restoring it or jumping', async mode => {
+  const review = await archivedSearch(mode);
+  await act(async () => row().click());
+  expect(review).toHaveBeenCalled();
+  expect(opens()).toEqual([['open_session_anywhere', {
+    sessionId: chat.id, expectedWorkspace: away, expectedCreatedAt: chat.created_at,
+    expectedArchived: mode === 'legacy' ? 'legacy' : true,
+  }]]);
+  expect(one('.workbench-scroll')).not.toBeNull();
+  expect(find()).toBeNull();
+  expect(loadSessionState()).toMatchObject({ archived: [chat.id], unread: [] });
+  expect(archivedMutations()).toEqual([]);
+});
+
+it.each(['hidden', 'off', 'off and on', 'edited', 'storage', 'missing native', 'explicit false', 'bad response'])(
+  'does not dispatch a stale or unverified archived Search result after %s', async change => {
+    const native = change === 'missing native';
+    const review = await archivedSearch(native ? 'native' : 'local');
+    let release!: (value: unknown) => void;
+    review.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    await act(async () => row().click());
+    expect(review).toHaveBeenCalledOnce();
+    expect(opens()).toEqual([]);
+    if (change === 'off' || change === 'off and on') await toggleArchive();
+    if (change === 'off and on') await toggleArchive();
+    if (change === 'hidden') {
+      await act(async () => one('.search-hidden-toggle').click());
+      await act(async () => one('.search-hidden-toggle').click());
+    }
+    if (change === 'edited') await act(async () => setFieldValue(query(), 'newer', 5));
+    if (change === 'storage') localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ unread: [chat.id] }));
+    await act(async () => release(native ? {} : change === 'bad response' ? null : { [chat.id]: change !== 'explicit false' }));
+    expect(opens()).toEqual([]);
+    expect(query().value).toBe(change === 'edited' ? 'newer' : native ? 'match' : '');
+    expect(loadSessionState().unread).toEqual([chat.id]);
+    expect(archivedMutations()).toEqual([]);
+  },
+);
+
+it.each(['same row', 'new focus', 'blur'])('owns keyboard focus only through the same pending archive lookup (%s)', async change => {
+  const review = await archivedSearch('local');
+  const requests = () => invoke.mock.calls.filter(([name]) => name === 'get_home_overview').length;
+  const prior = requests();
+  const target = row();
+  let release!: (value: unknown) => void;
+  review.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+  await act(async () => { target.focus(); target.click(); });
+  expect(review).toHaveBeenCalledOnce();
+  expect(opens()).toEqual([]);
+  await act(async () => {
+    target.blur(); // Chromium and WebKit blur the disabled pending button.
+    if (change === 'new focus') query().focus();
+    if (change === 'blur') window.dispatchEvent(new Event('blur'));
+    release({ [chat.id]: change === 'blur' });
+  });
+  await act(async () => { await vi.advanceTimersByTimeAsync(40); });
+  expect(requests()).toBe(prior);
+  expect(row()).toBe(target);
+  expect(document.activeElement).toBe(change === 'same row' ? target : change === 'new focus' ? query() : document.body);
+  expect(opens()).toEqual([]);
+  expect(loadSessionState()).toMatchObject({ archived: [chat.id], unread: [chat.id] });
+  expect(archivedMutations()).toEqual([]);
+});
+
+it('keeps a committed archived display after its query changes in flight', async () => {
+  let release!: (value: WorkspaceSnapshot) => void;
+  await archivedSearch('local', () => new Promise(resolve => { release = resolve; }));
+  await act(async () => row().click());
+  expect(opens()).toHaveLength(1);
+  await act(async () => setFieldValue(query(), 'another', 7));
+  await act(async () => release(opened()));
+  expect(one('.workbench-scroll')).not.toBeNull();
+  expect(find()).toBeNull();
+  expect(opens()).toHaveLength(1);
+  expect(loadSessionState().archived).toEqual([chat.id]);
+  expect(archivedMutations()).toEqual([]);
+});
+
 async function searchId(options: {
   value?: string;
   resolve?: () => unknown;

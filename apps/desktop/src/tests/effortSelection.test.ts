@@ -408,7 +408,7 @@ describe('desktop reasoning controls', () => {
     await click('.rename-dialog [type=submit]');
     expect(bridge.invoke).toHaveBeenCalledWith('rename_session', {
       title: 'Delayed title',
-      expected: { workspace: target.workspace, session_id: owner.id, title: owner.title },
+      expected: { workspace: target.workspace, session_id: owner.id, created_at: owner.created_at, title: owner.title },
     });
     await open(other.id);
     await open(owner.id);

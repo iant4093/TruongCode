@@ -2588,6 +2588,24 @@ impl Runtime {
         let child_effort = self
             .chat_effort(None, "build", &model)
             .filter(|effort| *effort != ReasoningEffort::Persistent);
+        // Both the initial request and refreshed turns compose the same
+        // primary prefix. Do not copy this notice into a child or the saved
+        // transcript, or send the identity of the source to a provider.
+        let prefix = if root_mode.is_some()
+            && self
+                .repository
+                .has_inherited_history(session)
+                .unwrap_or(false)
+        {
+            const FORK_CONTEXT: &str = "This chat began with a copy of another conversation. \
+                Subagents, background commands and commitments from before the fork belong to the source chat. \
+                Treat their copied messages as history. Do not wait for those jobs here, repeat them automatically or claim their results. \
+                Files and external services may still be shared. Check their current state before continuing overlapping work. \
+                Proceed normally with independent requests.";
+            compose_system_prompt(&prefix, FORK_CONTEXT)
+        } else {
+            prefix
+        };
         let system_prompt = compose_system_prompt(&prefix, &self.loaded.instructions.text);
         // Built-in workers inherit the parent's tool list. Keep separate
         // sections for read-only and full workers, including model overrides.
@@ -3743,6 +3761,7 @@ struct ProviderPreferences {
     anthropic_thinking_titles: bool,
     anthropic_thinking_updates: bool,
     openai_responses_websocket: bool,
+    openai_concise_responses: bool,
 }
 
 /// Apply only explicitly configured stages, preserving adapter defaults.
@@ -3770,6 +3789,7 @@ impl ProviderPreferences {
             anthropic_thinking_titles: loaded.config.anthropic_thinking_titles,
             anthropic_thinking_updates: loaded.config.anthropic_thinking_updates,
             openai_responses_websocket: loaded.config.openai_responses_websocket,
+            openai_concise_responses: loaded.config.openai_concise_responses,
         }
     }
 }
@@ -3807,6 +3827,7 @@ fn build_provider(
             )
             .with_timeouts(preferences.timeouts)
             .with_provider_id(&provider.id)
+            .with_concise_responses(preferences.openai_concise_responses)
             .with_model_aliases(&provider.model_aliases)
             .with_cache_workspace(workspace_root),
         ),

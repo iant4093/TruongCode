@@ -610,6 +610,39 @@ describe('Sidebar — Inbox layout (T66)', () => {
     expect(peekProps.onSelectSession).toHaveBeenCalledWith('archived-1');
   });
 
+  it.each([false, true])('binds the archived press to its mounted owner, including a draft (%s)', drafted => {
+    const onOpenInboxArchive = vi.fn<NonNullable<SidebarProps['onOpenInboxArchive']>>();
+    const onSelectSession = vi.fn();
+    const id = 'archived-1';
+    const opts = {
+      onOpenInboxArchive, onSelectSession, activeSessionId: id,
+      drafts: drafted ? { ['session:' + id]: 'Saved text' } : {},
+    };
+    render(opts);
+    const original = (drafted ? draftButton(id) : inboxRow(id))!;
+    const repeat = new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true });
+    act(() => { original.dispatchEvent(repeat); original.click(); });
+    expect(repeat.defaultPrevented).toBe(true);
+    const first = onOpenInboxArchive.mock.calls[0]![0];
+    expect(first).toMatchObject({ sessionId: id, workspace: AURORA, createdAt: NOW - 60 * MIN });
+    expect(first.current()).toBe(true);
+    act(() => { original.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); });
+    const changed = BOARD.map(s => s.id === id ? { ...s, created_at: NOW } : s);
+    render({ ...opts, allSessions: changed });
+    expect(first.current()).toBe(false);
+    expect(original.isConnected).toBe(false);
+    act(() => { original.dispatchEvent(new MouseEvent('mouseup', { bubbles: true })); original.click(); });
+    expect(onOpenInboxArchive).toHaveBeenCalledOnce();
+    const next = (drafted ? draftButton(id) : inboxRow(id))!;
+    act(() => next.click());
+    const second = onOpenInboxArchive.mock.calls[1]![0];
+    expect(second).toMatchObject({ sessionId: id, workspace: AURORA, createdAt: NOW });
+    expect(second.current()).toBe(true);
+    render({ ...opts, allSessions: changed, archivedIds: [] });
+    expect(second.current()).toBe(false);
+    expect(onSelectSession).not.toHaveBeenCalled();
+  });
+
   it('wires the row ⋯ button, keyboard menu key and right-click to onOpenSessionMenu', () => {
     const props = render();
     const row = inboxRow('b-recent')!;

@@ -7160,10 +7160,17 @@ async fn workspace_relative_path_resolves_workspace_files_and_rejects_escapes() 
 // ---------------------------------------------------------------------------
 
 // A live single-account overview includes the reviewed choices for new
-// chats and project model declarations alongside the 48 existing fields.
+// chats, project model declarations and the response length preference.
 fn assert_live_settings_keys(value: &Value, workspace: &str) {
     let mut fields = value.as_object().unwrap().clone();
-    assert_eq!(fields.len(), 50, "exact overview keys: {:?}", fields.keys());
+    assert_eq!(fields.len(), 52, "exact overview keys: {:?}", fields.keys());
+    for key in [
+        "openai_concise_responses",
+        "openai_concise_responses_blocked",
+    ] {
+        assert!(fields.remove(key).unwrap().is_boolean());
+    }
+    assert_eq!(fields.len(), 50);
     assert_eq!(
         fields.remove("project_model_overrides").unwrap(),
         json!({"workspace": workspace, "title": false, "explore": true, "general": false})
@@ -13556,6 +13563,8 @@ async fn settings_overview_and_set_permission_ipc_commands_are_registered_with_t
     assert_eq!(overview["thinking_updates_blocked"], false);
     assert_eq!(overview["openai_responses_websocket"], false);
     assert_eq!(overview["openai_responses_websocket_blocked"], false);
+    assert_eq!(overview["openai_concise_responses"], false);
+    assert_eq!(overview["openai_concise_responses_blocked"], false);
     assert_eq!(overview["mcp_app_views"], false);
     assert_eq!(overview["mcp_app_views_blocked"], false);
     assert_eq!(overview["local_artifacts"], false);

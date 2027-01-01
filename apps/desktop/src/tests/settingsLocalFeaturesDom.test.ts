@@ -22,6 +22,7 @@ const overview: SettingsOverview = {
   anthropic_thinking_titles: false, thinking_titles_blocked: false, mcp_app_views: false, mcp_app_views_blocked: false,
   anthropic_thinking_updates: false, thinking_updates_blocked: false,
   openai_responses_websocket: false, openai_responses_websocket_blocked: false,
+  openai_concise_responses: false, openai_concise_responses_blocked: false,
   auto_resume: true, local_artifacts: false, openai_decisions: false, decisions_blocked: false,
   format_on_edit: false, session_control: false, session_control_blocked: false,
   custom_agents: [], custom_agent_notices: [], custom_agent_rows: [], custom_commands: [],
@@ -39,6 +40,7 @@ const installRelease = vi.fn();
 const titles = 'Anthropic thinking titles';
 const updates = 'Claude progress updates';
 const socket = 'OpenAI Responses WebSocket';
+const concise = 'Concise OpenAI responses';
 const apps = 'MCP App previews';
 const toggle = (label: string) =>
   container.querySelector<HTMLButtonElement>('button[aria-label="' + label + '"]')!;
@@ -375,6 +377,7 @@ it('names the global choices and their limits with searchable, descriptive switc
     [titles, 'anthropic_thinking_titles', 'progress adaptive effort'],
     [updates, 'anthropic_thinking_updates', 'claude progress notes'],
     [socket, 'openai_responses_websocket', 'direct connection reuse'],
+    [concise, 'openai_concise_responses', 'shorter answers verbosity'],
     [apps, 'mcp_app_views', 'trusted server previews'],
   ]) {
     expect(checked(label)).toBe('false');
@@ -389,6 +392,9 @@ it('names the global choices and their limits with searchable, descriptive switc
     expect(note(updates)).toContain(word);
   }
   expect(note(titles)).toContain('still apply on other eligible models');
+  for (const word of ['shorter answers', 'direct OpenAI Responses API', 'Reasoning effort stays the same', 'Custom gateways']) {
+    expect(note(concise)).toContain(word);
+  }
   for (const word of ['priority over titles', 'Fable 5/5.1/5.2', 'Mythos 5.1/5.2', 'Opus 5.5/5.6', 'Sonnet 5.5/5.6']) {
     expect(note(updates)).toContain(word);
     if (word !== 'priority over titles') expect(searchSettings(word).flat()[0]?.label).toBe(updates);
@@ -407,6 +413,7 @@ it.each([
   { label: updates, key: 'anthropic_thinking_updates', veto: 'thinking_updates_blocked', sibling: titles },
   { label: apps, key: 'mcp_app_views', veto: 'mcp_app_views_blocked', sibling: titles },
   { label: socket, key: 'openai_responses_websocket', veto: 'openai_responses_websocket_blocked', sibling: apps },
+  { label: concise, key: 'openai_concise_responses', veto: 'openai_concise_responses_blocked', sibling: socket },
 ])('saves only $key under its reviewed workspace and honors vetoes', async ({ label, key, veto, sibling }) => {
   await mount();
   let finish!: (saved: SettingsOverview) => void;
@@ -416,19 +423,20 @@ it.each([
     workspacePath: snapshot().workspace_path, feature: key, enabled: true,
   });
   expect(checked(label)).toBe('false');
-  for (const option of [titles, updates, apps, socket, 'Chat handoffs', 'OpenAI classifications', 'Local artifacts', 'Format on edit']) {
+  for (const option of [titles, updates, apps, socket, concise, 'Chat handoffs', 'OpenAI classifications', 'Local artifacts', 'Format on edit']) {
     expect(toggle(option).disabled).toBe(true);
     await click(option);
   }
   expect(save).toHaveBeenCalledTimes(1);
   await act(async () => finish({
     ...settings, local_artifacts: true, mcp_app_views: true, anthropic_thinking_titles: true,
-    openai_responses_websocket: true, anthropic_thinking_updates: true, [veto]: true,
+    openai_responses_websocket: true, openai_concise_responses: true, anthropic_thinking_updates: true, [veto]: true,
   }));
   expect(checked(label)).toBe('true');
   expect(note(label)).toContain('disabled in this project');
   expect(checked(sibling)).toBe('false');
   if (label !== socket) expect(checked(socket)).toBe('false');
+  if (label !== concise) expect(checked(concise)).toBe('false');
   if (label !== updates) expect(checked(updates)).toBe('false');
   expect(checked('Local artifacts')).toBe('false');
   save.mockResolvedValueOnce(settings);
@@ -539,10 +547,12 @@ it.each(['missing', 'partial', 'malformed', 'running', 'background'])('keeps una
     delete settings.anthropic_thinking_updates;
     delete settings.mcp_app_views;
     delete settings.openai_responses_websocket;
+    delete settings.openai_concise_responses;
   }
   if (state === 'partial') {
     delete settings.mcp_app_views_blocked;
     delete settings.openai_responses_websocket_blocked;
+    delete settings.openai_concise_responses_blocked;
     delete settings.thinking_titles_blocked;
     delete settings.thinking_updates_blocked;
   }
@@ -551,6 +561,7 @@ it.each(['missing', 'partial', 'malformed', 'running', 'background'])('keeps una
     settings.thinking_updates_blocked = true;
     settings.mcp_app_views_blocked = true;
     settings.openai_responses_websocket_blocked = true;
+    settings.openai_concise_responses_blocked = true;
   }
   await mount(state === 'background' ? {
     sessions: [session(), session({ id: SESSION_ID_2 })],
@@ -559,7 +570,7 @@ it.each(['missing', 'partial', 'malformed', 'running', 'background'])('keeps una
   if (['missing', 'partial', 'malformed'].includes(state)) {
     expect(note(updates)).toContain('Refresh Settings or update TruongCode');
   }
-  for (const label of [titles, updates, apps, socket]) {
+  for (const label of [titles, updates, apps, socket, concise]) {
     expect(toggle(label).disabled).toBe(true);
     await click(label);
   }

@@ -90,6 +90,63 @@ pub(super) fn locate(state: &AppState, hit: &Hit, query: &str) -> Option<(usize,
 pub(super) struct Pending {
     pub id: Uuid,
     pub cancelled: Arc<AtomicBool>,
+    pub step: Step,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Step {
+    Submit,
+    Older,
+    Newer,
+}
+
+/// One bookmark per page already visited. Never retain excerpts, prompt
+/// bodies or titles to go back. A split chat resumes after a verified hit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Cursor {
+    pub start: usize,
+    pub slot: usize,
+    pub root: Uuid,
+    pub after: Option<(Uuid, Uuid)>,
+}
+
+/// Positions are in the already loaded Sessions list. Preserve the actual
+/// boundary records too, since a refresh can put another chat at an index.
+#[derive(PartialEq, Eq)]
+pub(super) struct Window {
+    pub roots: Vec<Uuid>,
+    pub first: (usize, SessionRecord),
+    pub last: (usize, SessionRecord),
+    pub older: Option<(usize, SessionRecord)>,
+    pub newer: Option<(usize, SessionRecord)>,
+}
+
+impl Window {
+    pub fn cursor(&self, slot: usize, after: Option<(Uuid, Uuid)>) -> Option<Cursor> {
+        if let Some(&root) = self.roots.get(slot) {
+            return Some(Cursor {
+                start: self.first.0,
+                slot,
+                root,
+                after,
+            });
+        }
+        let (start, row) = self.older.as_ref()?;
+        Some(Cursor {
+            start: *start,
+            slot: 0,
+            root: row.id,
+            after: None,
+        })
+    }
+}
+
+pub(super) struct Page {
+    pub newer: Vec<Cursor>,
+    pub current: Cursor,
+    pub older: Option<Cursor>,
+    pub window: Window,
+    pub review: scan::Review,
 }
 
 impl Drop for Pending {
@@ -105,6 +162,7 @@ pub(super) struct Panel {
     pub selected: usize,
     pub status: &'static str,
     pub pending: Option<Pending>,
+    pub page: Option<Box<Page>>,
     pub painted: bool,
     pub detail: bool,
 }
@@ -118,6 +176,7 @@ impl fmt::Debug for Panel {
 impl Panel {
     pub fn reset(&mut self, status: &'static str) {
         self.pending = None;
+        self.page = None;
         self.painted = false;
         self.detail = false;
         self.selected = 0;
@@ -140,6 +199,23 @@ impl Panel {
         self.query.push_str(value);
     }
 
+    fn start(&mut self, step: Step) -> Vec<Effect> {
+        if step != Step::Submit {
+            // A page change cannot also redeem a previously selected hit.
+            self.hits.clear();
+            self.selected = 0;
+            self.status = "";
+        }
+        let id = Uuid::new_v4();
+        self.painted = false;
+        self.pending = Some(Pending {
+            id,
+            step,
+            cancelled: Default::default(),
+        });
+        vec![Effect::SavedSearch(id)]
+    }
+
     fn key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let ctrl = key.modifiers == KeyModifiers::CONTROL;
         let fresh = key.kind == KeyEventKind::Press;
@@ -149,6 +225,23 @@ impl Panel {
                 self.painted = false;
             }
             return Vec::new();
+        }
+        if fresh && self.painted && self.pending.is_none() {
+            if key.code == KeyCode::F(5) && key.modifiers.is_empty() {
+                self.reset("");
+                return vec![Effect::RefreshSessions];
+            }
+            if let Some(page) = self.page.as_ref().filter(|_| ctrl) {
+                match key.code {
+                    KeyCode::Char('o' | 'O') if page.older.is_some() => {
+                        return self.start(Step::Older)
+                    }
+                    KeyCode::Char('n' | 'N') if !page.newer.is_empty() => {
+                        return self.start(Step::Newer)
+                    }
+                    _ => {}
+                }
+            }
         }
         if ctrl && matches!(key.code, KeyCode::Char('u' | 'U')) {
             self.reset("");
@@ -189,13 +282,7 @@ impl Panel {
                     if self.query.trim().chars().take(2).count() != 2 {
                         self.status = "Enter at least two characters.";
                     } else {
-                        let id = Uuid::new_v4();
-                        self.painted = false;
-                        self.pending = Some(Pending {
-                            id,
-                            cancelled: Default::default(),
-                        });
-                        return vec![Effect::SavedSearch(id)];
+                        return self.start(Step::Submit);
                     }
                 }
                 _ => {}
@@ -240,6 +327,7 @@ impl AppState {
             selected: 0,
             status: "",
             pending: None,
+            page: None,
             painted: false,
             detail: false,
         }));

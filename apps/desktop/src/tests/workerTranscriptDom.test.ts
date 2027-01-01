@@ -1357,7 +1357,7 @@ describe('Chat directory', () => {
 });
 
 describe('Owner-checked desktop slash actions', () => {
-  const expected = { session_id: owner.id, workspace: '/work/demo', title: owner.title };
+  const expected = { session_id: owner.id, created_at: owner.created_at, workspace: '/work/demo', title: owner.title };
   const input = () => container.querySelector<HTMLInputElement>('#rename-title-input');
   const requests = (name: string) => bridge.invoke.mock.calls.filter(([cmd]) => cmd === name);
   const rename = async () => {
@@ -1528,7 +1528,7 @@ describe('Owner-checked desktop slash actions', () => {
 });
 
 describe('Generate title', () => {
-  const target = { session_id: owner.id, workspace: '/work/demo', title: owner.title };
+  const target = { session_id: owner.id, created_at: owner.created_at, workspace: '/work/demo', title: owner.title };
   const input = () => container.querySelector<HTMLInputElement>('#rename-title-input')!;
   const generate = () => container.querySelector<HTMLButtonElement>('.rename-generate');
   const save = () => container.querySelector<HTMLButtonElement>('.rename-dialog [type=submit]')!;
@@ -5995,6 +5995,95 @@ describe('Quick switcher and scoped actions', () => {
       expect(receipt).toEqual({ sessionId: owner.id, expectedWorkspace: path,
         expectedCreatedAt: owner.created_at, expectedArchived: true });
     }
+    expectNoSubmissions();
+  });
+
+  async function reviewDeletion(held = false) {
+    await mount(false, false, 'build');
+    const prior = bridge.invoke.getMockImplementation()!;
+    let release!: (id: string) => void;
+    const receipt = new Promise<string>(resolve => { release = resolve; });
+    bridge.invoke.mockImplementation(async (name: string) => {
+      if (name === 'prepare_session_delete') return held ? receipt : 'deletion-review';
+      if (name === 'discard_session_delete') return;
+      return prior(name);
+    });
+    const editor = await typeDraft('Check this text before continuing');
+    editor.focus();
+    editor.setSelectionRange(3, 13, 'backward');
+    await key('k', true);
+    await act(async () => row('Delete session…')!.click());
+    const cancel = container.querySelector<HTMLButtonElement>('.delete-dialog .button:not(.button-danger)')!;
+    const confirm = container.querySelector<HTMLButtonElement>('.delete-dialog .button-danger')!;
+    expect(document.activeElement).toBe(cancel);
+    expect(confirm.disabled).toBe(held);
+    expect(allCalls('prepare_session_delete')).toHaveLength(1);
+    return { editor, cancel, confirm, release };
+  }
+
+  it.each(['Cancel', 'Escape', 'pending'])('retains the exact backward selection after delete review %s', async action => {
+    const { editor, cancel, release } = await reviewDeletion(action === 'pending');
+    await closingFrame(async () => {
+      await act(async () => {
+        if (action === 'Cancel') cancel.click();
+        else cancel.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      });
+    });
+    expect(document.activeElement).toBe(editor);
+    if (action === 'pending') {
+      expect(allCalls('discard_session_delete')).toHaveLength(0);
+      await act(async () => release('deletion-review'));
+    }
+    expect(document.activeElement).toBe(editor);
+    expect([editor.selectionStart, editor.selectionEnd, editor.selectionDirection]).toEqual([3, 13, 'backward']);
+    expect(editor.value).toBe('Check this text before continuing');
+    expect(allCalls('discard_session_delete')).toEqual([['discard_session_delete', { reviewId: 'deletion-review' }]]);
+    expect(allCalls('delete_session')).toEqual([]);
+    expectNoSubmissions();
+  });
+
+  it.each(['selection', 'other focus', 'edit', 'blur', 'backdrop'])(
+    'releases delete focus ownership after %s', async change => {
+      const { editor, cancel } = await reviewDeletion();
+      const other = container.appendChild(document.createElement('button'));
+      await closingFrame(async () => {
+        if (change === 'selection') editor.setSelectionRange(2, 9, 'forward');
+        await act(async () => {
+          if (change === 'backdrop') cancel.closest('.modal-backdrop')!
+            .dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+          else cancel.click();
+        });
+        if (change === 'edit') {
+          await typeDraft('Temporary change');
+          await typeDraft('Check this text before continuing');
+          editor.setSelectionRange(3, 13, 'backward');
+        }
+        if (change === 'other focus') other.focus();
+        if (change === 'blur') window.dispatchEvent(new Event('blur'));
+      });
+      expect(document.activeElement).not.toBe(editor);
+      if (change === 'other focus') expect(document.activeElement).toBe(other);
+      if (change === 'selection') expect([editor.selectionStart, editor.selectionEnd, editor.selectionDirection])
+        .toEqual([2, 9, 'forward']);
+      expect(allCalls('discard_session_delete')).toHaveLength(1);
+      expect(allCalls('delete_session')).toEqual([]);
+      expectNoSubmissions();
+    },
+  );
+
+  it('never returns to the old edit after accepting a delete review', async () => {
+    const { editor, cancel, confirm } = await reviewDeletion();
+    const focus = vi.spyOn(editor, 'focus');
+    await closingFrame(async () => {
+      await act(async () => confirm.click());
+      await act(async () => cancel.click());
+    });
+    expect(focus).not.toHaveBeenCalled();
+    expect(allCalls('discard_session_delete')).toHaveLength(0);
+    const undo = container.querySelector<HTMLButtonElement>('[aria-label="Undo delete session"]')!;
+    await act(async () => undo.click());
+    expect(allCalls('discard_session_delete')).toHaveLength(1);
+    expect(allCalls('delete_session')).toEqual([]);
     expectNoSubmissions();
   });
 

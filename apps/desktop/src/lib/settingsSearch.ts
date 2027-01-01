@@ -34,6 +34,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['Anthropic thinking titles', 'adaptive thinking progress summaries reasoning effort beta messages'],
     ['Claude progress updates', 'anthropic_thinking_updates direct adaptive effort summaries notes messages beta Fable 5 5.1 5.2 Mythos Opus 5.5 5.6 Sonnet'],
     ['OpenAI Responses WebSocket', 'direct connection reuse transport streaming gateway HTTP'],
+    ['Concise OpenAI responses', 'openai_concise_responses shorter answers text verbosity length brevity direct GPT'],
     ['MCP App previews', 'mcp apps app views trusted server desktop resources sandbox tools network'],
     ['Chat handoffs', 'session control desktop agent chats workspace prompt steer interrupt rename move chat worker history reset title changes confirmation managed worktrees list create creation remove removal checkout branch Git'],
     ['Local artifacts', 'agent versioned files saved outputs library creation storage'],

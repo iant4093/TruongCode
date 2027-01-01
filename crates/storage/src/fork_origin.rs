@@ -7,7 +7,7 @@ use rusqlite::{params, Connection, Transaction};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::repository::{parse_uuid, SessionName, SqliteRepository, StorageError};
+use crate::repository::{parse_uuid, SessionName, SessionRecord, SqliteRepository, StorageError};
 
 /// Boundary in the original transcript when the copy was made. Rewinding
 /// either conversation later does not change this historical marker.
@@ -223,6 +223,34 @@ fn origins(
 }
 
 impl SqliteRepository {
+    /// Whether a current root chat starts with inherited context. Forks copy
+    /// a prefix and rewinds remove a suffix, so an indexed first-row lookup
+    /// suffices even for a large local history. Only consult the destination.
+    /// Its source might have moved, been deleted or been a private worker.
+    pub fn has_inherited_history(&self, session: &SessionRecord) -> Result<bool, StorageError> {
+        if session.parent_id.is_some() || session.workspace_path.trim().is_empty() {
+            return Ok(false);
+        }
+        let db = self.lock()?;
+        Ok(db.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM sessions s
+                WHERE s.id=?1 AND s.workspace_path=?2 AND s.created_at=?3 AND s.parent_id IS NULL
+                AND EXISTS(
+                    SELECT 1 FROM session_fork_copies c WHERE c.message_id=(
+                        SELECT id FROM messages WHERE session_id=s.id ORDER BY seq LIMIT 1
+                    )
+                )
+            )",
+            params![
+                session.id.to_string(),
+                session.workspace_path,
+                session.created_at
+            ],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Look up one top-level chat's direct fork origin, if it is local.
     pub fn session_fork_origin(
         &self,

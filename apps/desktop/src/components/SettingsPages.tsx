@@ -222,6 +222,8 @@ const LOCAL_FEATURE_ROWS = [
     'Show progress notes instead of thinking summaries in direct Anthropic chats with adaptive thinking and a selected effort. This beta takes priority over titles on Claude Fable 5/5.1/5.2, Mythos 5.1/5.2, Opus 5.5/5.6 and Sonnet 5.5/5.6. Availability depends on your account.'],
   ['openai_responses_websocket',
     'Reuse a WebSocket for eligible requests to the OpenAI Responses API. Custom gateways use HTTP. Saving reloads the provider while chats are idle.'],
+  ['openai_concise_responses',
+    'Ask supported GPT models for shorter answers through the direct OpenAI Responses API. Reasoning effort stays the same. Custom gateways keep their defaults.'],
   ['mcp_app_views',
     'Let trusted MCP servers offer app previews on desktop. Open a preview to load it from the same server. Previews have no tools or network access.'],
 ] as const;

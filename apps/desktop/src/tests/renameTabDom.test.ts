@@ -116,7 +116,7 @@ describe('direct tab rename', () => {
     });
     await act(async () => { editor()!.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); });
     expect(calls('rename_session')).toEqual([['rename_session', {
-      title: 'Reviewed title', expected: { workspace: here, session_id: first.id, title: first.title },
+      title: 'Reviewed title', expected: { workspace: here, session_id: first.id, created_at: first.created_at, title: first.title },
     }]]);
     expect(editor()).toBeNull();
     expect(tab('a2').getAttribute('aria-selected')).toBe('true');
@@ -234,4 +234,158 @@ describe('direct tab rename', () => {
     await key(editor()!, 'Escape');
     expect(calls('rename_session')).toEqual([]);
   });
+});
+
+describe('inline Recent rename', () => {
+  const row = (session = first) => host.querySelector<HTMLButtonElement>('.session-row[data-session-id="' + session.id + '"]')!;
+  const input = () => host.querySelector<HTMLInputElement>('.session-row-rename');
+  const write = (text: string) => {
+    input()!.value = text;
+    input()!.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  async function activate(session = first, options: MouseEventInit = {}) {
+    const button = row(session);
+    const holder = button.parentElement!;
+    await act(async () => button.focus());
+    await mouse(button, 'click', 1, options);
+    // During a slow load the same wrapper receives the rest of the
+    // gesture. Its native button must stay disabled.
+    const next = button.disabled ? holder : button;
+    await mouse(next, 'click', 2, options);
+    await mouse(next, 'dblclick', 2, options);
+  }
+
+  it.each(['Enter', 'blur'])('selects the full title and commits just once on %s without consuming a draft', async (action) => {
+    await mount();
+    await activate();
+    const field = input()!;
+    expect(document.activeElement).toBe(field);
+    expect([field.value, field.selectionStart, field.selectionEnd, field.selectionDirection])
+      .toEqual([first.title, 0, first.title.length, 'backward']);
+    expect(editor()).toBeNull();
+    expect(calls('rename_session')).toEqual([]);
+    write('  A new title 🚲  ');
+    if (action === 'Enter') await key(field, 'Enter');
+    else await act(async () => row(second).focus());
+    expect(input()).toBeNull();
+    expect(calls('rename_session')).toEqual([['rename_session', {
+      title: 'A new title 🚲',
+      expected: { workspace: here, session_id: first.id, created_at: first.created_at, title: first.title },
+    }]]);
+    expect(document.activeElement).toBe(action === 'Enter' ? row() : row(second));
+    expect(row().textContent).toContain('A new title 🚲');
+    expect(title('a').textContent).toBe('A new title 🚲');
+    expect(title('a2').textContent).toBe('A new title 🚲');
+    expect(composer().value).toBe('Keep this draft');
+    expect(calls('load_session')).toEqual([]);
+  });
+
+  it('does not dispatch IME keys, shortcuts, repeats or Escape to the workbench', async () => {
+    await mount(false, { renameSession: ['F2'] });
+    await activate();
+    const field = input()!;
+    write('edited');
+    await key(field, 'F2', { code: 'F2' });
+    await key(field, 'Enter', { repeat: true });
+    await key(field, 'Enter', { metaKey: true });
+    await key(field, 'Enter', { ctrlKey: true, altKey: true });
+    await key(field, 'Enter', { isComposing: true });
+    await key(field, 'Enter', { keyCode: 229 });
+    field.dispatchEvent(new Event('compositionstart', { bubbles: true }));
+    await key(field, 'Enter');
+    await key(field, 'Escape');
+    expect(editor()).toBeNull();
+    expect(input()).toBe(field);
+    field.dispatchEvent(new Event('compositionend', { bubbles: true }));
+    await key(field, 'Escape');
+    expect(input()).toBeNull();
+    expect(document.activeElement).toBe(row());
+    expect(composer().value).toBe('Keep this draft');
+    expect(calls('rename_session')).toEqual([]);
+  });
+
+  it('allows correction at the scalar limit and refuses a replacement receipt', async () => {
+    await mount();
+    await activate();
+    const field = input()!;
+    write('🪴'.repeat(121));
+    await key(field, 'Enter');
+    expect(field.validationMessage).toContain('120');
+    expect(document.activeElement).toBe(field);
+    expect(calls('rename_session')).toEqual([]);
+    const title = '🪴'.repeat(120);
+    write(title);
+    invoke.mockResolvedValueOnce(display({ ...first, title, created_at: first.created_at + 1 }));
+    await key(field, 'Enter');
+    expect(calls('rename_session')).toHaveLength(1);
+    expect(row().textContent).toContain(first.title);
+    expect(host.textContent).toContain('Could not rename the chat');
+    expect(composer().value).toBe('Keep this draft');
+  });
+
+  it.each(['', '   ', first.title, ' ' + first.title + ' '])('dismisses unchanged or blank titles (%j)', async value => {
+    await mount();
+    await activate();
+    write(value);
+    await key(input()!, 'Enter');
+    expect(input()).toBeNull();
+    expect(calls('rename_session')).toEqual([]);
+  });
+
+  it('keeps single-click navigation immediate and never opens a row from an unmatched or modified second click', async () => {
+    await mount();
+    await mouse(row(), 'click', 1);
+    await mouse(row(second), 'click', 2);
+    await mouse(row(second), 'dblclick', 2);
+    await mouse(row(), 'dblclick', 2);
+    await activate(first, { ctrlKey: true });
+    expect(input()).toBeNull();
+    expect(calls('load_session')).toEqual([]);
+    await mouse(row(second), 'click', 1);
+    expect(calls('load_session')).toEqual([['load_session', { sessionId: second.id }]]);
+    expect(input()).toBeNull();
+    expect(calls('rename_session')).toEqual([]);
+  });
+
+  it.each(['loaded', 'failed', 'worker', 'stamp', 'title', 'busy', 'Escape', 'blur', 'outside', 'wheel', 'replaced'] as const)(
+    'checks the exact pending activation after %s', async reason => {
+      await mount();
+      let failed!: (e: Error) => void;
+      deferred = new Promise((done, reject) => { resolve = done; failed = reject; });
+      await activate(second);
+      expect(row(second).disabled).toBe(true);
+      expect(row(first).disabled).toBe(true);
+      expect(input()).toBeNull();
+      if (reason === 'Escape') await key(window, 'Escape');
+      if (reason === 'blur') await act(async () => { window.dispatchEvent(new Event('blur')); });
+      if (reason === 'outside') await mouse(document.body, 'pointerdown', 0);
+      if (reason === 'wheel') window.dispatchEvent(new WheelEvent('wheel', { deltaY: 120 }));
+      if (reason === 'replaced') await act(async () => root.render(null));
+      const loaded = display({
+        ...second,
+        parent_id: reason === 'worker' ? first.id : null,
+        created_at: second.created_at + (reason === 'stamp' ? 1 : 0),
+        title: reason === 'title' ? 'Revised title' : second.title,
+      });
+      if (reason === 'busy') {
+        loaded.busy = true;
+        loaded.running_session_id = second.id;
+        loaded.running_session_ids = [second.id];
+      }
+      await act(async () => {
+        if (reason === 'failed') failed(new Error('Load declined'));
+        else resolve(loaded);
+      });
+      expect(calls('load_session')).toEqual([['load_session', { sessionId: second.id }]]);
+      expect(calls('rename_session')).toEqual([]);
+      expect(editor()).toBeNull();
+      if (reason === 'loaded') {
+        expect(input()?.value).toBe(second.title);
+        expect(document.activeElement).toBe(input());
+        await key(input()!, 'Escape');
+        deferred = undefined;
+        await mouse(row(first), 'click', 1);
+        expect(composer().value).toBe('Keep this draft');
+      } else expect(input()).toBeNull();
+    });
 });

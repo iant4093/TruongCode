@@ -5,21 +5,38 @@ use crate::tui::{
     editor, find,
     saved_search::{
         locate,
-        scan::{Access, Answer, Request},
-        DENIED, STALE,
+        scan::{Access, Answer, Request, Review},
+        Cursor, Page, Step, Window, DENIED, STALE,
     },
 };
 use std::sync::{atomic::AtomicBool, Arc};
 
+const CHAT_LIMIT: usize = 500;
+
 pub(super) struct Reply {
     id: Uuid,
-    revision: (i64, u64),
-    watch: super::SqliteRepository,
-    access: Access,
-    owner: SessionRecord,
-    width: usize,
-    protected: editor::ProtectedValues,
+    review: Review,
+    window: Window,
+    current: Cursor,
     result: Result<Answer, &'static str>,
+}
+
+impl Review {
+    fn matches(&self, previous: &Self) -> bool {
+        self.watch.same_connection(&previous.watch)
+            && self.path == previous.path
+            && self.revision == previous.revision
+            && self.owner == previous.owner
+            && self.scope == previous.scope
+            && self.query == previous.query
+            && self.width == previous.width
+            && self.protected == previous.protected
+            && self.live == previous.live
+            && self.rules == previous.rules
+            && self.approvals == previous.approvals
+            && Arc::ptr_eq(&self.access.base, &previous.access.base)
+            && Arc::ptr_eq(&self.access.agent, &previous.access.agent)
+    }
 }
 
 fn safe_title(row: &SessionRecord, guard: &editor::ProtectedValues) -> bool {
@@ -73,56 +90,137 @@ impl Host {
         Ok(row)
     }
 
-    fn search_request(&self, id: Uuid) -> Result<Request, &'static str> {
+    fn saved_review(&self, id: Uuid) -> Result<Review, &'static str> {
         let owner = self.saved_owner(id)?;
         let panel = self.state.current_saved_search().ok_or(STALE)?;
-        let Overlay::Sessions {
-            sessions, archived, ..
-        } = &self.state.overlay
-        else {
+        let watch = self.runtime.repository.clone();
+        let revision = watch.saved_search_revision().map_err(|_| STALE)?;
+        if !self.runtime.snapshot_manager.history_matches(&watch) {
             return Err(STALE);
-        };
-        let protected = excerpt_host::reference_protection(&self.runtime, &self.secret_store)
-            .map_err(|_| DENIED)?;
-        let access = self.search_access();
-        let eligible = |row: &SessionRecord| {
-            row.workspace_path == owner.workspace_path
-                && row.parent_id.is_none()
-                && !archived.contains(&row.id)
-                && !self.live_tabs.contains_key(&row.id)
-                && safe_title(row, &protected)
-                && access.permits(row.id)
-        };
-        let selection = panel.hits.get(panel.selected).cloned();
-        let rows = if let Some(hit) = &selection {
-            if !sessions.contains(&hit.owner) || !eligible(&hit.owner) {
-                return Err(STALE);
-            }
-            Vec::new()
-        } else {
-            sessions
-                .iter()
-                .filter(|row| {
-                    row.parent_id.is_none()
-                        && row.workspace_path == owner.workspace_path
-                        && !archived.contains(&row.id)
-                })
-                .take(500)
-                .filter(|row| eligible(row))
-                .cloned()
-                .collect()
-        };
-        Ok(Request {
+        }
+        Ok(Review {
+            approvals: watch
+                .review_approvals(&owner.workspace_path)
+                .map_err(|_| STALE)?,
+            rules: self.runtime.permission_engine.rules(),
+            live: self.live_tabs.keys().copied().collect(),
+            revision,
+            watch,
             path: self.runtime.db_path.clone(),
             owner,
             scope: panel.scope.clone(),
             width: self.state.transcript_width,
-            rows,
             query: panel.query.clone(),
+            access: self.search_access(),
+            protected: excerpt_host::reference_protection(&self.runtime, &self.secret_store)
+                .map_err(|_| DENIED)?,
+        })
+    }
+
+    // Work only with the Sessions metadata already on screen. Ineligible
+    // titles, denied chats and live tabs still consume their original slot.
+    fn saved_window(&self, start: usize) -> Result<(Window, Vec<&SessionRecord>), &'static str> {
+        let Overlay::Sessions {
+            sessions,
+            archived,
+            error: None,
+            ..
+        } = &self.state.overlay
+        else {
+            return Err(STALE);
+        };
+        let root = |(_, row): &(usize, &SessionRecord)| {
+            row.workspace_path == self.runtime.workspace_key
+                && row.parent_id.is_none()
+                && !archived.contains(&row.id)
+        };
+        let mut roots = sessions.iter().enumerate().skip(start).filter(root);
+        let batch: Vec<_> = roots.by_ref().take(CHAT_LIMIT).collect();
+        let edge = |(index, row): (usize, &SessionRecord)| (index, row.clone());
+        let first = edge(*batch.first().ok_or(STALE)?);
+        let newer = sessions[..first.0]
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(root)
+            .nth(CHAT_LIMIT - 1)
+            .map(edge);
+        let window = Window {
+            roots: batch.iter().map(|(_, row)| row.id).collect(),
+            first,
+            last: edge(*batch.last().ok_or(STALE)?),
+            newer,
+            older: roots.next().map(edge),
+        };
+        Ok((window, batch.into_iter().map(|(_, row)| row).collect()))
+    }
+
+    fn window_current(&self, window: &Window) -> bool {
+        self.saved_window(window.first.0)
+            .is_ok_and(|(now, _)| &now == window)
+    }
+
+    fn search_request(&self, id: Uuid) -> Result<Request, &'static str> {
+        let review = self.saved_review(id)?;
+        let panel = self.state.current_saved_search().ok_or(STALE)?;
+        let pending = panel.pending.as_ref().ok_or(STALE)?;
+        let selection = panel.hits.get(panel.selected).cloned();
+        let target = if pending.step == Step::Submit && selection.is_none() {
+            None
+        } else if let Some(page) = &panel.page {
+            if !review.matches(&page.review) || !self.window_current(&page.window) {
+                return Err(STALE);
+            }
+            Some(match pending.step {
+                Step::Older => page.older.ok_or(STALE)?,
+                Step::Newer => *page.newer.last().ok_or(STALE)?,
+                Step::Submit => page.current,
+            })
+        } else if pending.step == Step::Submit {
+            None
+        } else {
+            return Err(STALE);
+        };
+        let (window, batch) = self.saved_window(target.map_or(0, |cursor| cursor.start))?;
+        let current = target.or_else(|| window.cursor(0, None)).ok_or(STALE)?;
+        if current.start != window.first.0 || window.roots.get(current.slot) != Some(&current.root)
+        {
+            return Err(STALE);
+        }
+        let visible = |row: &SessionRecord| {
+            !self.live_tabs.contains_key(&row.id)
+                && safe_title(row, &review.protected)
+                && review.access.permits(row.id)
+        };
+        let rows = if let Some(hit) = &selection {
+            if pending.step != Step::Submit
+                || !batch[current.slot..].contains(&&hit.owner)
+                || !visible(&hit.owner)
+            {
+                return Err(STALE);
+            }
+            Vec::new()
+        } else {
+            let rows: Vec<_> = batch
+                .into_iter()
+                .enumerate()
+                .skip(current.slot)
+                .filter(|(_, row)| visible(row))
+                .map(|(slot, row)| (slot, row.clone()))
+                .collect();
+            if current.after.is_some() && rows.first().is_none_or(|(slot, _)| *slot != current.slot)
+            {
+                return Err(STALE);
+            }
+            rows
+        };
+        Ok(Request {
+            review,
+            rows,
+            window,
+            current,
             selection,
-            access,
-            cancelled: panel.pending.as_ref().ok_or(STALE)?.cancelled.clone(),
-            protected,
+            cancelled: pending.cancelled.clone(),
         })
     }
 
@@ -148,22 +246,15 @@ impl Host {
             Ok(request) => request,
             Err(error) => return self.saved_error(id, error),
         };
-        let watch = self.runtime.repository.clone();
-        let Ok(revision) = watch.saved_search_revision() else {
-            return self.saved_error(id, STALE);
-        };
         let sender = self.bg_tx.clone();
         tokio::task::spawn_blocking(move || {
             let result = request.run();
             drop(permit);
             let _ = sender.send(Background::SavedSearch(Box::new(Reply {
                 id,
-                watch,
-                revision,
-                access: request.access,
-                owner: request.owner,
-                width: request.width,
-                protected: request.protected,
+                review: request.review,
+                window: request.window,
+                current: request.current,
                 result,
             })));
         });
@@ -195,14 +286,10 @@ impl Host {
 
     pub(super) fn finish_saved(&mut self, reply: Reply) {
         let id = reply.id;
-        let access = self.search_access();
-        if !self.runtime.repository.same_connection(&reply.watch)
-            || !Arc::ptr_eq(&reply.access.base, &access.base)
-            || !Arc::ptr_eq(&reply.access.agent, &access.agent)
-            || self.saved_owner(id).as_ref() != Ok(&reply.owner)
-            || self.state.transcript_width != reply.width
-            || excerpt_host::reference_protection(&self.runtime, &self.secret_store).as_ref()
-                != Ok(&reply.protected)
+        if !self
+            .saved_review(id)
+            .is_ok_and(|now| now.matches(&reply.review))
+            || !self.window_current(&reply.window)
         {
             return self.saved_error(id, STALE);
         }
@@ -212,32 +299,67 @@ impl Host {
         let query = panel.query.clone();
         match reply.result {
             Err(error) => self.saved_error(id, error),
-            Ok(Answer::Matches { mut hits, limited }) => {
+            Ok(Answer::Matches {
+                mut hits,
+                limited,
+                older,
+            }) => {
                 hits.retain(|hit| {
                     hit.owner.id != self.session_id || locate(&self.state, hit, &query).is_some()
                 });
                 if !self.saved_rows_valid(
-                    std::iter::once(&reply.owner).chain(hits.iter().map(|hit| &hit.owner)),
-                ) || reply.watch.saved_search_revision().ok() != Some(reply.revision)
+                    std::iter::once(&reply.review.owner).chain(hits.iter().map(|hit| &hit.owner)),
+                ) || reply.review.watch.saved_search_revision().ok()
+                    != Some(reply.review.revision)
                 {
                     return self.saved_error(id, STALE);
                 }
                 if let Some(panel) = &mut self.state.saved_search {
+                    // Rewinding reruns the same bounded scan. It must still
+                    // lead to the page we came from, even within one chat.
+                    let mut newer = Vec::new();
+                    if let Some(page) = panel.page.take() {
+                        match panel.pending.as_ref().map(|job| job.step) {
+                            Some(Step::Older) => {
+                                newer = page.newer;
+                                newer.push(page.current);
+                            }
+                            Some(Step::Newer) => {
+                                newer = page.newer;
+                                if newer.pop() != Some(reply.current) || older != Some(page.current)
+                                {
+                                    return panel.reset(STALE);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     panel.reset(match (hits.is_empty(), limited) {
                         (true, true) => "No matches within the search limit.",
+                        (true, false) if !newer.is_empty() => "No matches in these older chats.",
                         (true, false) => "No matching visible text in this project.",
                         (false, true) => "Showing recent matches within search limits.",
                         (false, false) => "",
                     });
                     panel.hits = hits;
+                    if older.is_some() || !newer.is_empty() {
+                        panel.page = Some(Box::new(Page {
+                            newer,
+                            current: reply.current,
+                            older,
+                            window: reply.window,
+                            review: reply.review,
+                        }));
+                    }
                 }
             }
             Ok(Answer::Checked { messages }) => {
                 let Some(hit) = panel.hits.get(panel.selected).cloned() else {
                     return self.saved_error(id, STALE);
                 };
-                if !self.saved_rows_valid([&reply.owner, &hit.owner].into_iter())
-                    || reply.watch.saved_search_revision().ok() != Some(reply.revision)
+                if !self.saved_rows_valid([&reply.review.owner, &hit.owner].into_iter())
+                    || reply.review.watch.saved_search_revision().ok()
+                        != Some(reply.review.revision)
                 {
                     return self.saved_error(id, STALE);
                 }

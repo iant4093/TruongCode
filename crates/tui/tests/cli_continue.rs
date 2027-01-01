@@ -6002,12 +6002,97 @@ async fn run_fork_continues_a_copy_with_remapped_summary_and_preserved_agent() {
     let request = server.recorded_requests()[0].json();
     assert_eq!(request["model"], CHEAP_MODEL);
     assert!(system_text(&request).contains("FORK COACH MARKER"));
+    let system = system_text(&request);
+    assert_eq!(system.matches("from before the fork").count(), 1);
+    assert!(system.contains("Subagents, background commands"));
+    assert!(!system.contains(&source.id.to_string()));
     let wire = request["messages"].to_string();
     assert!(wire.contains("remembered context") && wire.contains("new prompt"));
     assert!(!wire.contains("old prompt"));
     assert!(!sorted_tool_names(&request)
         .iter()
         .any(|name| name == "bash" || name == "write"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn only_copied_history_gets_fork_context_before_current_project_guidance() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    env.write_workspace_file("AGENTS.md", "CURRENT_PROJECT_GUIDANCE");
+    let server = MockCassetteServer::start(write_cassette(
+        &env,
+        "inherited",
+        &[text_turn("one"), text_turn("two"), text_turn("three")],
+    ))
+    .await;
+    env.write_models(server.base_url());
+    let db = env.repository();
+    let source = db
+        .create_session(
+            &NewSession::new(normalize_path(&env.workspace), TEST_MODEL)
+                .with_title("PRIVATE_PARENT_TITLE"),
+        )
+        .unwrap();
+    let empty = db
+        .fork_session_copy(&source, "blank", None, false)
+        .unwrap()
+        .session;
+    db.append_message(&Message::text(source.id, Role::User, "shared exchange", 1))
+        .unwrap();
+    db.append_message(&Message::text(
+        source.id,
+        Role::Assistant,
+        "earlier reply",
+        2,
+    ))
+    .unwrap();
+    let copy = db
+        .fork_session_copy(&source, "copy", None, false)
+        .unwrap()
+        .session;
+    for (index, (chat, inherited)) in [(&source, false), (&empty, false), (&copy, true)]
+        .into_iter()
+        .enumerate()
+    {
+        if inherited {
+            db.delete_workspace_session_tree(source.id, &normalize_path(&env.workspace))
+                .unwrap();
+        }
+        let out = env
+            .run_cli(
+                &[
+                    "run",
+                    "continue here",
+                    "--session",
+                    &chat.id.to_string(),
+                    "--json",
+                ],
+                Some(TEST_API_KEY),
+                None,
+            )
+            .await;
+        assert_exit(&out, 0, "continue exact root");
+        assert_eq!(server.request_count(), index + 1);
+        let body = server.recorded_requests()[index].json();
+        let system = system_text(&body);
+        assert!(
+            system.trim_end().ends_with("CURRENT_PROJECT_GUIDANCE"),
+            "{system}"
+        );
+        let marker = "This chat began with a copy of another conversation.";
+        assert_eq!(system.matches(marker).count(), usize::from(inherited));
+        assert!(
+            !system.contains("PRIVATE_PARENT_TITLE") && !system.contains(&source.id.to_string())
+        );
+        assert!(!body["messages"].to_string().contains(marker));
+        assert!(!stdout_of(&out).contains(marker));
+        assert!(!db
+            .load_messages(chat.id)
+            .unwrap()
+            .iter()
+            .any(|m| message_text(m).contains(marker)));
+    }
     server.shutdown().await;
 }
 

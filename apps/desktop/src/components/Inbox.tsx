@@ -5,9 +5,8 @@
 // Archived. Rows carry the project line, age, unread/muted/running/waiting
 // markers and the same hover ⋯ menu / right-click menu as the rail
 // (`onOpenSessionMenu`; the App handles cross-project targets through the
-// existing T62 SessionMenu path). Clicking any session row calls
-// `onSelectSession`, which the App routes through `load_session` (active
-// workspace) or `open_session_anywhere` (other project / archived).
+// existing T62 SessionMenu path). Archived rows carry their displayed
+// owner through native review. Other rows use normal sidebar selection.
 //
 // Drafts are local (T18): session drafts open their session with the saved text
 // restored; T71 adds a started ephemeral new-thread draft row (text, staged
@@ -35,6 +34,13 @@ import { pointFromElement } from '../lib/fieldEdit';
 import type { InboxGroupKey } from '../lib/sidebarCollapse';
 import { SESSION_MENU_ID } from './SessionMenu';
 
+export interface InboxArchive {
+  sessionId: string;
+  workspace: string;
+  createdAt: number;
+  current: () => boolean;
+}
+
 export interface InboxListProps {
   model: InboxModel;
   compactDrafts?: boolean;
@@ -53,6 +59,7 @@ export interface InboxListProps {
   overviewError: string | null;
   overviewTruncated: boolean;
   onSelectSession: (sessionId: string) => void;
+  onOpenInboxArchive?: (archive: InboxArchive) => void;
   onOpenNewThreadDraft: () => void;
   onDismissRow?: DismissRow;
   onOpenSessionMenu: (sessionId: string, anchor: HTMLElement, point?: ContextMenuPoint) => void;
@@ -88,6 +95,7 @@ export function InboxList({
   overviewError,
   overviewTruncated,
   onSelectSession,
+  onOpenInboxArchive,
   onOpenNewThreadDraft,
   onDismissRow,
   onOpenSessionMenu,
@@ -168,6 +176,20 @@ export function InboxList({
   const archivedRows = archivedExpanded ? model.archived : archivedPeek;
   const isCollapsed = (id: InboxGroupKey) => collapsedGroups.includes(id);
 
+  function select(id: string, row: InboxSessionRow | InboxDraftRow, button: HTMLButtonElement) {
+    if (!row.archived || !onOpenInboxArchive) {
+      onSelectSession(id);
+      return;
+    }
+    const { session, workspacePath: workspace } = row;
+    if (!session || session.id !== id || session.parent_id !== null) return;
+    // The wrapper key includes identity and archive status. Removing or
+    // replacing the row while reviewing it invalidates the original press.
+    const current = () => button.isConnected && !button.closest('[hidden],[inert],[aria-hidden="true"]') &&
+      button.dataset.sessionId === id && button.dataset.projectPath === workspace && button.dataset.archived === 'true';
+    if (current()) onOpenInboxArchive({ sessionId: id, workspace, createdAt: session.created_at, current });
+  }
+
   function renderSessionRow(row: InboxSessionRow, section: 'needs' | 'working' | 'pinned' | 'recent' | 'archived') {
     const session = row.session;
     const owner = sessionOwner(row);
@@ -191,7 +213,7 @@ export function InboxList({
     }`;
     return (
       <div
-        key={owner}
+        key={row.archived ? 'archive:' + owner : owner}
         data-session-owner={owner}
         className={`session-row-wrap inbox-row-wrap${menuOpen ? ' is-menu-open' : ''}`}
         data-session-id={session.id}
@@ -234,9 +256,9 @@ export function InboxList({
           disabled={disabled}
           {...middleClose(owner, !onDismissRow || disabled || row.archived || session.parent_id ? undefined :
             () => onDismissRow({ id: session.id, workspace: row.workspacePath, createdAt: session.created_at }))}
-          onClick={() => onSelectSession(session.id)}
+          onClick={(event) => select(session.id, row, event.currentTarget)}
           onKeyDown={(event) => {
-            if (section === 'recent' && event.key === 'Enter' && event.repeat) event.preventDefault();
+            if ((section === 'recent' || row.archived) && event.key === 'Enter' && event.repeat) event.preventDefault();
             if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
               event.preventDefault();
               event.stopPropagation();
@@ -397,7 +419,7 @@ export function InboxList({
     );
     return (
       <div
-        key={owner ?? draft.key}
+        key={draft.archived ? 'archive:' + (owner ?? draft.key) : owner ?? draft.key}
         data-session-owner={owner}
         className={`session-row-wrap inbox-row-wrap${menuOpen ? ' is-menu-open' : ''}`}
         data-session-id={sessionId ?? undefined}
@@ -434,6 +456,7 @@ export function InboxList({
           data-project-path={draft.workspacePath}
           data-inbox-section="drafts"
           data-testid={`inbox-draft-row-${sessionId ?? 'new'}`}
+          data-archived={draft.archived ? 'true' : undefined}
           data-unread={draft.unread ? 'true' : undefined}
           data-running={draft.running ? 'true' : undefined}
           data-worker-running={draft.workerRunning || undefined}
@@ -441,14 +464,15 @@ export function InboxList({
           title={tooltip}
           disabled={disabled}
           {...middleClose(owner ?? draft.workspacePath, closeDraft)}
-          onClick={() => {
-            if (sessionId !== null) onSelectSession(sessionId);
+          onClick={(event) => {
+            if (sessionId !== null) select(sessionId, draft, event.currentTarget);
             else onOpenNewThreadDraft();
           }}
           onKeyDown={
             sessionId === null
               ? undefined
               : (event) => {
+                  if (draft.archived && event.key === 'Enter' && event.repeat) event.preventDefault();
                   if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
                     event.preventDefault();
                     event.stopPropagation();

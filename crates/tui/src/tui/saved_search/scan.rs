@@ -1,6 +1,6 @@
 //! Runs on the blocking pool. Scope is an explicit list of up to 500
 //! unarchived primary chats, never a global database search.
-use super::{Hit, Scope, DENIED, STALE};
+use super::{Cursor, Hit, Scope, Window, DENIED, STALE};
 use crate::tui::{
     app,
     editor::{sensitive_line, ProtectedValues},
@@ -8,10 +8,12 @@ use crate::tui::{
     state::AppState,
 };
 use opencode_core::{
-    permission::{PermissionAction, PermissionRequester},
+    permission::{PermissionAction, PermissionRequester, PermissionRule},
     Message, Role,
 };
-use opencode_storage::repository::{SavedText, SearchBudget, SessionRecord, SqliteRepository};
+use opencode_storage::repository::{
+    ApprovalReview, SavedText, SearchBudget, SessionRecord, SqliteRepository,
+};
 use std::{
     path::PathBuf,
     sync::{
@@ -42,22 +44,41 @@ impl Access {
     }
 }
 
-pub(in crate::tui) struct Request {
+/// A page belongs to one live history, query and permission context.
+/// The private panel drops this on any edit, dismissal or layout reset.
+pub(in crate::tui) struct Review {
+    pub watch: SqliteRepository,
+    pub revision: (i64, u64),
+    pub approvals: ApprovalReview,
+    pub rules: Vec<PermissionRule>,
+    pub live: Vec<Uuid>,
     pub path: PathBuf,
     pub owner: SessionRecord,
     pub scope: Scope,
     pub width: usize,
-    pub rows: Vec<SessionRecord>,
     pub query: Zeroizing<String>,
-    pub selection: Option<Hit>,
     pub access: Access,
-    pub cancelled: Arc<AtomicBool>,
     pub protected: ProtectedValues,
 }
 
+pub(in crate::tui) struct Request {
+    pub review: Review,
+    pub rows: Vec<(usize, SessionRecord)>,
+    pub window: Window,
+    pub current: Cursor,
+    pub selection: Option<Hit>,
+    pub cancelled: Arc<AtomicBool>,
+}
+
 pub(in crate::tui) enum Answer {
-    Matches { hits: Vec<Hit>, limited: bool },
-    Checked { messages: Option<Vec<Message>> },
+    Matches {
+        hits: Vec<Hit>,
+        limited: bool,
+        older: Option<Cursor>,
+    },
+    Checked {
+        messages: Option<Vec<Message>>,
+    },
 }
 
 fn visible_text<'a>(
@@ -156,11 +177,15 @@ impl Request {
     }
 
     fn fresh(&self, owner: &SessionRecord) -> Result<Option<SqliteRepository>, &'static str> {
-        if self.stopped() || !self.access.permits(owner.id) {
+        if self.stopped() || !self.review.access.permits(owner.id) {
             return Ok(None);
         }
-        SqliteRepository::reviewed_export(&self.path, &self.owner.workspace_path, owner)
-            .map_err(|_| CHECK_FAILED)
+        SqliteRepository::reviewed_export(
+            &self.review.path,
+            &self.review.owner.workspace_path,
+            owner,
+        )
+        .map_err(|_| CHECK_FAILED)
     }
 
     fn chat(
@@ -177,7 +202,7 @@ impl Request {
         let complete = repo
             .visit_saved_text(
                 owner,
-                self.scope.replay,
+                self.review.scope.replay,
                 None,
                 remaining,
                 &self.cancelled,
@@ -189,10 +214,12 @@ impl Request {
                     // Keep exact neighbors until we have checked credentials
                     // spanning a continuation. The visitor returns newest first.
                     bodies.push(Zeroizing::new(row.text.to_owned()));
-                    if hits.len() == MAX_CHAT_HITS || self.protected.contains_diff_value(row.text) {
+                    if hits.len() == MAX_CHAT_HITS
+                        || self.review.protected.contains_diff_value(row.text)
+                    {
                         return true;
                     }
-                    let Some(shown) = visible_text(view, &row, self.width) else {
+                    let Some(shown) = visible_text(view, &row, self.review.width) else {
                         return true;
                     };
                     let Some(range) = pattern.ranges(&shown).next() else {
@@ -201,7 +228,7 @@ impl Request {
                     let Some(snippet) = excerpt(&shown, range) else {
                         return true;
                     };
-                    if !self.protected.contains_diff_value(&shown) {
+                    if !self.review.protected.contains_diff_value(&shown) {
                         hits.push(Hit {
                             owner: owner.clone(),
                             message: row.message_id,
@@ -220,7 +247,10 @@ impl Request {
             || bytes > MAX_CHAT_BYTES
             || remaining.exhausted()
             || hits.is_empty()
-            || export::protected_fragments(&self.protected, bodies.iter().rev().map(|s| s.as_str()))
+            || export::protected_fragments(
+                &self.review.protected,
+                bodies.iter().rev().map(|s| s.as_str()),
+            )
         {
             hits.clear();
         }
@@ -233,7 +263,7 @@ impl Request {
         let mut found = false;
         repo.visit_saved_text(
             &hit.owner,
-            self.scope.replay,
+            self.review.scope.replay,
             Some(hit.message),
             budget,
             &self.cancelled,
@@ -250,21 +280,26 @@ impl Request {
     }
 
     pub fn run(&self) -> Result<Answer, &'static str> {
-        if self.query.trim().chars().count() < 2
-            || self.protected.contains_diff_value(&self.query)
-            || sensitive_line(&self.query)
-            || !self.access.permits(self.owner.id)
+        if self.review.query.trim().chars().count() < 2
+            || self
+                .review
+                .protected
+                .contains_diff_value(&self.review.query)
+            || sensitive_line(&self.review.query)
+            || !self.review.access.permits(self.review.owner.id)
         {
             return Err(DENIED);
         }
-        if self.fresh(&self.owner)?.is_none() {
+        if self.review.watch.saved_search_revision().ok() != Some(self.review.revision)
+            || self.fresh(&self.review.owner)?.is_none()
+        {
             return Err(STALE);
         }
-        let mut view = AppState::new(&self.scope.workspace);
-        view.view = self.scope.view;
-        view.mini_replay = self.scope.replay;
-        view.mini_quiet = self.scope.quiet;
-        let pattern = find::Pattern::new(&self.query);
+        let mut view = AppState::new(&self.review.scope.workspace);
+        view.view = self.review.scope.view;
+        view.mini_replay = self.review.scope.replay;
+        view.mini_quiet = self.review.scope.quiet;
+        let pattern = find::Pattern::new(&self.review.query);
         let mut remaining = budget();
         if let Some(hit) = &self.selection {
             let repo = self.fresh(&hit.owner)?.ok_or(STALE)?;
@@ -272,29 +307,29 @@ impl Request {
                 .chat(&repo, &hit.owner, &mut remaining, &pattern, &view)?
                 .contains(hit)
                 || self.stopped()
-                || !self.access.permits(hit.owner.id)
+                || !self.review.access.permits(hit.owner.id)
             {
                 return Err(STALE);
             }
-            let messages = if hit.owner.id == self.owner.id
-                || hit.owner.model_id != self.owner.model_id
+            let messages = if hit.owner.id == self.review.owner.id
+                || hit.owner.model_id != self.review.owner.model_id
                 || repo
                     .get_session_agent(hit.owner.id)
                     .map_err(|_| STALE)?
                     .is_some()
                 || !repo
-                    .saved_replay_fits(hit.owner.id, self.scope.replay)
+                    .saved_replay_fits(hit.owner.id, self.review.scope.replay)
                     .map_err(|_| STALE)?
             {
                 None
             } else {
-                let messages = app::load_replay(&repo, &hit.owner, self.scope.replay)
+                let messages = app::load_replay(&repo, &hit.owner, self.review.scope.replay)
                     .map_err(|_| CHECK_FAILED)?;
                 // Resolve against the exact ordinary replay before leaving
                 // the source. A bad projection cannot replace a live draft.
                 view.begin_session(&hit.owner, &messages);
-                view.transcript_width = self.width;
-                if super::locate(&view, hit, &self.query).is_none() {
+                view.transcript_width = self.review.width;
+                if super::locate(&view, hit, &self.review.query).is_none() {
                     return Err(STALE);
                 }
                 Some(messages)
@@ -306,21 +341,58 @@ impl Request {
             return Ok(Answer::Checked { messages });
         }
         let mut hits = Vec::new();
-        let mut limited = self.rows.len() == 500;
-        for owner in &self.rows {
+        let mut older = self.window.cursor(self.window.roots.len(), None);
+        let mut limited = false;
+        let mut scanned = false;
+        for &(slot, ref owner) in &self.rows {
             if self.stopped() {
                 return Err(STALE);
             }
-            if remaining.exhausted() || hits.len() >= MAX_HITS {
-                limited = true;
-                break;
-            }
+            let after = self.current.after.filter(|_| slot == self.current.slot);
             let Some(repo) = self.fresh(owner)? else {
+                if after.is_some() {
+                    return Err(STALE);
+                }
                 continue;
             };
             let rows = self.chat(&repo, owner, &mut remaining, &pattern, &view)?;
-            limited |= rows.len() == MAX_CHAT_HITS || remaining.exhausted();
-            hits.extend(rows.into_iter().take(MAX_HITS - hits.len()));
+            if remaining.exhausted() {
+                // An incomplete chat never yields hits. Retry it on a fresh
+                // budget unless it already consumed an entire page alone.
+                older = self
+                    .window
+                    .cursor(if scanned { slot } else { slot + 1 }, None);
+                limited = true;
+                break;
+            }
+            scanned = true;
+            // Compute the same six candidates before resuming a split chat.
+            // An aggregate limit must neither lose hit 49 nor expose hit 7
+            // in a single chat. Recheck all the usual privacy filters first.
+            let start = match after {
+                Some(boundary) => {
+                    rows.iter()
+                        .position(|hit| (hit.message, hit.part) == boundary)
+                        .ok_or(STALE)?
+                        + 1
+                }
+                None => 0,
+            };
+            let room = MAX_HITS - hits.len();
+            let split = rows.len() - start > room;
+            limited |= rows.len() == MAX_CHAT_HITS;
+            hits.extend(rows.into_iter().skip(start).take(room));
+            if hits.len() == MAX_HITS {
+                // Advance by the raw slot, before visibility filtering. Hidden
+                // roots count exactly like ordinary roots with no matches.
+                older = if split {
+                    self.window
+                        .cursor(slot, hits.last().map(|hit| (hit.message, hit.part)))
+                } else {
+                    self.window.cursor(slot + 1, None)
+                };
+                break;
+            }
         }
         let mut checking = budget();
         let mut verified = Vec::new();
@@ -331,9 +403,15 @@ impl Request {
                 }
             }
         }
+        if let Some(boundary) = older.and_then(|cursor| cursor.after) {
+            if verified.last().map(|hit| (hit.message, hit.part)) != Some(boundary) {
+                return Err(STALE);
+            }
+        }
         Ok(Answer::Matches {
             hits: verified,
-            limited,
+            limited: limited || older.is_some(),
+            older,
         })
     }
 }

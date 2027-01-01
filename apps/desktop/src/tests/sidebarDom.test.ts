@@ -242,6 +242,44 @@ describe('Sidebar — All projects grouped scope (T62)', () => {
     expect(rowById('a-1')?.disabled).toBe(true);
   });
 
+  it.each(['click', 'pointercancel', 'replacement'])('keeps the pressed chat in place through a blur rename until %s', async end => {
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    const save = vi.fn();
+    const props = render({
+      scope: 'current', activeSessionId: 'a-2',
+      onPrepareSidebarRename: () => ({
+        activate: async () => {},
+        review: () => ({ title: 'Aurora two', current: () => true, save }),
+      }),
+    });
+    const edited = rowById('a-2')!;
+    await act(async () => {
+      edited.focus();
+      for (const [type, detail] of [['click', 1], ['click', 2], ['dblclick', 2]] as const) {
+        edited.dispatchEvent(new MouseEvent(type, { detail, bubbles: true, cancelable: true }));
+      }
+    });
+    const input = container.querySelector<HTMLInputElement>('.session-row-rename')!;
+    expect(document.activeElement).toBe(input);
+    input.value = 'New title';
+    const first = rowById('a-1')!;
+    act(() => { first.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true })); });
+    act(() => first.focus());
+    expect(save).toHaveBeenCalledExactlyOnceWith('New title');
+    render({ ...props, sessions: BOARD.map(row => row.id === 'a-2' ? {
+      ...row, title: 'New title', updated_at: NOW, created_at: row.created_at + (end === 'replacement' ? 1 : 0),
+    } : row) });
+    expect(rowById('a-2')!.textContent).toContain('New title');
+    const top = () => container.querySelector('.session-row');
+    if (end !== 'replacement') {
+      expect(top()).toBe(first);
+      act(() => { first.dispatchEvent(new MouseEvent(end, { bubbles: true, cancelable: true })); });
+    }
+    expect(top()).toBe(rowById('a-2'));
+    if (end === 'click') expect(props.onSelectSession).toHaveBeenCalledExactlyOnceWith('a-1');
+    else expect(props.onSelectSession).not.toHaveBeenCalled();
+  });
+
   it('opens cross-project rows by id through the selection callback and menu callbacks', () => {
     const props = render();
     const cross = rowById('b-1')!;

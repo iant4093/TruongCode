@@ -23,6 +23,9 @@ export const TOOL_OPT_INS = {
   openai_responses_websocket: {
     veto: 'openai_responses_websocket_blocked', error: 'localFeatureError', label: 'OpenAI Responses WebSocket',
   },
+  openai_concise_responses: {
+    veto: 'openai_concise_responses_blocked', error: 'localFeatureError', label: 'Concise OpenAI responses',
+  },
   mcp_app_views: { veto: 'mcp_app_views_blocked', error: 'localFeatureError', label: 'MCP App previews' },
 } as const;
 

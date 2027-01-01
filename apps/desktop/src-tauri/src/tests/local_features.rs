@@ -80,7 +80,7 @@ async fn local_features_are_independent_global_only_main_window_choices_with_pro
         let here = workspace_key(&fixture.workspace);
         let project = std::fs::read_to_string(&fixture.paths.project_config).unwrap();
         let project = format!(
-            "anthropic_thinking_titles = {}\nanthropic_thinking_updates = {block_titles}\nmcp_app_views = {block_titles}\nopenai_responses_websocket = {block_titles}\n{project}",
+            "anthropic_thinking_titles = {}\nanthropic_thinking_updates = {block_titles}\nmcp_app_views = {block_titles}\nopenai_responses_websocket = {block_titles}\nopenai_concise_responses = {block_titles}\n{project}",
             !block_titles
         );
         fixture.write_workspace_file("opencode.toml", &project);
@@ -106,11 +106,17 @@ async fn local_features_are_independent_global_only_main_window_choices_with_pro
         assert!(!initial.anthropic_thinking_updates && !initial.thinking_updates_blocked);
         assert!(!initial.mcp_app_views && !initial.mcp_app_views_blocked);
         assert!(!initial.openai_responses_websocket && !initial.openai_responses_websocket_blocked);
+        assert!(!initial.openai_concise_responses && !initial.openai_concise_responses_blocked);
         let args = |feature: &str, enabled: bool| json!({"workspacePath":here,"feature":feature,"enabled":enabled});
         let apps = "mcp_app_views";
         let titles = "anthropic_thinking_titles";
         let updates = "anthropic_thinking_updates";
         let socket = "openai_responses_websocket";
+        let concise = "openai_concise_responses";
+        assert_eq!(
+            invoke_ipc(&settings, "set_local_feature", args(concise, true)).unwrap_err(),
+            "This command is unavailable from this window."
+        );
         assert_eq!(
             invoke_ipc(&settings, "set_local_feature", args(updates, true)).unwrap_err(),
             "This command is unavailable from this window."
@@ -127,6 +133,9 @@ async fn local_features_are_independent_global_only_main_window_choices_with_pro
             args("permissions", true),
             args("mcp.servers", true),
             args("open_ai_responses_web_socket", true),
+            args("open_ai_concise_responses", true),
+            json!({"workspacePath":"/different","feature":concise,"enabled":true}),
+            json!({"workspacePath":here,"feature":concise,"enabled":"true"}),
             json!({"workspacePath":"/different","feature":socket,"enabled":true}),
             json!({"workspacePath":here,"feature":socket,"enabled":"true"}),
             json!({"workspacePath":"/different","feature":titles,"enabled":true}),
@@ -196,6 +205,30 @@ async fn local_features_are_independent_global_only_main_window_choices_with_pro
             let active = runtime.bootstrap().await.unwrap();
             assert_eq!(active.session.unwrap().id, id);
             assert_eq!(active.model_id, before.model_id);
+        }
+        let before_concise = std::fs::read_to_string(path).unwrap();
+        for enabled in [true, true, false] {
+            let saved = invoke_ipc(&view, "set_local_feature", args(concise, enabled)).unwrap();
+            assert_live_settings_keys(&saved, &here);
+            assert_eq!(saved[concise], enabled);
+            assert_eq!(
+                saved["openai_concise_responses_blocked"],
+                enabled && !block_titles
+            );
+            assert_eq!(saved[socket], false);
+            assert_eq!(saved["openai_decisions"], false);
+            assert_eq!(
+                std::fs::read_to_string(path).unwrap(),
+                format!("{concise} = {enabled}\r\n{before_concise}")
+            );
+            assert_eq!(
+                std::fs::read_to_string(&fixture.paths.project_config).unwrap(),
+                project
+            );
+            let active = runtime.bootstrap().await.unwrap();
+            assert_eq!(active.session.unwrap().id, id);
+            assert_eq!(active.model_id, before.model_id);
+            assert_eq!(active.reasoning_effort, before.reasoning_effort);
         }
         invoke_ipc(&view, "set_local_feature", args(titles, true)).unwrap();
         let kept = std::fs::read_to_string(path).unwrap();

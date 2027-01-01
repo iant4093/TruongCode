@@ -496,6 +496,7 @@ import {
   matchesSearchMessage, searchOwnerMatches, searchOwnerValid, searchPreferenceIds, type SearchOwner, type SearchTarget,
 } from './lib/search';
 import { SessionTabsStrip } from './components/SessionTabsStrip';
+import type { InboxArchive } from './components/Inbox';
 import { useInboxTabsMenu } from './components/InboxTabs';
 import { inboxNavigation, inboxTabRows, sameInboxTabs } from './lib/inboxTabs';
 import { TabSectionDialog, type TabSectionTarget } from './components/TabSectionDialog';
@@ -539,6 +540,7 @@ import {
 import { resolveTextRendering } from './lib/textRendering';
 import { TerminalToggleButton } from './components/TerminalToggleButton';
 import { Sidebar } from './components/Sidebar';
+import type { PrepareSidebarRename } from './components/SidebarRename';
 import { SidebarRail } from './components/SidebarRail';
 import { useSidebarPeek } from './lib/sidebarPeek';
 import { TopTabsBar } from './components/TopTabsBar';
@@ -1622,6 +1624,7 @@ interface AppState {
     title: string;
     review: PendingDeleteEntry['review'];
     reviewId: string | null;
+    returnToPrompt?: () => void;
   } | null;
   deleting: boolean;
   deleteError: string | null;
@@ -2209,7 +2212,7 @@ function ownsRename(s: AppState, target: TitleTarget): boolean {
     !isUpdateInFlight(s.update.phase) && !s.questions.pending.length && !s.secretRequests.pending.length &&
     !currentPermission(s.board.permissions) && !selectionDisabledReason(s.board) &&
     s.board.workspacePath === target.workspace && s.board.activeSessionId === target.session_id &&
-    s.board.activeSession?.title === target.title;
+    s.board.activeSession?.title === target.title && s.board.activeSession.created_at === target.created_at;
 }
 
 function unsafeTitle(title: string): string | null {
@@ -13883,7 +13886,7 @@ export function App() {
     }
   }
 
-  async function handleOpenDelete(sessionId: string | null) {
+  async function handleOpenDelete(sessionId: string | null, anchor?: HTMLElement | null) {
     let cur = ref.current;
     if (
       cur.phase !== 'ready' ||
@@ -13931,9 +13934,17 @@ export function App() {
       pushToast('error', 'That session is no longer available. Refresh the session list.');
       return;
     }
+    // Only the command palette can carry the original composer through
+    // this confirmation. Its native selection survives while it is inert.
+    const revision = cur.composerRevision;
+    const returnToPrompt = anchor instanceof HTMLTextAreaElement && anchor.matches('.composer-input') &&
+      cur.view === 'workbench' && !cur.shellMode && cur.board.activeSessionId === sessionId
+      ? pickerFocusReturn(anchor, () => ref.current.composerRevision === revision &&
+          composeInput.target.current?.field === anchor && !anchor.readOnly && !anchor.dataset.composing)
+      : undefined;
     update((s) => ({
       ...s,
-      deleteTarget: { id: session.id, title: sessionTitle(session), review, reviewId: null },
+      deleteTarget: { id: session.id, title: sessionTitle(session), review, reviewId: null, returnToPrompt },
       deleteError: null,
       deleting: false,
       sessionMenu: null,
@@ -13960,16 +13971,17 @@ export function App() {
     void discardSessionDelete(reviewId).catch(() => undefined);
   }
 
-  function closeDeleteModal() {
-    if (ref.current.deleting) return;
-    const reviewId = ref.current.deleteTarget?.reviewId;
-    if (reviewId) retireDeleteReview(reviewId);
+  function closeDeleteModal(reason?: 'backdrop') {
+    const target = ref.current.deleteTarget;
+    if (!target || target.review !== state.deleteTarget?.review || ref.current.deleting) return;
+    if (target.reviewId) retireDeleteReview(target.reviewId);
     update((s) => ({
       ...s,
       deleteTarget: null,
       deleteError: null,
-      focusSignal: s.focusSignal + 1,
+      focusSignal: target.returnToPrompt ? s.focusSignal : s.focusSignal + 1,
     }));
+    if (reason !== 'backdrop') target.returnToPrompt?.();
   }
 
   /** Build the pending-delete entry for `target` (target + transitive children). */
@@ -15028,7 +15040,7 @@ export function App() {
 
   // Returning from a refused action must not steal a later edit, selection,
   // tab or window. A focus signal would also move the caret to the end.
-  function pickerFocusReturn(anchor: HTMLElement | null) {
+  function pickerFocusReturn(anchor: HTMLElement | null, current?: () => boolean) {
     const cur = ref.current;
     const allowed = shellFocusGuard(anchor);
     const field = anchor instanceof HTMLTextAreaElement || anchor instanceof HTMLInputElement ? anchor : null;
@@ -15040,7 +15052,7 @@ export function App() {
       requestAnimationFrame(() => {
         const now = ref.current;
         if (!anchor?.isConnected || anchor.closest('[inert],[hidden],[aria-hidden="true"]') ||
-            !allowed() || !samePickerDraft(cur, now) || now.composerRevision !== revision ||
+            !allowed() || current?.() === false || !samePickerDraft(cur, now) || now.composerRevision !== revision ||
             (field && (field.disabled || field.selectionStart !== start || field.selectionEnd !== end ||
               field.selectionDirection !== direction || (field.matches('.composer-input') && field.value !== now.draft)))) return;
         anchor.focus({ preventScroll: true });
@@ -15158,18 +15170,21 @@ export function App() {
       restoreArchived?: { onRefused: () => void };
       fromHistory?: boolean;
       unseen?: InboxSessionRow;
+      inboxArchive?: InboxArchive;
       inboxTab?: TabDestination;
       restoredTab?: ClosedTab;
       backgroundTab?: BackgroundTab;
       homeResult?: HomeSession;
-      searchMatch?: { target: SearchOwner | SearchTarget; current: () => boolean; fromSwitcher?: boolean };
+      searchMatch?: { target: SearchOwner | SearchTarget; current: () => boolean; fromSwitcher?: boolean;
+        archive?: 'local' | 'native' };
       projectResult?: { row: HomeSession; source: HomeOverview; current?: () => boolean };
     } = {},
   ) {
     const fromMention = options.fromMention === true;
     const link = options.link;
-    const { unseen, inboxTab } = options;
-    let openingChat: AppState['openingChat'] = link || unseen || inboxTab || options.fromHistory || options.restoreArchived
+    const { unseen, inboxTab, inboxArchive } = options;
+    const displayArchive = !!inboxArchive || unseen?.archived || !!options.searchMatch?.archive;
+    let openingChat: AppState['openingChat'] = link || unseen || inboxTab || displayArchive || options.fromHistory || options.restoreArchived
       ? { id: sessionId } : undefined;
     const mount = replyMount.current;
     const source = document.activeElement;
@@ -15187,7 +15202,8 @@ export function App() {
     const currentOpening = () => {
       if (!openingChat) return true;
       if (!ownsOpening()) return false;
-      if ((!options.fromHistory && !unseen && !inboxTab && !openingChat.awaitingReview) || sameOrigin(ref.current)) return true;
+      if ((!options.fromHistory && !unseen && !inboxTab && !displayArchive && !openingChat.awaitingReview) ||
+          sameOrigin(ref.current)) return true;
       // The originating tab changed while the host was responding. Release
       // only our lock without activating or focusing another tab.
       update(s => ({ ...s, pendingSessionId: null }));
@@ -15261,6 +15277,10 @@ export function App() {
           !sameOrigin(cur) || cur.preferences.interfaceLayout !== 'inbox') return;
       expected = inboxTab;
     }
+    if (inboxArchive) {
+      if (inboxArchive.sessionId !== sessionId || !sameOrigin(cur) || !inboxArchive.current()) return;
+      expected = inboxArchive;
+    }
     if (unseen) {
       // The row may have been replaced while a pending deletion settled.
       // Confirm the exact root and project before asking the host to switch.
@@ -15309,6 +15329,13 @@ export function App() {
       return;
     }
     const sourceRoot = historyState && historyReturnRoot(cur, historyState);
+    // A parked tray needs a visible destination in the same workspace.
+    // Visiting an archive cannot retain the current files or quotes.
+    if (displayArchive && sessionId !== cur.board.activeSessionId &&
+        (cur.pendingAttachments.length || cur.quotes.length || cur.attachmentRead)) {
+      pushToast('info', 'Keep or remove your draft’s files and quotes before opening an archived chat.');
+      return;
+    }
     flushPendingDeltas();
     // T56/T64: keep the running session's live view when switching away so a
     // mid-turn return shows the in-flight text. Same-workspace/same-model
@@ -15323,8 +15350,30 @@ export function App() {
       sessionMenu: null,
       worktreeMenuAnchor: null,
     }));
+    const returnToArchive = displayArchive && source instanceof HTMLButtonElement
+      ? pickerFocusReturn(source) : undefined;
+    const archiveTicket = focusReturnTicket.current;
     const entryFocus = sessionEntryFocus(source);
     const archiveStart = ref.current;
+    const currentArchiveDisplay = () => {
+      const s = ref.current;
+      if (!expected || !ownsOpening() || !sameOrigin(s) || s.view !== archiveStart.view ||
+          s.composerRevision !== archiveStart.composerRevision || streamDocumentHidden() ||
+          archiveTicket !== focusReturnTicket.current || getContextMenuRequest() ||
+          s.workspaceBusy || s.resyncing || s.pendingDelete || displayNeedsReview() ||
+          previousHidden.current.includes(sessionId)) return false;
+      // Search checks the original row, filters, owner and current stored
+      // visibility. Only a locally archived row can accept an absent override.
+      if (search) return search.current();
+      const stored = readSessionState();
+      if (!stored || !isSessionArchived(stored, sessionId) || !isSessionArchived(s.sessionUi, sessionId) ||
+          isSessionHidden(stored, sessionId) || isSessionHidden(s.sessionUi, sessionId) || !closedOwner(s, sessionId) ||
+          !searchOwnerValid({ sessionId, workspace: expected.workspace, createdAt: expected.createdAt },
+            s.board, s.overview)) return false;
+      if (inboxArchive) return s.preferences.interfaceLayout === 'inbox' && inboxArchive.current();
+      return !!unseen && (unseen.waiting !== null || (isSessionUnread(stored, sessionId) && !isSessionMuted(stored, sessionId) &&
+        isSessionUnread(s.sessionUi, sessionId) && !isSessionMuted(s.sessionUi, sessionId)));
+    };
     const currentArchive = () => {
       const s = ref.current;
       return !!project && ownsOpening() && samePickerDraft(archiveStart, s) && s.view === archiveStart.view &&
@@ -15351,13 +15400,33 @@ export function App() {
         if (replyMount.current !== mount) return;
         if (!expected || !linkCurrent(ref.current, sessionId)) throw new Error('Session unavailable.');
       }
-      // Closed tabs must still reject archived targets. A restore includes
-      // its own explicit native expectation, even for a legacy local flag.
-      const archiveProof = restoring ? await archiveSync.review(sessionId) : null;
+      // Only an explicitly displayed archive or restore can open an
+      // archived owner. A failed review must never fall back to a bare ID.
+      const archiveProof = restoring || (displayArchive && currentArchiveDisplay())
+        ? await archiveSync.review(sessionId) : null;
+      if (displayArchive) {
+        const current = currentArchiveDisplay();
+        if (!current || !archiveProof || (search?.archive === 'native' && archiveProof !== true)) {
+          // No display request was made. Refreshing the inventory here
+          // would evict the current page and its keyboard selection.
+          if (!currentOpening()) return;
+          update(s => ({ ...s, pendingSessionId: null }));
+          if (current) returnToArchive?.();
+          pushToast('info', 'The archive changed. Check archived sessions in Search.');
+          return;
+        }
+        if (inboxArchive && ref.current.board.activeSessionId === sessionId) {
+          // An exact re-selection uses the active tab without reloading its
+          // transcript or resetting an in-progress edit.
+          update(s => ({ ...s, pendingSessionId: null }));
+          await handleSelectSession(sessionId);
+          return;
+        }
+      }
       if (restoring && (!expected || !archiveProof || !currentArchive())) {
         throw new Error('The archive changed. Check archived sessions in Search.');
       }
-      let snapshot = await openSessionAnywhere(sessionId, expected && !unseen?.archived ? {
+      let snapshot = await openSessionAnywhere(sessionId, expected ? {
         expectedWorkspace: expected.workspace, expectedCreatedAt: expected.createdAt,
         ...(archiveProof && { expectedArchived: archiveProof }),
       } : undefined);
@@ -15365,10 +15434,10 @@ export function App() {
       // archive can suppress a new open but cannot undo this one. Keep the
       // verified display and its own draft, leaving visibility flags alone.
       if (!currentOpening()) return;
-      if (link && (!expected || !verifiedHistoryDisplay(snapshot, sessionId, expected))) {
+      if ((link || displayArchive) && (!expected || !verifiedHistoryDisplay(snapshot, sessionId, expected))) {
         throw new Error('Session unavailable.');
       }
-      if ((unseen || inboxTab) && (!expected || !verifiedHistoryDisplay(snapshot, sessionId, expected))) {
+      if (((unseen && !displayArchive) || inboxTab) && (!expected || !verifiedHistoryDisplay(snapshot, sessionId, expected))) {
         // A resolved open may already have switched the host. Never mark a
         // replacement read or attach its response to the requested chat.
         update(s => ({ ...s, pendingSessionId: null }));
@@ -15422,7 +15491,7 @@ export function App() {
           ((search || project?.current || restoring) && snapshot.sessions.filter((row) => row.id === sessionId).length !== 1)) {
         throw new Error('This chat has moved or changed.');
       }
-      const approvedArchive = archiveProof && currentArchive() ? archiveProof : null;
+      const approvedArchive = restoring && archiveProof && currentArchive() ? archiveProof : null;
       if (restored && expected && !excluded) {
         if (latest.pendingSessionId !== sessionId) return;
         if (latest.composerOwner !== originOwner || !latest.closedTabs.includes(restored) ||
@@ -15511,7 +15580,7 @@ export function App() {
         // way; show the host's clean message (also for session-link chips —
         // never "unavailable") and keep the running turn + displayed session.
         pushToast('info', message);
-      } else if (unseen) {
+      } else if (unseen || inboxArchive) {
         pushToast('error', 'Could not open this chat. Check the Inbox and try again.');
       } else if (options.fromHistory) {
         pushToast('error', changed ? 'This chat moved or changed. Removed from closed tabs.' :
@@ -16154,7 +16223,7 @@ export function App() {
     rememberClosed(active ? [...closing.filter((tab) => tab !== active), active] : closing, cur);
   }
 
-  function tabRenameSession(s: AppState, tab: OpenTab) {
+  function tabRenameSession(s: AppState, tab: Pick<OpenTab, 'sessionId'>) {
     if (!workbenchInputAvailable(s) || selectionTransition(s) || s.tabSelection || s.renameBusy ||
         s.board.busy || s.board.cancelling || runningSessionIdsForTabs(s.board).has(tab.sessionId) ||
         s.pendingDelete?.hiddenIds.includes(tab.sessionId) || s.sessionUi.hidden.includes(tab.sessionId) ||
@@ -19588,7 +19657,7 @@ export function App() {
         void handleSaveSessionExport(id === 'save-session-markdown' ? 'markdown' : 'json');
         return;
       case 'delete-session': {
-        void handleOpenDelete(cur.board.activeSessionId);
+        void handleOpenDelete(cur.board.activeSessionId, paletteAnchor);
         return;
       }
       case 'undo':
@@ -19670,7 +19739,8 @@ export function App() {
     if (!session || cur.renameBusy || cur.renameOpen || !cur.board.activeSessionId ||
         cur.phase !== 'ready' || settingsActionLocked(cur) || selectionDisabledReason(cur.board) ||
         workerParentId(cur.board) !== null || sendInFlightRef.current) return null;
-    return { session_id: session.id, workspace: cur.board.workspacePath, title: session.title };
+    if (!Number.isSafeInteger(session.created_at)) return null;
+    return { session_id: session.id, created_at: session.created_at, workspace: cur.board.workspacePath, title: session.title };
   }
 
   function handleOpenRename(suggest = false) {
@@ -19697,16 +19767,16 @@ export function App() {
     resumePrompt('closing');
   }
 
-  // The same title/owner compare-and-swap protects the plain dialog,
-  // generated suggestions and an inline /rename. Never replace the transcript
-  // or a later title with a snapshot that completed in the background.
-  async function submitRename(title: string, target: TitleTarget | null, inline?: AppState) {
+  // Share the reviewed title across editors. Only /rename owns the composer
+  // draft, and only the modal should hand focus back to that composer.
+  async function submitRename(title: string, target: TitleTarget | null, source: AppState | 'sidebar' | 'dialog' = 'dialog') {
     const cur = ref.current;
+    const inline = typeof source === 'object' ? source : null;
     if (!target || cur.renameBusy || !ownsRename(cur, target) ||
-        (inline ? cur !== inline : !cur.renameOpen || cur.renameTarget !== target)) return;
+        (inline && cur !== inline) || (source === 'dialog' && (!cur.renameOpen || cur.renameTarget !== target))) return;
     const problem = validateSessionTitle(title) ?? unsafeTitle(title);
     if (problem) {
-      if (inline) pushToast('info', problem);
+      if (source !== 'dialog') pushToast('info', problem);
       else update((s) => ({ ...s, renameError: problem }));
       return;
     }
@@ -19738,13 +19808,13 @@ export function App() {
         renameOpen: false, renameTarget: null, renameSuggest: false,
         renameBusy: false, renameError: null, focusSignal: inline ? s.focusSignal + 1 : s.focusSignal,
       }));
-      if (!inline) resumePrompt('closing');
+      if (source === 'dialog') resumePrompt('closing');
       void refreshProjects(true);
       void refreshHomeOverview(true);
       pushToast('success', 'Session renamed.');
     } catch (reason) {
       if (ref.current.renameTarget !== target) return;
-      if (inline) {
+      if (source !== 'dialog') {
         update((s) => ({ ...s, renameBusy: false, renameTarget: null }));
         pushToast('error', 'Could not rename the chat. Check its current title and try again.');
       } else {
@@ -23632,6 +23702,43 @@ export function App() {
   const onNewSessionStable = useCallback(() => {
     void handleNewSession();
   }, []);
+  const prepareSidebarRename = useCallback<PrepareSidebarRename>(({ id, workspace, createdAt, label }) => {
+    // Recent is keyed by session, not by an individual open tab. Never
+    // switch projects or choose a duplicate tab on behalf of a rename.
+    const before = ref.current;
+    const eligible = (s: AppState) => {
+      if (s.board.workspacePath !== workspace || s.preferences.interfaceLayout !== 'side' ||
+          getContextMenuRequest() || s.attachmentRead) return;
+      const session = tabRenameSession(s, { sessionId: id });
+      if (session?.created_at !== createdAt || sessionTitle(session) !== label || unsafeTitle(session.title)) return;
+      const listed = s.board.sessions.filter(row => row.id === id);
+      if (listed.length === 1 && listed[0].title === session.title) return session;
+    };
+    const origin = eligible(before);
+    if (!origin) return null;
+    const owner = before.composerOwner + (before.board.activeSessionId === id ? 0 : 1);
+    return {
+      activate: mayFocus => handleSelectSession(id, { localOnly: true, focusComposer: mayFocus }),
+      review() {
+        const selectedTab = ref.current.preferences.activeTabId;
+        const target = renameTarget(ref.current);
+        if (target?.session_id !== id || target.workspace !== workspace ||
+            target.created_at !== createdAt || target.title !== origin.title) return null;
+        const current = () => {
+          const s = ref.current;
+          return windowFocusedRef.current && !document.hidden && s.composerOwner === owner &&
+            s.preferences.activeTabId === selectedTab && ownsRename(s, target) &&
+            eligible(s)?.title === origin.title;
+        };
+        if (!current()) return null;
+        return {
+          title: target.title,
+          current,
+          save: title => { if (current()) void submitRename(title, target, 'sidebar'); },
+        };
+      },
+    };
+  }, []);
   const onSelectSessionStable = useCallback((sessionId: string) => {
     // T62: rows from another project (All-projects rail / grouped sidebar)
     // open through `open_session_anywhere` without pre-switching the project;
@@ -23645,6 +23752,9 @@ export function App() {
     });
     if (target.inBoard) void handleSelectSession(sessionId);
     else void handleOpenSession(sessionId);
+  }, []);
+  const onOpenInboxArchiveStable = useCallback((inboxArchive: InboxArchive) => {
+    void handleOpenSession(inboxArchive.sessionId, { inboxArchive });
   }, []);
   const onOpenNewThreadDraftStable = useCallback(() => {
     // T71: the New thread draft row reopens the ephemeral draft from any view
@@ -29266,9 +29376,10 @@ export function App() {
       canActivate={(row) => currentSearchSession(row.id) && currentRecent(row) &&
         searchOwnerMatches(row, ref.current.board, ref.current.overview)}
       onOpenReference={openSearchReference}
-      onOpenSession={(row, current) => {
+      onOpenSession={(row, current, archived) => {
         const target = { sessionId: row.id, workspace: row.workspace_path, createdAt: row.created_at };
-        void handleOpenSession(row.id, { searchMatch: { target, current } });
+        const archive = archived ? (searchOverlay.archivedIds.includes(row.id) ? 'local' : 'native') : undefined;
+        void handleOpenSession(row.id, { searchMatch: { target, current, archive } });
       }}
       onOpenMatch={(target, current) => {
         void handleOpenSession(target.sessionId, { searchMatch: { target, current } });
@@ -29365,6 +29476,7 @@ export function App() {
           <Sidebar
             numberedTabs={numberedTabs && sidebarTabOrder}
             onOpenInboxTabs={inboxLayoutActive ? openInboxTabs : undefined}
+            onOpenInboxArchive={onOpenInboxArchiveStable}
             inboxTabsDisabled={inboxLayoutActive && (modalOpen || !!inboxTabsBlocked(state))}
             reserveDock={state.view === 'workbench' && state.workspaceDock.open && !coveredWorkbench}
             onClosePreview={sidebarPeek.visible ? sidebarPeek.close : undefined}
@@ -29414,6 +29526,7 @@ export function App() {
             onOpenNewThreadDraft={onOpenNewThreadDraftStable}
             onDismissRow={onDismissRowStable}
             onSelectSession={onSelectSessionStable}
+            onPrepareSidebarRename={prepareSidebarRename}
             onOpenProjectMenu={onOpenProjectMenuStable}
             onOpenSettings={onOpenSettingsStable}
             sessionMenuId={state.sessionMenu?.sessionId ?? null}

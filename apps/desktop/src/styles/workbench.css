@@ -7869,6 +7869,18 @@ body:has(> .context-menu) .toast-stack:not([inert]) {
   position: relative;
 }
 
+.session-row-wrap[data-rename-press] > .session-row.is-loading:disabled { pointer-events: none; }
+
+.session-row-wrap .session-row-rename {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  height: 30px;
+  padding: 3px 8px;
+  font-size: 13px;
+}
+
 .session-row-actions {
   position: absolute;
   top: 50%;

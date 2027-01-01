@@ -38,6 +38,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ComponentProps,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
@@ -87,6 +88,7 @@ import type { ContextMenuPoint } from '../lib/contextMenu';
 import { PROJECT_MENU_ID } from './ProjectMenu';
 import { useTabHints } from './TabHints';
 import { SidebarSession, type SidebarSessionActions } from './SidebarSession';
+import { useRenameOrder, useSidebarRename, type PrepareSidebarRename } from './SidebarRename';
 import { SidebarListAnchor } from './SidebarListAnchor';
 import { InboxList } from './Inbox';
 import { InboxTabsButton } from './InboxTabs';
@@ -170,6 +172,7 @@ function SidebarImpl({
   allSessions,
   /** T66: the bare new-thread draft row was clicked. */
   onOpenNewThreadDraft,
+  onOpenInboxArchive,
   onDismissRow,
   newThreadDraft = null,
   scope = 'current',
@@ -198,6 +201,7 @@ function SidebarImpl({
   onSearchClosedTabs,
   onOpenSettings,
   onSelectSession,
+  onPrepareSidebarRename,
   onOpenProjectMenu,
   sessionMenuId,
   onOpenSessionMenu,
@@ -236,6 +240,7 @@ function SidebarImpl({
   allSessions?: readonly SessionDto[];
   /** T66: click on the bare new-thread draft row. */
   onOpenNewThreadDraft?: () => void;
+  onOpenInboxArchive?: ComponentProps<typeof InboxList>['onOpenInboxArchive'];
   onDismissRow?: DismissRow;
   /**
    * T71: the started ephemeral new-thread draft, or null when the New session
@@ -292,6 +297,7 @@ function SidebarImpl({
   onNewSession: () => void;
   onSearchClosedTabs?: ShowClosedSearch;
   onSelectSession: (sessionId: string) => void;
+  onPrepareSidebarRename?: PrepareSidebarRename;
   /** Open the shared recent-project/scope menu anchored to the sidebar switcher. */
   onOpenProjectMenu: (anchor: HTMLElement) => void;
   /** Session whose row action menu is open (null when closed). */
@@ -334,13 +340,14 @@ function SidebarImpl({
   const dragRef = useRef<{
     handle: HTMLDivElement; pointerId: number; startX: number; startWidth: number; desired: number; width: number;
   } | null>(null);
+  const renameOrder = useRenameOrder(sessions, workspacePath, activeSessionId);
   const model = useMemo(
     () =>
       buildSidebarModel({
         projects,
         overview,
         workspacePath,
-        sessions,
+        sessions: renameOrder.ordered,
         pinnedIds,
         archivedIds,
         hiddenIds,
@@ -351,7 +358,7 @@ function SidebarImpl({
       projects,
       overview,
       workspacePath,
-      sessions,
+      renameOrder.ordered,
       pinnedIds,
       archivedIds,
       hiddenIds,
@@ -746,11 +753,14 @@ function SidebarImpl({
   // A replaced chat (including a reused UUID) gets a different row identity.
   const rowActions = useRef<SidebarSessionActions | null>(null);
   const rowHandlers = new Map<string, SectionRowProps['handle']>();
+  const rename = useSidebarRename(ready && !resyncing && !locked && !projectMenuOpen && !sessionMenuId &&
+    !tabSections?.selection && !onClosePreview && layout === 'side' ? onPrepareSidebarRename : undefined);
   const dismissRow = !ready || pending || locked || projectMenuOpen || sessionMenuId ||
     tabSections?.selection ? undefined : onDismissRow;
   useLayoutEffect(() => {
     rowActions.current = {
       handlers: rowHandlers,
+      rename,
       dismiss: dismissRow,
       select: (id) => {
         onClosePreview?.();
@@ -794,6 +804,8 @@ function SidebarImpl({
         digit={tabId ? numbers.digit(tabId) : undefined}
         shortcut={tabId ? numbers.shortcut(tabId) : undefined}
         identity={identity}
+        editing={active && !loading && !running && !row.isChild && rename.editing?.identity === identity
+          ? rename.editing : undefined}
         createdAt={created_at}
         actions={rowActions}
         id={id}
@@ -886,6 +898,7 @@ function SidebarImpl({
     <aside
       ref={asideRef}
       id="app-sidebar"
+      onPointerDownCapture={rename.editing ? renameOrder.start : undefined}
       className="app-sidebar"
       aria-label={onClosePreview ? 'Sidebar preview' : 'Navigation, projects and sessions'}
       data-sidebar-preview={onClosePreview ? 'true' : undefined}
@@ -1041,6 +1054,7 @@ function SidebarImpl({
             overviewError={overviewError}
             overviewTruncated={overviewMayBeTruncated(overview)}
             onSelectSession={onSelectSession}
+            onOpenInboxArchive={onOpenInboxArchive}
             onOpenNewThreadDraft={onOpenNewThreadDraft ?? onNewSession}
             onDismissRow={dismissRow}
             onOpenSessionMenu={onOpenSessionMenu}

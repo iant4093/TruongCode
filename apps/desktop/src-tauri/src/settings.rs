@@ -1671,6 +1671,8 @@ pub(crate) enum LocalFeature {
     AnthropicThinkingUpdates,
     #[serde(rename = "openai_responses_websocket")]
     OpenAiResponsesWebSocket,
+    #[serde(rename = "openai_concise_responses")]
+    OpenAiConciseResponses,
     McpAppViews,
     // Only dedicated commands may toggle these preferences.
     #[serde(skip_deserializing)]
@@ -1687,6 +1689,7 @@ impl LocalFeature {
             Self::AnthropicThinkingTitles => "anthropic_thinking_titles",
             Self::AnthropicThinkingUpdates => "anthropic_thinking_updates",
             Self::OpenAiResponsesWebSocket => "openai_responses_websocket",
+            Self::OpenAiConciseResponses => "openai_concise_responses",
             Self::McpAppViews => "mcp_app_views",
             Self::CompatibleSkills => "compatible_skills",
             Self::GoogleDecisions => "google_decisions",
@@ -1703,6 +1706,7 @@ impl LocalFeature {
             Self::AnthropicThinkingTitles => config.anthropic_thinking_titles,
             Self::AnthropicThinkingUpdates => config.anthropic_thinking_updates,
             Self::OpenAiResponsesWebSocket => config.openai_responses_websocket,
+            Self::OpenAiConciseResponses => config.openai_concise_responses,
             Self::McpAppViews => config.mcp_app_views,
             Self::CompatibleSkills => config.compatible_skills,
             Self::OpenAiDecisions => config.openai_decisions,
@@ -1782,6 +1786,8 @@ pub fn build_settings_overview(config_path: &Path, table: &toml::Table) -> Setti
         thinking_updates_blocked: false,
         openai_responses_websocket: LocalFeature::OpenAiResponsesWebSocket.saved(table),
         openai_responses_websocket_blocked: false,
+        openai_concise_responses: LocalFeature::OpenAiConciseResponses.saved(table),
+        openai_concise_responses_blocked: false,
         mcp_app_views: LocalFeature::McpAppViews.saved(table),
         mcp_app_views_blocked: false,
         session_control: table.get("session_control").and_then(toml::Value::as_bool) == Some(true),

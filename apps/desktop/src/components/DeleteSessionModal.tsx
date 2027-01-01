@@ -31,7 +31,7 @@ export function DeleteSessionModal({
   ready: boolean;
   busy: boolean;
   error: string | null;
-  onCancel: () => void;
+  onCancel: (reason?: 'backdrop') => void;
   onConfirm: () => void;
 }) {
   const panelRef = useRef<HTMLDivElement>(null);
@@ -94,7 +94,7 @@ export function DeleteSessionModal({
     <div
       className="modal-backdrop"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !busy) onCancel();
+        if (event.target === event.currentTarget && !busy) onCancel('backdrop');
       }}
     >
       <div
@@ -137,7 +137,7 @@ export function DeleteSessionModal({
             ref={cancelRef}
             type="button"
             className="button"
-            onClick={onCancel}
+            onClick={() => onCancel()}
             disabled={busy}
           >
             Cancel

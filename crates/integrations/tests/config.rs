@@ -3306,6 +3306,41 @@ fn provider_status_and_app_view_preferences_require_separate_trusted_opt_ins() {
 }
 
 #[test]
+fn concise_responses_require_trusted_consent_and_accept_project_vetoes() {
+    assert!(!Config::default().openai_concise_responses);
+    for (global, project, expected) in [
+        ("", "", false),
+        ("", "true", false),
+        ("false", "true", false),
+        ("'true'", "true", false),
+        ("1", "", false),
+        ("true", "", true),
+        ("true", "true", true),
+        ("true", "false", false),
+        ("true", "'true'", false),
+        ("true", "{ enabled = true }", false),
+    ] {
+        let f = Fixture::new();
+        let line = |value: &str| format!("openai_concise_responses = {value}\n");
+        if !global.is_empty() {
+            f.write_global(&line(global));
+        }
+        if !project.is_empty() {
+            f.write_project(&line(project));
+        }
+        let config = load_config(&f.paths).unwrap();
+        assert_eq!(
+            config.openai_concise_responses, expected,
+            "{global} / {project}"
+        );
+        assert!(!config.openai_responses_websocket && !config.openai_decisions);
+    }
+    let f = Fixture::new();
+    f.write_global("openai_responses_websocket = true\nopenai_decisions = true\n");
+    assert!(!load_config(&f.paths).unwrap().openai_concise_responses);
+}
+
+#[test]
 fn responses_websocket_requires_a_trusted_boolean_and_respects_project_vetoes() {
     assert!(!Config::default().openai_responses_websocket);
     for (global, project, expected) in [
