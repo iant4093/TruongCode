@@ -74,6 +74,9 @@ export function FindBar({
   const optionId = (index: number) => listId + '-' + index;
   const hint = total > FIND_HIGHLIGHT_LIMIT
     ? 'The nearest ' + FIND_HIGHLIGHT_LIMIT + ' matches are highlighted.' : undefined;
+  const selectionHint = total && !open
+    ? 'Shift+F10 offers Select match in transcript for a fully visible result. Press Shift+F10 again for message actions.'
+    : undefined;
   function browse(index: number, from: 'query' | 'control' | 'wheel' = 'query') {
     if (index < 0 || index >= total || (from !== 'query' && changed)) return false;
     let choices = rows;
@@ -234,7 +237,10 @@ export function FindBar({
         type="text"
         className="find-input"
         aria-label="Find in session"
+        title={selectionHint}
+        aria-keyshortcuts="Shift+F10"
         aria-description={[
+          selectionHint,
           onBack && 'Shift and Tab focuses Return to Quick switcher.',
           previews.length > 0 && 'Use Up and Down to preview matches. Enter jumps to the selected match.',
           total > FIND_PREVIEW_LIMIT && previews.length > 0 &&
@@ -248,9 +254,9 @@ export function FindBar({
         value={query}
         spellCheck={false}
         autoComplete="off"
-        onCompositionStart={() => { composingQuery.current = true; }}
-        onCompositionEnd={() => { composingQuery.current = false; }}
-        onBlur={() => { composingQuery.current = false; }}
+        onCompositionStart={event => { composingQuery.current = true; event.currentTarget.dataset.composing = 'true'; }}
+        onCompositionEnd={event => { composingQuery.current = false; delete event.currentTarget.dataset.composing; }}
+        onBlur={event => { composingQuery.current = false; delete event.currentTarget.dataset.composing; }}
         onChange={(event) => {
           setCursor(null);
           onQueryChange(event.target.value);

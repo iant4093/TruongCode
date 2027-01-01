@@ -295,7 +295,38 @@ pub(crate) struct GlobalFile {
 impl GlobalFile {
     pub(crate) fn open(paths: &ConfigPaths) -> Result<Self, &'static str> {
         let (path, directory) = destination(paths)?;
-        let bytes = preference_store::read(&path, LIMIT)
+        Self::read(path, directory, LIMIT)
+    }
+
+    pub(crate) fn open_models(paths: &ConfigPaths) -> Result<Self, &'static str> {
+        if paths.model_catalog.is_some() {
+            return Err(INVALID);
+        }
+        let (config, _) = destination(paths)?;
+        let (path, directory) = user_file(&paths.user_model_catalog())?;
+        if path != config.with_file_name("models.toml") {
+            return Err(INVALID);
+        }
+        Self::read(path, directory, crate::gateway_models::MAX_CATALOG_BYTES)
+    }
+
+    pub(crate) fn catalog_text(&self) -> Result<Option<&str>, &'static str> {
+        self.bytes.as_ref().map(|_| self.text()).transpose()
+    }
+
+    pub(crate) fn catalog_matches(&self, paths: &ConfigPaths, expected: Option<&str>) -> bool {
+        self.directory.is_current()
+            && Self::open_models(paths).is_ok_and(|next| {
+                self.path == next.path && next.catalog_text().is_ok_and(|text| text == expected)
+            })
+    }
+
+    fn read(
+        path: PathBuf,
+        directory: WorkspaceDirectory,
+        limit: u64,
+    ) -> Result<Self, &'static str> {
+        let bytes = preference_store::read(&path, limit)
             .map_err(|_| INVALID)?
             .map(Zeroizing::new);
         if !directory.is_current() {

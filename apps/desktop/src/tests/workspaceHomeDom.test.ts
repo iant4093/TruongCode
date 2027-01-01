@@ -188,3 +188,61 @@ it('does not open a folder selector on an unbound chord or leak failed picker de
   expect(host.textContent).not.toContain('/other/private/path');
   expect(submit).not.toHaveBeenCalled();
 });
+
+it('keeps both draft choice and confirmation reachable without accepting implicit Enter', async () => {
+  const folders = [{ label: 'notes', workspace: '/work/notes' }, { label: 'idea', workspace: '/work/idea' }];
+  await render({ startAtHome: false, draftFolders: folders });
+  const choices = [...host.querySelectorAll<HTMLButtonElement>('.workspace-draft-folder')];
+  const tab = (options: KeyboardEventInit = {}) => {
+    const event = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true, ...options });
+    document.activeElement!.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  expect(document.activeElement).toBe(input());
+  for (const options of [{ isComposing: true }, { altKey: true }, { ctrlKey: true }, { metaKey: true }]) {
+    expect(tab(options)).toBe(false);
+    expect(document.activeElement).toBe(input());
+  }
+  expect(tab({ shiftKey: true })).toBe(true);
+  expect(document.activeElement).toBe(choices[1]);
+  tab({ shiftKey: true });
+  expect(document.activeElement).toBe(choices[0]);
+  await act(async () => choices[0].click());
+  expect(document.activeElement).toBe(input());
+  expect(input().value).toBe('/work/notes');
+  for (const options of [{}, { repeat: true }, { isComposing: true }]) {
+    const event = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...options });
+    input().dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+  }
+  tab();
+  expect(document.activeElement).toBe(host.querySelector('.workspace-browse'));
+  tab();
+  expect(document.activeElement).toBe(host.querySelector('.workspace-actions .button'));
+  tab();
+  expect(document.activeElement).toBe(confirm());
+  expect(submit).not.toHaveBeenCalled();
+  await act(async () => confirm().click());
+  expect(submit).toHaveBeenCalledExactlyOnceWith('/work/notes');
+});
+
+it('keeps Home review and a pending native folder choice separate from draft suggestions', async () => {
+  const draftFolders = [{ label: 'notes', workspace: '/work/notes' }];
+  home.mockResolvedValueOnce('/Users/home');
+  await render({ draftFolders });
+  expect(host.querySelector('.workspace-draft-folder')).toBeNull();
+  expect(input().value).toBe('/Users/home');
+  await act(async () => root.render(null));
+  await render({ startAtHome: false, draftFolders });
+  const folder = host.querySelector<HTMLButtonElement>('.workspace-draft-folder')!;
+  let finish!: (value: string) => void;
+  browse.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  await act(async () => host.querySelector<HTMLButtonElement>('.workspace-browse')!.click());
+  expect(folder.disabled).toBe(true);
+  await act(async () => folder.click());
+  expect(input().value).toBe('/work/team');
+  await act(async () => finish('/chosen/folder'));
+  expect(input().value).toBe('/chosen/folder');
+  expect(folder.disabled).toBe(false);
+  expect(submit).not.toHaveBeenCalled();
+});

@@ -164,7 +164,8 @@ impl Saved {
 
 impl Menu {
     pub(in crate::tui) fn can_browse(&self) -> bool {
-        matches!(self.phase, Phase::Edit)
+        self.selection.is_none()
+            && matches!(self.phase, Phase::Edit)
             && self.question.is_empty()
             && self.history.is_empty()
             && self.saved.origin.is_none()

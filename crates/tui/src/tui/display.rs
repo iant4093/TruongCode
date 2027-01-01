@@ -470,7 +470,7 @@ impl Setting {
             Self::Hints => "Hide idle prompt shortcuts. F1 opens help. Prompts for approval and busy controls stay visible.",
             Self::RememberTabs => "Reopen tabs for this project. Saves up to 64 chat IDs and dates.",
             Self::Tabs => "Auto shows two or more open tabs. Ctrl+X T still works with the strip hidden.",
-            Self::Mouse => "Drag within a message and press Ctrl+Y to copy. Turn capture off for terminal selection. PgUp and PgDn still scroll.",
+            Self::Mouse => "With manual copy, drag in one message. Ctrl+Y copies, Ctrl+B asks. Disable for terminal selection. PgUp/PgDn scroll.",
             Self::NewChatLocation => "Ctrl+N, /new and /clear start in the current project or the launch directory. Finish active work before changing projects.",
             Self::FoldPrompts => "Hide sent prompts over 1 KiB or 8 lines. Hidden text stays out of Find, visible exports and side questions.",
             Self::TurnTokens => "Show recorded tokens under replies in the private transcript. Include per-step totals and cache hits in the detailed view.",

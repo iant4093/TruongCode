@@ -1646,6 +1646,67 @@ it.each([false, true])('hands off only on explicit Find close in a worker or pri
   });
 });
 
+it.each(['exact', 'refold', 'focus', 'permission', 'stale'])(
+  'selects the painted Find range only on an explicit current keyboard action (%s)', async reason => {
+    await visibleFind(false, async (scroller, flush) => {
+      const original = Object.getOwnPropertyDescriptor(document, 'elementsFromPoint');
+      await type('.composer-input', 'keep this draft');
+      const editor = get('.composer-input') as HTMLTextAreaElement;
+      act(() => { editor.focus(); editor.setSelectionRange(3, 7, 'backward'); });
+      const prompt = reason === 'refold';
+      await key('f', { code: 'KeyF', ctrlKey: true }, editor);
+      await type('.find-input', prompt ? 'last line' : 'IS A HIT');
+      flush();
+      const mark = get('[data-find-current]');
+      mark.getBoundingClientRect = () => new DOMRect(15, 190 - scroller.scrollTop, 60, 12);
+      Object.defineProperty(document, 'elementsFromPoint', {
+        configurable: true, value: () => [get(prompt ? '.turn-bubble-text' : '.turn-feed strong')],
+      });
+      try {
+        const input = get('.find-input');
+        expect(document.activeElement).toBe(input);
+        await key('F10', { shiftKey: true }, input);
+        const action = document.querySelector<HTMLButtonElement>('[data-menu-item="select-match"]')!;
+        expect(action).toBeTruthy();
+        await key('End', {}, document.activeElement!);
+        expect(document.activeElement).toBe(action);
+        if (reason === 'stale') mark.dataset.findMatch = '7';
+        await act(async () => action.click());
+        expect(document.getSelection()?.isCollapsed).toBe(true);
+        if (reason === 'focus') act(() => editor.focus());
+        if (reason === 'permission') {
+          const request = { id: 'test', action: 'read' as const, target: 'workspace.txt', session_id: SESSION_ID };
+          await act(async () => bridge.agent?.({ payload: { type: 'permission_requested', request } }));
+        }
+        flush();
+        if (reason === 'exact') {
+          expect(document.activeElement).toBe(scroller);
+          expect(resolveQuoteSelection()).toMatchObject({ role: 'assistant', text: 'is a hit', messageId: 'answer' });
+          expect(get('.find-input')).toBeNull();
+          expect(get('.composer-quote-text')).toBeNull();
+          expect(get('.side-question')).toBeNull();
+        } else {
+          expect(document.getSelection()?.isCollapsed).toBe(true);
+          if (reason === 'stale') expect(document.activeElement).toBe(input);
+          if (reason === 'focus') expect(document.activeElement).toBe(editor);
+          if (reason === 'refold') {
+            expect(get('.turn-bubble-text').classList.contains('is-folded')).toBe(true);
+            expect(document.activeElement).toBe(scroller);
+          }
+          if (reason === 'permission') expect(get('[role=alertdialog] .permission-target')?.textContent).toBe('workspace.txt');
+        }
+        expect([editor.value, editor.selectionStart, editor.selectionEnd, editor.selectionDirection])
+          .toEqual(['keep this draft', 3, 7, 'backward']);
+        expect(bridge.invoke.mock.calls.some(([name]) => /send|aside|clipboard|steer/.test(name))).toBe(false);
+      } finally {
+        document.getSelection()?.removeAllRanges();
+        if (original) Object.defineProperty(document, 'elementsFromPoint', original);
+        else Reflect.deleteProperty(document, 'elementsFromPoint');
+      }
+    });
+  },
+);
+
 it('keeps the original editor selection and yields to a later editor, selection, or permission', async () => {
   await visibleFind(false, async (scroller, flush) => {
     await type('.composer-input', 'Keep selected text');

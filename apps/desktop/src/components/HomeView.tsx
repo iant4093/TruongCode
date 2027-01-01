@@ -36,6 +36,7 @@ export function HomeView({
   currentWorkspacePath,
   pendingSessionId,
   projectDisabled,
+  switchBlocked,
   newSessionShortcut,
   ariaShortcuts,
   onCreateSession,
@@ -68,6 +69,7 @@ export function HomeView({
   currentWorkspacePath: string;
   pendingSessionId: string | null;
   projectDisabled: boolean;
+  switchBlocked?: string;
   newSessionShortcut: string;
   /** T50: effective `aria-keyshortcuts` per editable action (unbound omitted). */
   ariaShortcuts?: ShortcutAria;
@@ -195,6 +197,7 @@ export function HomeView({
                     const isCurrent = sameProjectPath(project.path, current);
                     const activity = byProject?.get(project.path);
                     const status = activity && projectActivityLabel(activity);
+                    const blocked = !isCurrent && switchBlocked;
                     const target: HomeProject = { name: project.name, path: project.path, ...(activity && { activity }) };
                     return (
                       <li key={project.path}>
@@ -204,7 +207,9 @@ export function HomeView({
                           data-result-item=""
                           data-project-path={project.path}
                           aria-keyshortcuts={RESULT_KEYS}
-                          onClick={() => onOpenProject(project.path)}
+                          aria-disabled={blocked ? true : undefined}
+                          aria-description={blocked || undefined}
+                          onClick={() => { if (!blocked) onOpenProject(project.path); }}
                           onContextMenu={
                             onProjectMenu
                               ? (event) => {
@@ -238,7 +243,7 @@ export function HomeView({
                           disabled={projectDisabled}
                           title={`${project.path} · ${project.session_count} session${
                             project.session_count === 1 ? '' : 's'
-                          }${status ? ' · ' + status : ''}`}
+                          }${status ? ' · ' + status : ''}${blocked ? ' · ' + blocked : ''}`}
                           aria-current={isCurrent ? 'true' : undefined}
                         >
                           <span className="home-project-icon" aria-hidden="true">

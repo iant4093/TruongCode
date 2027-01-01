@@ -32,7 +32,7 @@ const FIXTURE = `
       </div>
       <div class="turn-response">
         <div class="turn-feed" data-quote-role="assistant" data-quote-message-id="assistant-2">
-          <div class="md-body" id="md-body">
+          <div class="md-body" id="md-body" data-find-message-id="assistant-2">
             <p id="p1">Assistant first paragraph.</p>
             <pre class="md-code"><code id="code1">const value = 1;</code></pre>
             <p id="p2">Second paragraph.</p>
@@ -109,6 +109,108 @@ afterEach(() => {
 });
 
 describe('T46 transcript selection resolution', () => {
+  it.each([undefined, '', 'assistant-1'])('keeps a live quote without a held source for body id %s', id => {
+    const body = el('md-body');
+    if (id === undefined) delete body.dataset.findMessageId;
+    else body.dataset.findMessageId = id;
+    const quote = resolveQuoteSelection(selectAllOf('p1'))!;
+    expect(quote).toMatchObject({ role: 'assistant', messageId: null, text: 'Assistant first paragraph.' });
+    expect(currentTranscriptSelection(quote)?.raw).toBe(quote.text);
+    body.dataset.findMessageId = 'assistant-2';
+    expect(currentTranscriptSelection(quote)).toBeUndefined();
+    expect(resolveQuoteSelection()?.messageId).toBe('assistant-2');
+  });
+
+  it('requires one direct source for a selection even when earlier messages or tools repeat the words', () => {
+    const body = el('md-body');
+    const earlier = body.cloneNode(false) as HTMLElement;
+    earlier.removeAttribute('id');
+    earlier.textContent = el('p1').textContent;
+    earlier.dataset.findMessageId = 'assistant-1';
+    body.before(earlier);
+    const start = earlier.firstChild!;
+    expect(resolveQuoteSelection(selectText(start, 0, start, 9))?.messageId).toBeNull();
+    expect(resolveQuoteSelection(selectText(start, 0, el('p1').firstChild!, 9))?.messageId).toBeNull();
+    expect(resolveQuoteSelection(selectAllOf('p1'))?.messageId).toBe('assistant-2');
+    for (const id of ['tool-output', 'reasoning-text', 'compaction-text']) {
+      const item = el(id);
+      item.textContent = earlier.textContent;
+      item.closest<HTMLElement>('.md-body')?.setAttribute('data-find-message-id', 'assistant-2');
+      expect(resolveQuoteSelection(selectAllOf(id))).toMatchObject({ text: item.textContent, messageId: null });
+    }
+  });
+
+  it('retires a selected reply after replacing its body around unchanged text nodes', () => {
+    const body = el('md-body');
+    const captured = resolveQuoteSelection(selectAllOf('p1'))!;
+    const replacement = body.cloneNode(false);
+    body.replaceWith(replacement);
+    while (body.firstChild) replacement.appendChild(body.firstChild);
+    expect(resolveQuoteSelection(selectAllOf('p1'))).toEqual(captured);
+    expect(currentTranscriptSelection(captured)).toBeUndefined();
+  });
+
+  it('keeps layout only inside a single reply code element, including backward selections across syntax spans', () => {
+    const code = el('code1');
+    const body = el('md-body');
+    code.innerHTML = '<span>before:\n\t</span><span>  emit("two  words")</span><span>\nafter</span>';
+    const first = code.firstChild!.firstChild!;
+    const last = code.children[1].firstChild!;
+    const selection = document.getSelection()!;
+    selection.setBaseAndExtent(last, last.textContent!.length, first, 'before:\n'.length);
+    const captured = resolveQuoteSelection(selection)!;
+    expect(captured).toMatchObject({
+      role: 'assistant', messageId: 'assistant-2', layout: 'code', text: '\t  emit("two  words")',
+    });
+    expect(currentTranscriptSelection(captured)?.raw).toBe(captured.text);
+    code.hidden = true;
+    expect(currentTranscriptSelection(captured)).toBeUndefined();
+    code.hidden = false;
+    body.dataset.findMessageId = 'earlier';
+    expect(currentTranscriptSelection(captured)).toBeUndefined();
+    expect(resolveQuoteSelection()).toMatchObject({ layout: 'code', messageId: null, text: captured.text });
+    const inline = body.appendChild(document.createElement('code'));
+    inline.textContent = 'item  name';
+    expect(resolveQuoteSelection(selectText(first, 0, inline.firstChild!, 4))?.layout).toBeUndefined();
+    expect(resolveQuoteSelection(selectText(el('p1').firstChild!, 0, last, 7))?.layout).toBeUndefined();
+    expect(resolveQuoteSelection(selectText(inline.firstChild!, 0, inline.firstChild!, 10))?.text).toBe('item  name');
+  });
+
+  it('recognizes immediately adjacent WebKit carets only when no prose is included', () => {
+    const paragraph = el('p1');
+    paragraph.innerHTML = 'Try <code>alpha  deep</code> next';
+    const from = paragraph.firstChild as Text, to = paragraph.lastChild as Text;
+    const code = paragraph.querySelector('code')!;
+    const selection = selectText(from, from.length, to, 0);
+    const exact = resolveQuoteSelection(selection)!;
+    expect(exact).toMatchObject({ layout: 'code', text: 'alpha  deep' });
+    code.hidden = true;
+    expect(currentTranscriptSelection(exact)).toBeUndefined();
+    code.hidden = false;
+    selection.setBaseAndExtent(code.firstChild!, 11, from, from.length);
+    expect(resolveQuoteSelection()?.text).toBe('alpha  deep');
+    expect(resolveQuoteSelection(selectText(from, from.length - 1, to, 0))?.layout).toBeUndefined();
+    expect(resolveQuoteSelection(selectText(from, from.length, to, 1))?.layout).toBeUndefined();
+  });
+
+  it('does not borrow the final reply id for code in an expanded earlier progress reply', () => {
+    const body = el('md-body');
+    const progress = body.parentElement!.appendChild(document.createElement('details'));
+    progress.className = 'turn-progress-message';
+    progress.open = true;
+    progress.append(body);
+    el('code1').textContent = '\t  echo  hello';
+    const earlier = resolveQuoteSelection(selectAllOf('code1'))!;
+    expect(earlier).toMatchObject({ layout: 'code', messageId: null, text: '\t  echo  hello' });
+    progress.open = false;
+    expect(currentTranscriptSelection(earlier)).toBeUndefined();
+    const other = el('compaction-text').appendChild(document.createElement('code'));
+    other.textContent = '  do  this';
+    const selected = resolveQuoteSelection(selectText(other.firstChild!, 0, other.firstChild!, 10))!;
+    expect(selected.layout).toBeUndefined();
+    expect(selected.text).toBe('do this');
+  });
+
   it('retains unchanged streaming text across deltas but not across owner or persisted source replacement', () => {
     const original = buildTurnsFromMessages([userMessage(MESSAGE_ID, 'User message')])[0]!;
     const turn = { ...original, status: 'streaming' as const };

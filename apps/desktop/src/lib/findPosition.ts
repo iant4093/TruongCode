@@ -69,9 +69,9 @@ export interface FindPosition {
   pinned: boolean;
 }
 
-/** Only the exact visible result is eligible for keyboard handoff. Hold
- * the measured nodes for one frame, never search again by text or ordinal. */
-export function findDestination(scroller: HTMLElement, start?: FindPoint, end?: FindPoint) {
+/** Hold the exact measured endpoints. Never resolve a second result by
+ * ordinal or by its spelling after the user has acted on this one. */
+export function findResultRange(scroller: HTMLElement, start?: FindPoint, end?: FindPoint) {
   const doc = scroller.ownerDocument;
   if (!start || !end || !scroller.isConnected || doc.getSelection()?.isCollapsed === false) return null;
   const section = start.node.parentElement?.closest<HTMLElement>('.turn-request-row, .turn-response');
@@ -86,22 +86,33 @@ export function findDestination(scroller: HTMLElement, start?: FindPoint, end?: 
   const range = doc.createRange();
   range.setStart(start.node, start.offset);
   range.setEnd(end.node, end.offset);
+  const current = () => scroller.isConnected && scroller.contains(turn) &&
+    turn.dataset.turnId === turnId && section.parentElement === turn &&
+    !section.closest('[inert], [hidden], [aria-hidden="true"]') && doc.getSelection()?.isCollapsed !== false;
+  // The live range also catches a text replacement inside a reused node.
+  const sameRange = () => !range.collapsed && range.startContainer === start.node &&
+    range.startOffset === start.offset && range.endContainer === end.node && range.endOffset === end.offset;
+  return { turnId, section, prompt, range, current, sameRange };
+}
+
+/** Only the exact visible result is eligible for keyboard handoff. */
+export function findDestination(scroller: HTMLElement, start?: FindPoint, end?: FindPoint) {
+  const hit = findResultRange(scroller, start, end);
+  if (!hit || !start) return null;
+  const { turnId, section, prompt, range } = hit;
+  const doc = scroller.ownerDocument;
   const visible = () => {
-    // The live range also catches a text replacement inside a reused node.
-    if (range.startContainer !== start.node || range.startOffset !== start.offset ||
-        range.endContainer !== end.node || range.endOffset !== end.offset) return false;
+    if (!hit.sameRange()) return false;
     const clip = start.node.parentElement?.closest('.md-body table, .md-body pre');
     const bar = scroller.previousElementSibling;
-    return !range.collapsed && findHitPosition(range.getClientRects?.(), scroller.getBoundingClientRect(),
+    return findHitPosition(range.getClientRects?.(), scroller.getBoundingClientRect(),
       clip?.getBoundingClientRect(), bar?.matches('.find-bar') ? bar.getBoundingClientRect() : undefined) === 'visible';
   };
   if (!visible()) return null;
   return {
     turnId, prompt,
     focus(position: string) {
-      if (section.closest('[inert], [hidden], [aria-hidden="true"]') || !scroller.isConnected ||
-          !scroller.contains(turn) || turn.dataset.turnId !== turnId ||
-          section.parentElement !== turn || doc.getSelection()?.isCollapsed === false) return false;
+      if (!hit.current()) return false;
       // Closing Find may fold this exact prompt or retire its expanded text.
       const view = scroller.getBoundingClientRect();
       const box = section.getBoundingClientRect();

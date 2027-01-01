@@ -26,6 +26,7 @@
 //! [`cli::run`].
 
 pub mod cli;
+pub mod gateway_models;
 pub mod local_context;
 pub mod model_prompt;
 pub mod questions;

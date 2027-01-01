@@ -117,12 +117,19 @@ function source(card: MessageQuote, board: Source) {
   }
   const raw = parts.map(([, text]) => text).join('\n\n');
   if (!safe(raw)) return null;
-  const visible = normalizeQuoteText(raw);
-  const rendered = capQuoteText(visible) !== card.text &&
-    !parts.some(([owner, text]) => owner === card.messageId && normalizeQuoteText(text).includes(card.text));
-  if (rendered && (card.role !== 'assistant' ||
-      !parts.some(([owner, text]) => owner === card.messageId && containsRenderedQuote(text, card.text)))) return null;
-  return JSON.stringify([workspacePath, chat.id, chat.created_at, card.role, card.text, card.turnId,
+  if (card.layout === 'code') {
+    // A rendered excerpt or a whitespace-equivalent line can't prove
+    // the literal content of the selected code.
+    if (card.role !== 'assistant' || !parts.some(([owner, text]) =>
+      owner === card.messageId && text.replace(/\r\n?/g, '\n').includes(card.text))) return null;
+  } else {
+    const visible = normalizeQuoteText(raw);
+    const rendered = capQuoteText(visible) !== card.text &&
+      !parts.some(([owner, text]) => owner === card.messageId && normalizeQuoteText(text).includes(card.text));
+    if (rendered && (card.role !== 'assistant' ||
+        !parts.some(([owner, text]) => owner === card.messageId && containsRenderedQuote(text, card.text)))) return null;
+  }
+  return JSON.stringify([workspacePath, chat.id, chat.created_at, card.role, card.layout, card.text, card.turnId,
     request.createdAt, card.messageId, posted, parts]);
 }
 
@@ -135,7 +142,8 @@ export function rememberQuoteOrigin(card: MessageQuote, board: Source) {
 }
 
 export function inheritQuoteOrigin(before: MessageQuote, after: MessageQuote | undefined) {
-  if (!after || before.id !== after.id || before.role !== after.role || before.detail !== after.detail ||
+  if (!after || before.id !== after.id || before.role !== after.role || before.layout !== after.layout ||
+      before.detail !== after.detail ||
       before.turnId !== after.turnId || before.messageId !== after.messageId || before.text !== after.text) return;
   const old = addedExcerpt(before);
   if (old) {
@@ -163,7 +171,7 @@ export function parkQuotes(quotes: readonly MessageQuote[] | undefined, board: S
   if (!quotes?.length || quotes.length > MAX_QUOTES) return;
   const cards: MessageQuote[] = [];
   for (const card of quotes) {
-    const { id, role, text, messageId, turnId, detail, comment, commentDraft } = card;
+    const { id, role, layout, text, messageId, turnId, detail, comment, commentDraft } = card;
     if (commentDraft !== undefined || !/^quote-[1-9]\d{0,15}$/.test(id) ||
         (comment !== undefined && (!validQuoteComment(comment) || !safe(comment))) ||
         cards.some(saved => saved.id === id ||
@@ -177,11 +185,13 @@ export function parkQuotes(quotes: readonly MessageQuote[] | undefined, board: S
       continue;
     }
     if ((role !== 'user' && role !== 'assistant') || detail !== undefined || !text ||
-        text.length > 2 * MAX_QUOTE_CHARS || !safe(text) || normalizeQuoteText(text) !== text ||
+        text.length > 2 * MAX_QUOTE_CHARS || !safe(text) || normalizeQuoteTextForSource(role, text, layout) !== text ||
         Array.from(text).length > MAX_QUOTE_CHARS) return;
     const proof = checked(card, board);
     if (!proof) return;
-    const saved = Object.freeze({ id, role, text, turnId, messageId, ...(comment !== undefined && { comment }) });
+    const saved = Object.freeze({
+      id, role, text, turnId, messageId, ...(layout && { layout }), ...(comment !== undefined && { comment }),
+    });
     proofs.set(saved, proof);
     cards.push(saved);
   }

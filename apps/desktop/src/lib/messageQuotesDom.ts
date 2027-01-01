@@ -12,7 +12,7 @@ import {
   activateCommentOffer, liveCommentOffer, selectionComment, type CommentOffer,
 } from './reviewSelectionComment';
 import {
-  normalizeQuoteText,
+  normalizeQuoteTextForSource,
   normalizeQuotePassage,
   reviewQuoteDraft,
   type QuoteAnchorRect,
@@ -38,6 +38,8 @@ export function bindTranscriptOwner(article: HTMLElement, key: string, turn: Tur
 const transcriptRanges = new WeakMap<QuoteDraft, {
   article: Element; container: Element; owner?: string; turn?: TurnView;
   anchor: Node; from: number; focus: Node; to: number; raw: string;
+  body: HTMLElement | null; bodyId?: string;
+  code: Element | null;
 }>();
 
 export function sameTranscriptSelection(before: QuoteDraft, after: QuoteDraft): boolean {
@@ -45,7 +47,8 @@ export function sameTranscriptSelection(before: QuoteDraft, after: QuoteDraft): 
   const b = transcriptRanges.get(after);
   if (!a || !b || a.article !== b.article || a.container !== b.container || a.owner !== b.owner ||
       a.anchor !== b.anchor || a.from !== b.from || a.focus !== b.focus || a.to !== b.to ||
-      a.raw !== b.raw || before.role !== after.role || before.turnId !== after.turnId ||
+      a.raw !== b.raw || a.body !== b.body || a.bodyId !== b.bodyId || a.code !== b.code ||
+      before.role !== after.role || before.turnId !== after.turnId ||
       before.messageId !== after.messageId) return false;
   if (a.turn === b.turn) return true;
   // Appending a live delta does not replace the prompt or an unchanged
@@ -60,7 +63,9 @@ export function currentTranscriptSelection(captured: QuoteDraft) {
   const current = resolveQuoteSelection();
   if (!current || !sameTranscriptSelection(captured, current)) return;
   const proof = transcriptRanges.get(current)!;
-  if (!proof.article.isConnected || [proof.anchor, proof.focus].some(node => {
+  if (!proof.article.isConnected || proof.body?.closest('details:not([open])')) return;
+  if ([proof.anchor, proof.focus, proof.code].some(node => {
+    if (!node) return false;
     const el = elementForNode(node);
     return !el || el.closest('[hidden], [inert], [aria-hidden="true"]') ||
       el.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) === false;
@@ -87,6 +92,15 @@ function elementForNode(node: Node | null): Element | null {
   if (!node) return null;
   if (typeof Element !== 'undefined' && node instanceof Element) return node;
   return node.parentElement ?? null;
+}
+
+function codeAtEndpoint(node: Node, offset: number) {
+  const code = elementForNode(node)?.closest('code');
+  if (code || !(node instanceof Text) || !node.length) return code;
+  // WebKit may put the caret just outside an inline code span. Only
+  // accept the immediately adjacent edge, contributing no prose bytes.
+  const adjacent = offset === node.length ? node.nextSibling : offset === 0 ? node.previousSibling : null;
+  return adjacent instanceof Element && adjacent.matches('code') ? adjacent : null;
 }
 
 export interface QuoteRoleAnchor {
@@ -165,14 +179,33 @@ export function resolveQuoteSelection(
         : null
       : selectionArg;
   if (!selection || selection.rangeCount !== 1 || selection.isCollapsed || !selection.anchorNode || !selection.focusNode) return null;
-  const raw = selection.toString();
-  const text = normalizeQuoteText(raw);
-  if (text.length === 0) return null;
-  const anchor = resolveQuoteAnchor(elementForNode(selection.anchorNode));
-  const focus = resolveQuoteAnchor(elementForNode(selection.focusNode));
+  const from = elementForNode(selection.anchorNode);
+  const to = elementForNode(selection.focusNode);
+  const anchor = resolveQuoteAnchor(from);
+  const focus = resolveQuoteAnchor(to);
   if (!anchor || !focus) return null;
   if (anchor.container !== focus.container) return null;
   if (anchor.role !== focus.role || anchor.turnId !== focus.turnId) return null;
+  // The feed names the last reply, even for earlier progress, tools
+  // or reasoning. Those selections are still useful as live quotes.
+  // Only the selected reply itself can confirm the id for a later Hold.
+  const article = anchor.container.closest('.turn')!;
+  const owner = transcriptOwners.get(article);
+  const start = anchor.role === 'assistant' ? from?.closest<HTMLElement>('.md-body') : null;
+  const body = start && start === to?.closest('.md-body') ? start : null;
+  const bodyId = body?.dataset.findMessageId;
+  const parent = body?.parentElement;
+  const direct = parent === anchor.container;
+  const confirmed = direct && bodyId === anchor.messageId && (!owner || owner.turn.id === anchor.turnId);
+  // Shiki splits one code node into many spans, including in an
+  // expanded progress message. Preserve only the selected bytes.
+  const code = body ? codeAtEndpoint(selection.anchorNode, selection.anchorOffset) : null;
+  const progress = parent?.matches('details.turn-progress-message[open]') && parent.parentElement === anchor.container;
+  const layout = code && (direct || progress) && code === codeAtEndpoint(selection.focusNode, selection.focusOffset)
+    ? 'code' : undefined;
+  const raw = selection.toString();
+  const text = normalizeQuoteTextForSource(anchor.role, raw, layout);
+  if (!text) return null;
   let rect: QuoteAnchorRect | null = null;
   try {
     rect = selectionRect(selection.getRangeAt(0));
@@ -182,14 +215,14 @@ export function resolveQuoteSelection(
   const quote: SelectionQuote = {
     role: anchor.role,
     text,
+    ...(layout && { layout }),
     turnId: anchor.turnId,
-    messageId: anchor.messageId,
+    messageId: anchor.role === 'assistant' && !confirmed ? null : anchor.messageId,
     rect,
   };
-  const article = anchor.container.closest('.turn')!;
-  const owner = transcriptOwners.get(article);
   transcriptRanges.set(quote, {
     article, container: anchor.container, owner: owner?.key, turn: owner?.turn,
+    body, bodyId, code: layout && code ? code : null,
     anchor: selection.anchorNode, from: selection.anchorOffset, focus: selection.focusNode, to: selection.focusOffset, raw,
   });
   return quote;

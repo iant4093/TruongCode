@@ -48,6 +48,8 @@ export type TranscriptQuoteRole = 'user' | 'assistant';
 export interface QuoteDraft {
   role: QuoteRole;
   text: string;
+  /** Preserve code layout only for an explicit selection in one assistant code node. */
+  layout?: 'code';
   /** Ledger turn id (`TurnView.id`) the passage belongs to; '' for terminal/review. */
   turnId: string;
   /** Persisted message id when known; null for optimistic/streaming turns and terminal/review. */
@@ -177,8 +179,10 @@ export function normalizeQuotePassage(raw: string): string {
  * (runs of spaces/tabs collapse, each line trims), while Terminal/Review keep
  * layout via `normalizeQuotePassage`. Unknown sources fall back to prose.
  */
-export function normalizeQuoteTextForSource(source: QuoteSource, raw: string): string {
-  if (source === 'file' || source === 'file-comment') return raw.trim() ? raw.replace(/\r\n?/g, '\n') : '';
+export function normalizeQuoteTextForSource(source: QuoteSource, raw: string, layout?: QuoteDraft['layout']): string {
+  if (source === 'file' || source === 'file-comment' || (source === 'assistant' && layout === 'code')) {
+    return raw.trim() ? raw.replace(/\r\n?/g, '\n') : '';
+  }
   return source === 'terminal' || source === 'review' || source === 'review-comment'
     ? normalizeQuotePassage(raw)
     : normalizeQuoteText(raw);
@@ -290,7 +294,8 @@ export function addMessageQuote(
 ): QuoteAddResult {
   const maxQuotes = Math.max(1, options.maxQuotes ?? MAX_QUOTES);
   const maxChars = options.maxChars ?? quoteLimit(draft.role);
-  const text = capQuoteText(normalizeQuoteTextForSource(draft.role, draft.text), maxChars);
+  const layout = draft.role === 'assistant' && draft.layout === 'code' ? draft.layout : undefined;
+  const text = capQuoteText(normalizeQuoteTextForSource(draft.role, draft.text, layout), maxChars);
   if (text.length === 0) return { quotes, added: false, reason: 'empty' };
   const detail =
     draft.role === 'user' || draft.role === 'assistant'
@@ -313,6 +318,7 @@ export function addMessageQuote(
     text,
     turnId: draft.turnId,
     messageId: draft.messageId,
+    ...(layout && { layout }),
     ...(detail !== undefined ? { detail } : null),
   };
   inheritReviewTarget(draft, quote);
@@ -387,8 +393,9 @@ export function formatQuoteBlock(
   role: QuoteRole,
   text: string,
   detail?: string | null,
+  layout?: QuoteDraft['layout'],
 ): string {
-  const normalized = normalizeQuoteTextForSource(role, text);
+  const normalized = normalizeQuoteTextForSource(role, text, layout);
   if (normalized.length === 0) return '';
   const label = quoteSourceName(role, detail);
   return normalized
@@ -428,8 +435,9 @@ export function composePromptWithQuotes(
   for (const quote of quotes.slice(0, MAX_QUOTES)) {
     const block = formatQuoteBlock(
       quote.role,
-      capQuoteText(normalizeQuoteTextForSource(quote.role, quote.text), quoteLimit(quote.role)),
+      capQuoteText(normalizeQuoteTextForSource(quote.role, quote.text, quote.layout), quoteLimit(quote.role)),
       quote.detail,
+      quote.layout,
     );
     if (!block) continue;
     const comment = quote.comment && validQuoteComment(quote.comment) ? quote.comment.trim() : '';

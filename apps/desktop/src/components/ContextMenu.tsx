@@ -69,6 +69,7 @@ import {
   type EditableField,
 } from '../lib/fieldEdit';
 import { copyToClipboard } from '../lib/clipboard';
+import { prepareFindSelection } from '../lib/findSelection';
 import { keyboardMessageMenuTrigger } from '../lib/messageQuotesDom';
 import { guardStopKey } from '../lib/sessionStop';
 import { openExternalUrl } from '../lib/tauri';
@@ -905,6 +906,23 @@ function buildEditRequest(
       },
     },
   );
+  const selectMatch = !masked && !readOnly && prepareFindSelection(field);
+  if (selectMatch) sections.push({
+    id: 'find-result',
+    items: [{
+      id: 'select-match', label: 'Select match in transcript', icon: TextSelect,
+      onSelect() {
+        if (started || !document.activeElement?.closest('#edit-context-menu') || !currentField()) return;
+        started = true;
+        try {
+          restoreFocus();
+          if (document.activeElement === field && currentField()) selectMatch();
+        } finally {
+          cleanup();
+        }
+      },
+    }],
+  });
   const fallbackFocus = composerFallback();
   const requestId = showContextMenu({
     x: point.x,
@@ -913,8 +931,8 @@ function buildEditRequest(
     menuId: 'edit-context-menu',
     testId: 'context-menu-edit',
     textActions: { selectAll: 'select-all', copy: 'copy', nativeCopy: () => selectField(true) },
-    width: plainPaste ? 284 : 228,
-    estimatedHeight: masked ? 88 : history ? 255 : plainPaste ? 180 : 150,
+    width: plainPaste || selectMatch ? 284 : 228,
+    estimatedHeight: (masked ? 88 : history ? 255 : plainPaste ? 180 : 150) + (selectMatch ? 40 : 0),
     anchor: field,
     fallbackFocus,
     restoreFocus,

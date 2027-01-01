@@ -1,5 +1,7 @@
 import { historyKey } from './historyNamespace';
 import { isPrivateCommand } from './secretCommands';
+import { homeFolderPath } from './workspaceHome';
+import { projectNameError, validProjectNamePath } from './projectNames';
 import type { ReasoningVariantId } from '../contract';
 import { isAccessMode, loadAccessModes, saveAccessModes, type AccessMode } from './accessMode';
 import { loadDrafts, MAX_DRAFT_LENGTH, MAX_DRAFT_ENTRIES, saveDrafts } from './drafts';
@@ -104,6 +106,41 @@ function entry(raw: unknown): WorkspaceDraft | undefined {
  * trailing slash or reinterpret an unsanitized string as a different root. */
 export function draftAt(book: DraftBook, workspace: string): WorkspaceDraft | undefined {
   return book.entries.find((row) => row.workspace === workspace);
+}
+
+export interface DraftFolder {
+  workspace: string;
+  label: string;
+}
+
+/** Labels for the path editor only. A draft does not add a project to the
+ * host listing or authorize opening it. Keep the original path verbatim. */
+export function parkedDraftFolders(
+  book: DraftBook, current: string, listed: readonly { path: string }[], windows: boolean,
+): DraftFolder[] {
+  if (!validProjectNamePath(current) || current.startsWith('//')) return [];
+  const pathKey = (path: string) => windows ? path.toLowerCase() : path;
+  const known = new Set([pathKey(current), ...listed.map(row => pathKey(row.path))]);
+  const labelKey = (name: string) => name.normalize('NFKC').toLowerCase().replace(/\s+/gu, ' ');
+  const rows: DraftFolder[] = [];
+  for (const { workspace, text, queue } of book.entries.slice(-MAX_DRAFT_ENTRIES).reverse()) {
+    if (known.has(pathKey(workspace)) || (!text?.trim() && !queue?.length) ||
+        !validProjectNamePath(workspace) || homeFolderPath(workspace, windows) !== workspace) continue;
+    const label = workspace.slice(workspace.lastIndexOf('/') + 1);
+    if (!projectNameError(label)) rows.push({ workspace, label });
+  }
+  // Reveal at most one parent for duplicate folder names. If that still
+  // leaves an ambiguous label, the user can enter the full path manually.
+  const labels = rows.map(row => labelKey(row.label));
+  for (const [index, row] of rows.entries()) {
+    const duplicate = labels.indexOf(labels[index]) !== labels.lastIndexOf(labels[index]);
+    if (!duplicate) continue;
+    const parent = row.workspace.split('/').at(-2);
+    if (parent && !/^[A-Za-z]:$/.test(parent)) row.label = parent + ' / ' + row.label;
+  }
+  const resolved = rows.map(row => labelKey(row.label));
+  return rows.filter(({ label }, index) => !projectNameError(label) &&
+    resolved.indexOf(resolved[index]) === resolved.lastIndexOf(resolved[index]));
 }
 
 export function patchDraft(

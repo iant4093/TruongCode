@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { TranscriptPlaces } from '../lib/transcriptPlace';
 import { createTurn } from '../lib/ledger';
 import { NOW, SESSION_ID_2, session } from './fixtures';
-import { captureFindPosition, restoreFindPosition } from '../lib/findPosition';
+import { captureFindPosition, findResultRange, restoreFindPosition } from '../lib/findPosition';
 
 afterEach(() => {
   document.body.replaceChildren();
@@ -40,6 +40,24 @@ function transcript(zoom = 1) {
     top: (index: number) => stride() * index + 32,
   };
 }
+
+it('keeps the original Find endpoints separate from the section that may refold', () => {
+  const { scroller, rows } = transcript();
+  const text = rows[2].querySelector('.turn-response')!.firstChild as Text;
+  const start = { node: text, offset: 1 }, end = { node: text, offset: 5 };
+  const result = findResultRange(scroller, start, end)!;
+  expect(result.range.toString()).toBe('aved');
+  expect(result.current()).toBe(true);
+  expect(result.sameRange()).toBe(true);
+  expect(findResultRange(scroller, start, { node: rows[1].querySelector('.turn-response')!.firstChild as Text, offset: 3 }))
+    .toBeNull();
+  text.replaceWith(text.cloneNode());
+  expect(result.current()).toBe(true);
+  expect(result.sameRange()).toBe(false);
+  rows[2].dataset.turnId = 'new-turn';
+  expect(result.current()).toBe(false);
+  expect(document.getSelection()?.isCollapsed).toBe(true);
+});
 
 it.each([0.9, 1, 1.1, 1.2])('compensates once for earlier folds at %s zoom', (zoom) => {
   const { scroller, size, top } = transcript(zoom);

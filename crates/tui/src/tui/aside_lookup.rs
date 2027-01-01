@@ -60,7 +60,8 @@ impl Menu {
     }
 
     fn lookup_action(&self, key: KeyEvent) -> Option<Action> {
-        if key.kind != KeyEventKind::Press
+        if self.selection.is_some()
+            || key.kind != KeyEventKind::Press
             || self.saved.panel.is_some()
             || self.saved.pending()
             || self.paint.saved.is_some()

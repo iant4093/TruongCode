@@ -5307,6 +5307,29 @@ button.followup-queue-index:not(:disabled):is(:hover, :focus-visible, [aria-pres
   margin-top: 14px;
 }
 
+.workspace-draft-folders {
+  display: grid;
+  gap: 5px;
+  margin-top: 14px;
+  font-size: 11.5px;
+}
+
+.workspace-draft-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  max-height: 94px;
+  overflow: auto;
+  padding: 2px;
+}
+
+.workspace-draft-folder.button {
+  min-height: 26px;
+  max-width: 100%;
+  padding: 4px 8px;
+  overflow-wrap: anywhere;
+}
+
 .workspace-dialog .workspace-current {
   margin-top: 12px;
   font-size: 11.5px;

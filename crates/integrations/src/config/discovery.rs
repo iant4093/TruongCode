@@ -11,6 +11,7 @@ use thiserror::Error;
 mod local;
 mod models;
 mod ollama;
+mod routers;
 
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PAGES: usize = 16;
@@ -239,7 +240,7 @@ impl Request<'_> {
     }
 
     async fn list(&mut self, source: Source, key: &str) -> Result<Preview, DiscoveryError> {
-        let mut catalog = models::Collector::default();
+        let mut catalog = models::Collector::for_base(self.base);
         let mut schema = source;
         let mut seen = HashSet::new();
         let mut next: Option<(&str, String)> = None;

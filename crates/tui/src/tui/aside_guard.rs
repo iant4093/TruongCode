@@ -15,6 +15,7 @@ use opencode_storage::repository::{SessionRecord, SqliteRepository, StorageError
 
 #[path = "aside_guard/selection.rs"]
 mod selection;
+pub(in crate::tui) use selection::complete_selection;
 
 const MAX_CONTEXT: usize = 6;
 const SAVED_CHANGED: &str =

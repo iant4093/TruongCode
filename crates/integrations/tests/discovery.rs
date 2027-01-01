@@ -811,3 +811,19 @@ async fn gateway_discovery_never_infers_chat_from_a_non_chat_deployment_alias() 
     );
     assert_eq!(result.omitted, 4);
 }
+
+#[tokio::test]
+async fn text_output_from_specialized_deployments_does_not_make_them_chat_models() {
+    let mut rows = vec![json!({"id":"usable","type":"language","modalities":{"output":["text"]}})];
+    for kind in ["evaluation", "reranking", "realtime", "extraction"] {
+        rows.push(
+            json!({"id":format!("model-{kind}"),"type":kind,"modalities":{"output":["text"]}}),
+        );
+    }
+    let (base, server) = mock(vec![reply(200, json!({"data":rows}))]).await;
+    let result = discover(&base, Format::OpenAi, None).await.unwrap();
+    assert_eq!(server.await.unwrap().len(), 1);
+    assert_eq!(result.omitted, 4);
+    assert_eq!(result.models.len(), 1);
+    assert_eq!(result.models[0].id, "usable");
+}

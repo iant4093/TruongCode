@@ -6,6 +6,7 @@ mod text;
 
 use super::{Guard, MAX_BYTES, PRIVATE};
 use crate::tui::{
+    app::EditorField,
     display::TranscriptDisplay,
     find::timeline::Source,
     media,
@@ -113,14 +114,21 @@ pub(in crate::tui) struct Projection {
     rows: Vec<Row>,
 }
 
+pub(in crate::tui) fn ask_key(key: crossterm::event::KeyEvent) -> bool {
+    key.modifiers == KeyModifiers::CONTROL && matches!(key.code, KeyCode::Char('b' | 'B'))
+}
+
 impl AppState {
     pub(in crate::tui) fn selectable_chat(&self) -> bool {
         self.view.mouse_capture && self.chat_frame_ready()
     }
 
     pub(in crate::tui) fn chat_frame_ready(&self) -> bool {
+        self.overlay.is_none() && self.passage_frame_ready()
+    }
+
+    pub(in crate::tui) fn passage_frame_ready(&self) -> bool {
         self.tab_idle()
-            && self.overlay.is_none()
             && self.stream_assistant.is_none()
             && !self.leader_pending()
             && !self.quit_armed
@@ -401,6 +409,8 @@ struct Gesture {
     end: Hit,
     released: bool,
     painted: bool,
+    painted_release: bool,
+    field: Option<Box<EditorField>>,
     moved: bool,
     raw: Zeroizing<String>,
 }
@@ -411,6 +421,78 @@ impl Gesture {
             (self.start, self.end)
         } else {
             (self.end, self.start)
+        }
+    }
+}
+
+/// Retain the chosen bytes and the painted identity, never the entire
+/// answer. A new question must select its own passage.
+pub(in crate::tui) struct Passage {
+    entry: usize,
+    pub message: Uuid,
+    pub role: &'static str,
+    pub prompt_time: Option<i64>,
+    pub text: Zeroizing<String>,
+}
+
+impl Passage {
+    /// The Find projection can omit Markdown or render synthetic labels.
+    /// Offer only literal saved rows and the original spelling of the hit.
+    pub(in crate::tui) fn found(
+        state: &AppState,
+        entry: usize,
+        projected: &str,
+        matched: &str,
+    ) -> Option<Self> {
+        let (message, role, prompt_time) = match state.transcript.get(entry)? {
+            TranscriptEntry::User { .. } => {
+                let (id, time) = saved_prompt(state, entry)?;
+                (id, "user", Some(time))
+            }
+            TranscriptEntry::Assistant { message_id, .. } => (*message_id, "assistant", None),
+            _ => return None,
+        };
+        let passage = Self {
+            entry,
+            message,
+            role,
+            prompt_time,
+            text: Zeroizing::new(matched.to_owned()),
+        };
+        (passage.source(state)? == projected
+            && crate::tui::app::complete_selection(projected, matched))
+        .then_some(passage)
+    }
+
+    /// Credentials can rotate after the drag. Check the surrounding
+    /// reply again without ever including those other parts in the request.
+    pub(in crate::tui) fn checked_source<'a>(
+        &self,
+        state: &'a AppState,
+        guard: &Guard,
+    ) -> Result<&'a str, &'static str> {
+        let source = self.source(state).ok_or(STALE)?;
+        text::check_source(state, self.entry, guard, text::Purpose::Ask)?;
+        Ok(source)
+    }
+
+    pub(in crate::tui) fn source<'a>(&self, state: &'a AppState) -> Option<&'a str> {
+        let (role, text) = super::VisibleText::new(state).part(self.entry)?;
+        if role != self.role || self.message.is_nil() {
+            return None;
+        }
+        match state.transcript.get(self.entry)? {
+            TranscriptEntry::User { .. }
+                if saved_prompt(state, self.entry) == Some((self.message, self.prompt_time?)) =>
+            {
+                Some(text)
+            }
+            TranscriptEntry::Assistant { message_id, .. }
+                if *message_id == self.message && self.prompt_time.is_none() =>
+            {
+                Some(text)
+            }
+            _ => None,
         }
     }
 }
@@ -600,6 +682,7 @@ impl Selection {
         } else {
             if let Some(gesture) = &mut self.gesture {
                 gesture.painted = true;
+                gesture.painted_release = gesture.released;
             }
             // A different thumbnail becoming ready need not disturb a
             // text drag. The pressed image itself must still be identical.
@@ -745,6 +828,8 @@ impl Selection {
                     end: hit,
                     released: false,
                     painted: false,
+                    painted_release: false,
+                    field: None,
                     moved: false,
                     raw: Zeroizing::new(raw.to_owned()),
                 });
@@ -824,11 +909,7 @@ impl Selection {
         }
     }
 
-    pub(in crate::tui) fn checked(
-        &self,
-        state: &AppState,
-        guard: &Guard,
-    ) -> Result<Zeroizing<String>, &'static str> {
+    fn released(&self, state: &AppState) -> Result<(&Projection, &Gesture), &'static str> {
         let map = self
             .map
             .as_ref()
@@ -843,7 +924,64 @@ impl Selection {
         if source(state, row) != Some(gesture.raw.as_str()) {
             return Err(STALE);
         }
-        let payload = text::selected(state, map, gesture, guard)?;
+        Ok((map, gesture))
+    }
+
+    // Bind a possible side question to the same checkout and primary
+    // input that owned the initial press. Copying needs no editor proof.
+    pub(in crate::tui) fn bind_field(&mut self, field: EditorField) {
+        if let Some(gesture) = &mut self.gesture {
+            gesture.field = Some(Box::new(field));
+        }
+    }
+
+    pub(in crate::tui) fn take_field(&mut self) -> Option<EditorField> {
+        Some(*self.gesture.as_mut()?.field.take()?)
+    }
+
+    pub(in crate::tui) fn can_ask(&self, state: &AppState) -> bool {
+        !state.view.copy_on_select
+            && self.released(state).is_ok_and(|(map, gesture)| {
+                let row = &map.rows[gesture.start.row];
+                gesture.field.is_some()
+                    && (row.reply.is_some_and(|id| !id.is_nil()) || row.prompt.is_some())
+            })
+    }
+
+    pub(in crate::tui) fn passage(
+        &self,
+        state: &AppState,
+        guard: &Guard,
+    ) -> Result<Passage, &'static str> {
+        let (map, gesture) = self.released(state)?;
+        if state.view.copy_on_select || !gesture.painted_release {
+            return Err(STALE);
+        }
+        let row = &map.rows[gesture.start.row];
+        let (message, role, prompt_time) = match (row.reply, row.prompt) {
+            (Some(id), None) => (id, "assistant", None),
+            (None, Some((id, time))) => (id, "user", Some(time)),
+            _ => return Err(STALE),
+        };
+        let passage = Passage {
+            entry: row.entry,
+            message,
+            role,
+            prompt_time,
+            text: text::selected(state, map, gesture, guard, text::Purpose::Ask)?,
+        };
+        let current = passage.source(state).ok_or(STALE)?;
+        guard.check_selection(role, current, &passage.text)?;
+        Ok(passage)
+    }
+
+    pub(in crate::tui) fn checked(
+        &self,
+        state: &AppState,
+        guard: &Guard,
+    ) -> Result<Zeroizing<String>, &'static str> {
+        let (map, gesture) = self.released(state)?;
+        let payload = text::selected(state, map, gesture, guard, text::Purpose::Copy)?;
         if payload.trim().is_empty() || payload.len() > MAX_BYTES || !guard.safe(&payload) {
             return Err(PRIVATE);
         }

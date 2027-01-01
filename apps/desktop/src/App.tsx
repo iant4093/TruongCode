@@ -740,6 +740,7 @@ import { bindDismissalKeys } from './lib/dismissalKeys';
 import { stepFindIndex } from './lib/find';
 import { createTranscriptSearch, type FindOverlayRect, type FindPoint, type FindPreview } from './lib/findDom';
 import { captureFindPosition, centerFindHit, findDestination, restoreFindPosition, type FindPosition } from './lib/findPosition';
+import { bindFindSelection, findSelection } from './lib/findSelection';
 import { TranscriptPlaces } from './lib/transcriptPlace';
 import { MIN_STAGED_TURNS } from './lib/transcriptMount';
 import { PromptFolds } from './lib/promptFold';
@@ -887,6 +888,7 @@ import {
   loadWorkspaceDrafts,
   WORKSPACE_DRAFTS_KEY,
   migrateWorkspaceDrafts,
+  parkedDraftFolders,
   patchDraft,
   projectPending,
   replaceSavedDraftQueue,
@@ -897,6 +899,7 @@ import {
   type DraftDelivery,
   type DraftContent,
   type DraftChoice,
+  type DraftFolder,
   type WorkspaceDraft,
   WorkspaceDraftQueues,
 } from './lib/workspaceDrafts';
@@ -1459,7 +1462,7 @@ interface AppState {
   settingsSetupLoading: boolean;
   settingsSetupError: string | null;
   /** Settings → Projects: add-project picker/open state + inline error. */
-  settingsProjectAdding: boolean;
+  settingsProjectAdding: symbol | null;
   settingsProjectError: string | null;
   /** OS notification permission as last observed/requested (T10). */
   notificationsPermission: 'unknown' | 'granted' | 'denied' | 'unsupported';
@@ -1572,7 +1575,11 @@ interface AppState {
   };
   narrow: boolean;
   workspaceOpen: boolean;
-  workspaceReview?: 'home' | 'folder';
+  workspaceReview?: {
+    source?: 'home' | 'folder';
+    target: ActiveSteer | null;
+    draftFolders?: readonly DraftFolder[];
+  };
   workspaceBusy: boolean;
   workspaceError: string | null;
   update: UpdateState;
@@ -2599,7 +2606,7 @@ function initialAppState(): AppState {
     settingsSetup: null,
     settingsSetupLoading: false,
     settingsSetupError: null,
-    settingsProjectAdding: false,
+    settingsProjectAdding: null,
     settingsProjectError: null,
     notificationsPermission: 'unknown',
     remoteStatus: null,
@@ -2868,6 +2875,7 @@ export function App() {
   }, [state.composerEditor]);
   const [draftBook, setDraftBook] = useState(() => loadWorkspaceDrafts());
   const draftBookRef = useRef(draftBook);
+  const draftFoldersStale = useRef(false);
   const worktreeDraftEpoch = useRef(0);
   const [draftQueues] = useState(() => new WorkspaceDraftQueues());
   const pendingDraft = useRef<DraftDelivery | undefined>(undefined);
@@ -2882,6 +2890,7 @@ export function App() {
     draftBookRef.current = next;
     setDraftBook(next);
     setDraftStorageFailed(!saved);
+    draftFoldersStale.current = !saved;
   }
 
   function rememberDraft(patch: Partial<Omit<WorkspaceDraft, 'workspace'>>, workspace = ref.current.board.workspacePath) {
@@ -3344,11 +3353,23 @@ export function App() {
         if (sessionJobs !== next.sessionJobs) next = { ...next, sessionJobs };
       }
     }
-    if (next.workspaceReview && (!next.workspaceOpen || (!next.workspaceBusy &&
-        (changedOwner || next.view !== previous.view || previous.preferences.activeTabId !== next.preferences.activeTabId ||
-          next.board.busy || next.permissionPending || next.board.permissions.length ||
-          next.questions.pending.length || next.secretRequests.pending.length)))) {
-      next = { ...next, workspaceOpen: false, workspaceReview: undefined, workspaceError: null };
+    if (next.workspaceReview || next.settingsProjectAdding) {
+      const invalid = changedOwner || next.view !== previous.view ||
+        previous.preferences.activeTabId !== next.preferences.activeTabId || next.permissionPending ||
+        next.board.permissions.length || next.questions.pending.length || next.secretRequests.pending.length;
+      if (next.settingsProjectAdding && !next.workspaceBusy &&
+          (invalid || next.settingsTab !== 'projects' || next.board.busy || next.board.cancelling)) {
+        next = { ...next, settingsProjectAdding: null };
+      }
+      const review = next.workspaceReview;
+      if (review && (!next.workspaceOpen || (!next.workspaceBusy && (invalid || (review.source && next.board.busy))))) {
+        next = { ...next, workspaceOpen: false, workspaceReview: undefined, workspaceError: null };
+      } else if (review?.target && !sameSteerTurn(activeSteer(next.board), review.target)) {
+        // A replacement turn needs its own disclosure, even in the same chat.
+        next = { ...next, workspaceReview: { ...review, target: null } };
+      } else if (review?.draftFolders && (projectTurnBlocked(next) || draftFoldersStale.current)) {
+        next = { ...next, workspaceReview: { ...review, draftFolders: undefined } };
+      }
     }
     if (next.newWindowOffer && (changedOwner || !next.paletteOpen || next.view !== 'workbench' ||
         previous.preferences.activeTabId !== next.preferences.activeTabId || previous.board.mode !== next.board.mode)) {
@@ -7027,6 +7048,13 @@ export function App() {
   useEffect(() => {
     const changed = (event: StorageEvent) => {
       if (event.key === null || event.key === WORKSPACE_DRAFTS_KEY) {
+        // A different window may have replaced a parked draft. Withdraw
+        // suggestions without loading or adopting any of its new content.
+        draftFoldersStale.current = true;
+        const review = ref.current.workspaceReview;
+        if (review?.draftFolders) update(s => ({
+          ...s, workspaceReview: { ...review, draftFolders: undefined },
+        }));
         retireWorktreeDraft();
         checkoutReading.current++;
         const cur = ref.current;
@@ -7899,68 +7927,24 @@ export function App() {
     });
   }
 
-  // Settings → Projects: choose a folder with the native picker, then open it
-  // through the same open_workspace flow the project switcher/Home use. Errors
-  // stay inline on the Projects page (and toast) so the user can retry.
+  // The native picker can return after Settings has closed or even reopened.
+  // Only the same Projects visit can consume that answer.
   async function handleAddProjectFromSettings() {
     const cur = ref.current;
-    if (
-      cur.phase !== 'ready' ||
-      cur.settingsProjectAdding ||
-      cur.workspaceBusy ||
-      cur.pendingSessionId !== null ||
-      cur.resyncing ||
-      isUpdateInFlight(cur.update.phase)
-    ) {
-      return;
-    }
-    update((s) => ({ ...s, settingsProjectAdding: true, settingsProjectError: null }));
+    if (cur.view !== 'settings' || cur.settingsTab !== 'projects' || cur.settingsProjectAdding ||
+        folderReviewBlocked(cur) || !windowVisible()) return;
+    const request = Symbol('project picker');
+    const mount = replyMount.current;
+    const owns = () => replyMount.current === mount && ref.current.settingsProjectAdding === request;
+    update(s => ({ ...s, settingsProjectAdding: request, settingsProjectError: null }));
     try {
       const picked = await pickWorkspaceDirectory();
-      if (picked === null || picked.trim().length === 0) {
-        update((s) => ({ ...s, settingsProjectAdding: false }));
-        return;
-      }
-      const snapshot = await openWorkspace(picked);
-      if (ref.current.preferences.rememberTranscriptPosition) await transcriptPlaces.prepare(snapshot.workspace_path);
-      lastResyncAtRef.current = Date.now();
-      lastTurnCountRef.current = 0;
-      lastSessionKeyRef.current = null;
-      const sameSession =
-        (snapshot.session?.id ?? null) === ref.current.board.activeSessionId;
-      const nextDraft = sameSession
-        ? ref.current.draft
-        : draftForSession(snapshot.session?.id ?? null);
-      update((s) => ({
-        ...s,
-        board: stateFromSnapshot(snapshot, undefined, { fresh: true }),
-        draft: nextDraft,
-        historyCursor: sameSession ? s.historyCursor : null,
-        historyDraft: sameSession ? s.historyDraft : '',
-        settingsProjectAdding: false,
-        settingsProjectError: null,
-        workspaceAccess: null, // Reopening even the same folder starts a new lifetime.
-        terminalVisit: s.board.workspacePath === snapshot.workspace_path ? s.terminalVisit + 1 : s.terminalVisit,
-        workspaceOpen: false,
-        workspaceBusy: false,
-        workspaceError: null,
-        startupError: '',
-        phase: 'ready',
-        view: 'workbench',
-        workspaceDock: closeWorkspaceDockTab(s.workspaceDock, 'inspector'),
-        followLatest: true,
-        showJump: false,
-        composerMenu: null,
-        focusSignal: s.focusSignal + 1,
-      }));
-      void refreshProjects(true);
-      void refreshHomeOverview(true);
-      if (snapshot.session === null) offerProjectWorktree();
-      pushToast('success', `Opened ${workspaceBasename(snapshot.workspace_path)}.`);
+      if (!owns() || !picked?.trim() || !windowVisible() || folderReviewBlocked(ref.current)) return;
+      await submitWorkspace(picked, undefined, false, { project: 'settings' });
     } catch (reason) {
-      const message = describeError(reason);
-      update((s) => ({ ...s, settingsProjectAdding: false, settingsProjectError: message }));
-      pushToast('error', `Could not open project: ${message}`);
+      if (owns()) update(s => ({ ...s, settingsProjectError: describeError(reason) }));
+    } finally {
+      if (owns()) update(s => ({ ...s, settingsProjectAdding: null }));
     }
   }
 
@@ -9301,6 +9285,7 @@ export function App() {
       cur.messageNavSession !== null ||
       currentPermission(cur.board.permissions) !== null ||
       cur.workspaceOpen ||
+      cur.settingsProjectAdding ||
       cur.modelPickerOpen ||
       cur.moveTarget !== null;
     if (
@@ -14044,9 +14029,6 @@ export function App() {
     ) {
       return;
     }
-    if (options.scopeCurrent === true && cur.sessionScopeMode !== 'current') {
-      update((s) => ({ ...s, sessionScopeMode: 'current' }));
-    }
     // Selecting the project that is already open closes the menu and lands on
     // the workbench (from Home/Search this is also the "open current project"
     // action), returning focus to the composer.
@@ -14063,12 +14045,13 @@ export function App() {
       update((s) => ({
         ...s,
         view: 'workbench',
+        sessionScopeMode: options.scopeCurrent ? 'current' : s.sessionScopeMode,
         setupReconfigure: false,
         focusSignal: s.focusSignal + 1,
       }));
       return;
     }
-    void submitWorkspace(path, undefined, false, { project: true });
+    void submitWorkspace(path, undefined, false, { project: options.scopeCurrent ? 'scope' : 'row' });
   }
 
   /** T62: project/scope menu's project row — switch workspace + scope to it. */
@@ -17000,6 +16983,7 @@ export function App() {
       cur.pendingSessionId === null &&
       !cur.resyncing &&
       !cur.workspaceBusy &&
+      (isCurrent || !projectTurnBlocked(cur)) &&
       !isUpdateInFlight(cur.update.phase);
     const canSearchProject = (s: AppState) => query !== undefined && s.view === 'home' &&
       s.composerOwner === cur.composerOwner && s.board.workspacePath === cur.board.workspacePath &&
@@ -17046,7 +17030,7 @@ export function App() {
     const sections = toContextSections(specs, PROJECT_MENU_ICONS, {
       'project-open': {
         onSelect: () => {
-          handleSelectProject(project.path);
+          if (anchor.isConnected && sameProjectVisit(cur, ref.current)) handleSelectProject(project.path);
         },
       },
       'project-name': { onSelect: () => openEditor(nameTarget) },
@@ -17905,17 +17889,8 @@ export function App() {
     }));
   }
 
-  /** Close find, clear all query state/highlights and restore prior focus. */
-  function closeFind() {
-    const cur = ref.current;
-    if (!cur.findOpen) return;
-    const anchor = findReturnFocusRef.current;
+  function dismissFind() {
     findReturnFocusRef.current = null;
-    const scroller = scrollerRef.current;
-    const transcriptOrigin = !anchor || anchor === scroller || anchor.matches('[data-prompt-focus], [data-find-focus]');
-    const hit = transcriptOrigin && canUseWorkbenchOverlay() && !cur.findMessage
-      ? readFindDestination.current?.() : null;
-    const turn = hit && cur.board.turns.find(row => row.id === hit.turnId);
     update((s) => ({
       ...s,
       findOpen: false,
@@ -17926,6 +17901,19 @@ export function App() {
       findRects: [],
       findPreviewRows: [],
     }));
+  }
+
+  /** Close find, clear all query state/highlights and restore prior focus. */
+  function closeFind() {
+    const cur = ref.current;
+    if (!cur.findOpen) return;
+    const anchor = findReturnFocusRef.current;
+    const scroller = scrollerRef.current;
+    const transcriptOrigin = !anchor || anchor === scroller || anchor.matches('[data-prompt-focus], [data-find-focus]');
+    const hit = transcriptOrigin && canUseWorkbenchOverlay() && !cur.findMessage
+      ? readFindDestination.current?.() : null;
+    const turn = hit && cur.board.turns.find(row => row.id === hit.turnId);
+    dismissFind();
     if (!turn || !hit || !scroller) {
       restoreShellFocus(anchor?.matches('[data-find-focus], [data-prompt-focus]') ? scroller : anchor);
       return;
@@ -19577,6 +19565,16 @@ export function App() {
       ? 'Finish the current action first' : undefined;
   }
 
+  function projectTurnBlocked(s: AppState) {
+    return s.board.busy || s.board.cancelling || sendInFlightRef.current || mcpPromptBusyRef.current;
+  }
+
+  function sameProjectVisit(from: AppState, to: AppState) {
+    return from.view === to.view && (from.view !== 'settings' || from.settingsTab === to.settingsTab) &&
+      from.composerOwner === to.composerOwner && from.preferences.activeTabId === to.preferences.activeTabId &&
+      sameComposerOrigin(from.board, to.board) && from.board.activeSession?.created_at === to.board.activeSession?.created_at;
+  }
+
   function openWorkspaceDialog(startAt?: 'home' | 'folder', anchor: Element | null = document.activeElement) {
     const cur = ref.current;
     if (
@@ -19588,11 +19586,20 @@ export function App() {
     ) {
       return;
     }
+    const workspace = cur.board.workspacePath;
+    const folders = startAt !== 'home' && cur.phase === 'ready' && !cur.setupReconfigure && windowVisible() &&
+      !projectTurnBlocked(cur) && !pendingDraft.current && !firstSendRef.current && !draftFoldersStale.current
+      ? parkedDraftFolders(draftBookRef.current, workspace,
+          collectSidebarProjects(cur.projects, cur.overview?.projects ?? [], workspace), isWindowsPlatform())
+      : [];
     workspaceReturnFocusRef.current = anchor instanceof HTMLElement && anchor !== document.body ? anchor : null;
     update((s) => ({
       ...s,
       workspaceOpen: true,
-      workspaceReview: startAt,
+      workspaceReview: {
+        source: startAt, target: startAt ? null : activeSteer(cur.board),
+        draftFolders: folders.length ? folders : undefined,
+      },
       workspaceError: null,
       worktreeMenuAnchor: null,
       worktreeCreateError: null,
@@ -19628,16 +19635,36 @@ export function App() {
       kind?: ToastKind; action?: ToastAction;
       recall?: { source: DraftCheckout; target: DraftCheckout };
       checkout?: { reviewId?: string };
-      project?: boolean;
+      project?: 'scope' | 'row' | 'dialog' | 'settings';
     } = {},
   ): Promise<boolean> {
     flushPendingDeltas();
-    const { recall, checkout } = successToastOptions;
+    const { recall, checkout, project } = successToastOptions;
     const origin = ref.current;
+    const mount = replyMount.current;
     if (origin.workspaceBusy || origin.retainedSubmission || (recall && !untouchedCheckoutDraft(origin))) return false;
+    const review = project === 'dialog' ? origin.workspaceReview : undefined;
+    // Only the ordinary workspace dialog can authorize stopping its displayed
+    // turn. Recheck after the undo window settles, before invoking the host.
+    function canOpenProject() {
+      const s = ref.current;
+      if (!windowVisible() || mount !== replyMount.current || !sameProjectVisit(origin, s) ||
+          s.workspaceBusy || s.pendingSessionId || s.resyncing || isUpdateInFlight(s.update.phase) ||
+          s.settingsProjectAdding !== origin.settingsProjectAdding || s.workspaceReview !== review) return false;
+      if (review) {
+        if (!s.workspaceOpen || (review.source && folderReviewBlocked({ ...s, workspaceOpen: false }))) return false;
+        return review.target ? sameSteerTurn(activeSteer(s.board), review.target) : !projectTurnBlocked(s);
+      }
+      return !navigationLocked(s) && !projectTurnBlocked(s) && !s.worktreeBusy && !s.permissionPending &&
+        !s.questions.pending.length && !s.secretRequests.pending.length;
+    }
+    if (project && !canOpenProject()) return false;
     // T31: delete_session is workspace-scoped — commit an open undo window
     // before the runtime switches projects.
-    if (ref.current.pendingDelete !== null) await flushPendingDelete();
+    if (ref.current.pendingDelete !== null) {
+      await flushPendingDelete();
+      if (project && !canOpenProject()) return false;
+    }
     if (ref.current.workspaceBusy || ref.current.retainedSubmission) return false;
     if (checkout && (document.hidden || origin.composerOwner !== ref.current.composerOwner ||
         ref.current.board.busy || !sameSetupDraft(origin, ref.current.board))) return false;
@@ -19646,8 +19673,10 @@ export function App() {
     try {
       const snapshot = recall ? await restoreDraftCheckout(recall.source, recall.target)
         : checkout ? await openWorktree(path, origin.board.workspacePath, checkout.reviewId)
-        : await openWorkspace(path);
+        : review?.target ? await openWorkspace(path, review.target.turn.turn_id) : await openWorkspace(path);
+      if (mount !== replyMount.current) return false;
       if (ref.current.preferences.rememberTranscriptPosition) await transcriptPlaces.prepare(snapshot.workspace_path);
+      if (mount !== replyMount.current) return false;
       if (recall && (snapshot.workspace_path !== path || snapshot.session !== null ||
           ref.current.composerOwner !== origin.composerOwner || ref.current.board.workspacePath !== recall.source.path)) {
         update((s) => ({ ...s, workspaceBusy: false }));
@@ -19667,6 +19696,8 @@ export function App() {
         draft: nextDraft,
         historyCursor: sameSession ? s.historyCursor : null,
         historyDraft: sameSession ? s.historyDraft : '',
+        sessionScopeMode: project === 'scope' ? 'current' : s.sessionScopeMode,
+        settingsProjectError: null,
         workspaceAccess: null, // Reopening even the same folder starts a new lifetime.
         terminalVisit: !recall && s.board.workspacePath === snapshot.workspace_path
           ? s.terminalVisit + 1 : s.terminalVisit,
@@ -19684,7 +19715,7 @@ export function App() {
       }));
       void refreshProjects(true);
       void refreshHomeOverview(true);
-      if (successToastOptions.project && snapshot.session === null) offerProjectWorktree();
+      if (project && snapshot.session === null) offerProjectWorktree();
       pushToast(
         successToastOptions.kind ?? 'success',
         successToast ?? `Opened ${workspaceBasename(snapshot.workspace_path)}.`,
@@ -19694,20 +19725,25 @@ export function App() {
       );
       return true;
     } catch (reason) {
+      if (mount !== replyMount.current) return false;
       if (recall) {
         update((s) => ({ ...s, workspaceBusy: false }));
         return false;
       }
       const message = describeError(reason);
       const current = ref.current;
+      const inSettings = !!project && current.view === 'settings' && current.settingsTab === 'projects';
+      const outsideChat = !!project && current.view !== 'workbench';
       update((s) => ({
         ...s,
         workspaceBusy: false,
         workspaceError: message,
-        board: pushAlert(s.board, 'error', `Could not open workspace: ${message}`),
+        settingsProjectError: inSettings ? message : s.settingsProjectError,
+        board: outsideChat || current.workspaceOpen ? s.board : pushAlert(s.board, 'error', `Could not open workspace: ${message}`),
       }));
+      if (outsideChat && !current.workspaceOpen) pushToast('error', `Could not open project: ${message}`);
       // A modal switch or worktree popover keeps its own error and focus.
-      if (!current.workspaceOpen && !keepPopoverOnError && current.composerRevision === revision &&
+      if (!outsideChat && !current.workspaceOpen && !keepPopoverOnError && current.composerRevision === revision &&
           current.composerOwner === origin.composerOwner && current.preferences.activeTabId === origin.preferences.activeTabId) {
         resumePrompt('closing');
       }
@@ -25868,8 +25904,9 @@ export function App() {
     state.setupReconfigure ||
     state.pendingSessionId !== null ||
     state.resyncing ||
-    updateBusy ||
+    updateBusy || state.workspaceBusy || !!state.settingsProjectAdding ||
     board.workspacePath.trim().length === 0;
+  const projectTurnHint = projectTurnBlocked(state) ? 'Finish or stop the current turn first' : undefined;
   // The native checkout transition never cancels a displayed turn.
   const worktreeSwitchLocked =
     projectSwitchLocked || state.workspaceBusy || state.worktreeBusy !== null || board.busy || board.cancelling;
@@ -26132,6 +26169,9 @@ export function App() {
     // Keep the observers for this open search. Re-observing the same
     // viewport per keystroke delivers an extra initial resize notification.
     let current = { query: state.findQuery, scan: findSearch(state.findQuery) };
+    const input = findInputRef.current;
+    let prepareSelection: (() => (() => void) | undefined) | undefined;
+    const releaseSelection = input && bindFindSelection(input, () => prepareSelection?.());
     let active = true;
     let measured = -1;
     let frame = 0;
@@ -26172,6 +26212,39 @@ export function App() {
       };
       readFindDestination.current = () => currentScan() && scan.rects.some(rect => rect.index === measured)
         ? findDestination(scroller, scan.point, scan.end) : null;
+      prepareSelection = () => {
+        const open = () => input && input === findInputRef.current && document.activeElement === input &&
+          !input.dataset.composing && input.getAttribute('aria-expanded') !== 'true' && input.value === query &&
+          !ref.current.findMessage && currentScan();
+        if (!open() || !scan.rects.some(rect => rect.index === measured)) return;
+        const hit = findSelection(scroller, scan.point, scan.end, measured);
+        if (!hit) return;
+        const original = ref.current;
+        const owners = original.board.turns.filter(row => row.id === hit.turnId);
+        const turn = owners[0];
+        if (owners.length !== 1 || turn.steerPending || (hit.prompt ? turn.request?.id !== hit.id :
+            turn.blocks.filter(block => block.kind === 'text' && block.messageId === hit.id).length !== 1)) return;
+        const owned = () => {
+          const now = ref.current;
+          return windowFocusedRef.current && windowVisible() && document.hasFocus() && !getContextMenuRequest() &&
+            canUseWorkbenchOverlay() && workbenchInputAvailable(now.findOpen ? { ...now, findOpen: false } : now) &&
+            !document.querySelector('[aria-modal="true"], dialog[open]') && scroller === scrollerRef.current &&
+            content === scrollContentRef.current && now.transcriptFrame === original.transcriptFrame &&
+            now.preferences.activeTabId === original.preferences.activeTabId && now.composerOwner === original.composerOwner &&
+            now.composerRevision === original.composerRevision && sameComposerOrigin(original.board, now.board) &&
+            now.board.activeSession?.created_at === original.board.activeSession?.created_at && now.board.turns.includes(turn);
+        };
+        if (!owned()) return;
+        return () => {
+          if (!open() || !owned() || !hit.painted()) return;
+          dismissFind();
+          const epoch = findFocusEpoch.current;
+          // Closing Find can refold a prompt or replace a Markdown block.
+          // Select only the previously painted text after the layout settles.
+          deferShellFocus(scroller, () => hit.select(() => epoch === findFocusEpoch.current &&
+            !ref.current.findOpen && messageNavAvailable(ref.current) && owned()));
+        };
+      };
       let page = scan.previews;
       const currentPreviews = () => currentScan() && canUseWorkbenchOverlay() &&
         !ref.current.workspaceBusy && !ref.current.navigating && ref.current.preferences.findPreviews &&
@@ -26200,7 +26273,8 @@ export function App() {
     mutations.observe(content, {
       childList: true, subtree: true, characterData: true, attributes: true,
       attributeFilter: ['hidden', 'aria-hidden', 'open', 'class', 'style', 'disabled', 'inert',
-        'data-session-id', 'data-session-raw'],
+        'data-session-id', 'data-session-raw', 'data-turn-id', 'data-find-message-id',
+        'data-quote-role', 'data-quote-message-id'],
     });
     const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(schedule);
     resize?.observe(scroller);
@@ -26216,6 +26290,7 @@ export function App() {
     return () => {
       active = false;
       syncFind.current = null;
+      releaseSelection?.();
       readFindDestination.current = null;
       findPreviews.current = null;
       mutations.disconnect();
@@ -27607,7 +27682,7 @@ export function App() {
         onRefreshProjects={() => void refreshHomeOverview(true)}
         onOpenProject={handleSelectProject}
         onAddProject={() => void handleAddProjectFromSettings()}
-        addingProject={state.settingsProjectAdding}
+        addingProject={!!state.settingsProjectAdding}
         projectError={state.settingsProjectError}
         remoteStatus={state.remoteStatus}
         remoteLoading={state.remoteLoading}
@@ -27624,7 +27699,7 @@ export function App() {
         onRequestInstall={handleRequestInstall}
         onCancelInstall={() => handleCancelInstall()}
         onConfirmInstall={(acknowledged) => void handleConfirmInstall(acknowledged)}
-        onOpenWorkspace={openWorkspaceDialog}
+        onOpenWorkspace={() => openWorkspaceDialog()}
         onOpenSetup={(action, search) => openProviderSetup(false, action, search)}
         onBack={handleOpenWorkbench}
         onRefreshOverview={() => void refreshSettingsOverview()}
@@ -28652,6 +28727,7 @@ export function App() {
       error={state.overviewError}
       currentWorkspacePath={board.workspacePath}
       pendingSessionId={state.pendingSessionId}
+      switchBlocked={projectTurnHint}
       projectDisabled={
         state.resyncing ||
         state.pendingSessionId !== null ||
@@ -28665,7 +28741,7 @@ export function App() {
       onCreateSession={onNewSessionStable}
       onImportSession={() => void handleImportSession()}
       onOpenProject={handleSelectProject}
-      onOpenFolder={openWorkspaceDialog}
+      onOpenFolder={() => openWorkspaceDialog()}
       onOpenSession={(sessionId) => openHomeRecent(sessionId)}
       onBackground={backgroundRecent}
       onSearch={handleOpenSearch}
@@ -28923,7 +28999,7 @@ export function App() {
               retainProjects
               projectVisit={state.terminalVisit}
               projectNames={state.projectNames}
-              projectChanging={state.setupReconfigure || state.workspaceBusy || state.settingsProjectAdding ||
+              projectChanging={state.setupReconfigure || state.workspaceBusy || !!state.settingsProjectAdding ||
                 state.pendingSessionId !== null || state.navigating}
               blocked={state.setupReconfigure || modalOpen || !!activeQuestion || !!activeSecretRequest || state.workspaceBusy ||
                 state.pendingSessionId !== null || updateBusy}
@@ -29114,6 +29190,7 @@ export function App() {
           projects={state.projects}
           projectNames={state.projectNames}
           locked={projectSwitchLocked}
+          switchBlocked={projectTurnHint}
           scope={inboxLayoutActive ? 'current' : sessionScope}
           onSelect={handleSelectScopeProject}
           onSelectAll={inboxLayoutActive ? undefined : handleSelectAllProjects}
@@ -29175,7 +29252,9 @@ export function App() {
       {state.workspaceOpen && (
         <WorkspaceModal
           returnFocus={workspaceReturnFocusRef.current}
-          startAtHome={state.workspaceReview === 'home'}
+          startAtHome={state.workspaceReview?.source === 'home'}
+          draftFolders={state.workspaceReview?.draftFolders}
+          turn={state.workspaceReview?.target ? 'review' : projectTurnHint ? 'wait' : undefined}
           browseKeymap={isTauri() ? currentKeymap : undefined}
           currentPath={board.workspacePath}
           busy={state.workspaceBusy}
@@ -29183,11 +29262,9 @@ export function App() {
           onCancel={closeWorkspaceDialog}
           onSubmit={(path) => {
             const cur = ref.current;
-            if (!cur.workspaceOpen || cur.workspaceReview !== state.workspaceReview) return;
-            if (state.workspaceReview && (!windowVisible() || cur.composerOwner !== state.composerOwner ||
-                cur.preferences.activeTabId !== state.preferences.activeTabId ||
-                !sameComposerOrigin(cur.board, state.board) || folderReviewBlocked({ ...cur, workspaceOpen: false }))) return;
-            void submitWorkspace(path, undefined, false, { project: true });
+            if (!cur.workspaceOpen || !cur.workspaceReview || cur.workspaceReview !== state.workspaceReview ||
+                !sameProjectVisit(state, cur)) return;
+            void submitWorkspace(path, undefined, false, { project: 'dialog' });
           }}
           onBrowse={pickWorkspaceDirectory}
         />

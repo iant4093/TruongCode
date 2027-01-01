@@ -243,6 +243,7 @@ export function QuoteSelectionPopover({
           onQuote({
             role: captured.role,
             text: captured.text,
+            ...(captured.layout && { layout: captured.layout }),
             turnId: captured.turnId,
             messageId: captured.messageId,
             ...(captured.detail !== undefined ? { detail: captured.detail } : null),

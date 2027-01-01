@@ -186,7 +186,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     #[cfg(unix)]
     ("Ctrl+Z", "Suspend · return with fg"),
     ("F5 or /skills", "Search and insert a skill at the cursor"),
-    ("Mouse wheel", "Scroll · drag, Ctrl+Y to copy · click prompt"),
+    ("Mouse wheel", "Scroll · click prompt · manual drag, Ctrl+Y copy or Ctrl+B ask"),
     ("F2 / Shift+F2", "Next / previous recent model"),
     ("Ctrl+X M or /model", "Find a model · Ctrl+A connect"),
     ("Ctrl+F in Models", "Add or remove a favorite"),

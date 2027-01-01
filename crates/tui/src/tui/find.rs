@@ -10,6 +10,9 @@ pub(super) mod timeline;
 pub(super) mod timeline_rows;
 
 use super::{
+    app::EditorField,
+    clipboard::selection::Passage,
+    display::TranscriptDisplay,
     markdown, mini, render,
     state::{AppState, Overlay, TranscriptEntry},
     theme::Theme,
@@ -294,6 +297,7 @@ impl AppState {
     }
 
     pub(super) fn invalidate_navigation_page(&mut self) {
+        self.find_ask = None;
         if let Some(page) = &mut self.navigation_page {
             page.reset();
             if let Some(menu) = self.timeline_menu_mut() {
@@ -303,6 +307,9 @@ impl AppState {
     }
 
     pub(super) fn check_navigation_screen(&mut self, size: Size) {
+        if self.find_ask.as_ref().is_some_and(|ask| ask.size != size) {
+            self.find_ask = None;
+        }
         if self
             .navigation_page
             .as_ref()
@@ -321,6 +328,52 @@ impl AppState {
     }
 }
 
+/// Separate from the optional Enter/Tab page guard. This receipt must
+/// always exist for Ctrl+B, even for a default single-hit Find. Retain
+/// neither query nor excerpt while browsing.
+pub(super) struct Ask {
+    page: Page,
+    stamp: u64,
+    size: Size,
+    width: usize,
+    view: TranscriptDisplay,
+    history: std::sync::Weak<()>,
+    pub field: Option<EditorField>,
+}
+
+impl std::fmt::Debug for Ask {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Ask")
+    }
+}
+
+impl Ask {
+    pub(super) fn passage(&self, state: &AppState) -> Option<Passage> {
+        if !state.may_ask_found()
+            || self.view != state.view
+            || self.width != state.transcript_width
+            || !self.history.ptr_eq(&state.composer.history_revision())
+        {
+            return None;
+        }
+        let preview = Preview::new(state, self.width)?;
+        let selected = &preview.selection;
+        if !matches!(&state.overlay,
+            Overlay::Navigation { matches, counts, selected: index, occurrence, .. }
+            if *matches == selected.matches && *counts == selected.counts
+                && *index == selected.selected && *occurrence == selected.occurrence)
+            || preview.ask_stamp(state, &self.page)? != self.stamp
+        {
+            return None;
+        }
+        let hit = preview.current?;
+        if !state.navigation_page_matches(&hit, selected.occurrence) {
+            return None;
+        }
+        hit.passage(state)
+    }
+}
+
 pub(super) struct Selection {
     pub matches: Vec<usize>,
     pub selected: usize,
@@ -328,6 +381,7 @@ pub(super) struct Selection {
     pub occurrence: usize,
     pub timeline_painted: bool,
     pub rows: Option<Box<timeline_rows::Rows>>,
+    ask: Option<Box<Ask>>,
     shown: Option<(Size, u64)>,
 }
 
@@ -345,6 +399,7 @@ impl Selection {
             occurrence: 0,
             timeline_painted: false,
             rows: None,
+            ask: None,
             shown: None,
         }
     }
@@ -358,6 +413,7 @@ impl Selection {
     }
 
     pub(super) fn apply(self, state: &mut AppState) {
+        state.find_ask = self.ask;
         if let Some(page) = &mut state.navigation_page {
             page.shown = self.shown;
         }
@@ -407,6 +463,37 @@ pub(super) struct Preview<'a> {
 }
 
 impl<'a> Preview<'a> {
+    fn ask_stamp(&self, state: &AppState, page: &Page) -> Option<u64> {
+        let hit = self.current.as_ref()?;
+        let saved = state
+            .prompt_rows
+            .get(&hit.index)
+            .and_then(|id| state.prompt_times.get(id));
+        Some(page.salt.hash_one((
+            page.stamp(state, hit, self.selection.occurrence)?,
+            saved,
+            self.position,
+            self.total,
+            state.mini_replay,
+            state.followups.revision(),
+        )))
+    }
+
+    pub(super) fn mark_ask(&mut self, state: &AppState, width: usize, size: Size) {
+        let page = Page::default();
+        if let Some(stamp) = self.ask_stamp(state, &page) {
+            self.selection.ask = Some(Box::new(Ask {
+                page,
+                stamp,
+                size,
+                width,
+                view: state.view,
+                history: state.composer.history_revision(),
+                field: None,
+            }));
+        }
+    }
+
     pub(super) fn new(state: &'a AppState, width: usize) -> Option<Self> {
         let Overlay::Navigation {
             query,
@@ -492,6 +579,18 @@ fn context(text: &str, cells: usize, before: bool) -> String {
 }
 
 impl Hit<'_> {
+    pub(super) fn passage(&self, state: &AppState) -> Option<Passage> {
+        if self.count != 1 || !matches!(self.role, "You" | "Reply") {
+            return None;
+        }
+        Passage::found(
+            state,
+            self.index,
+            &self.text,
+            self.text.get(self.range.clone())?,
+        )
+    }
+
     pub(super) fn line(&self, selected: bool, width: usize, theme: &Theme) -> Line<'static> {
         let marker = if selected { "›" } else { " " };
         let title = if width >= 28 {

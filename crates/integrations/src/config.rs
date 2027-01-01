@@ -187,6 +187,7 @@ mod error;
 mod formatter;
 mod frontmatter;
 mod fs_util;
+pub mod gateway_models;
 pub(crate) use fs_util::DirectoryPin;
 mod instructions;
 mod language_servers;

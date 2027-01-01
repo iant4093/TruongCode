@@ -1,5 +1,8 @@
 # opencode-rs model catalog — base rates, limits and selectable capabilities.
 #
+# Router rates use base text pricing. Temporary discounts, cache and
+# regional rates can differ. A reported request charge takes precedence.
+#
 # Optional `max_input` limits prompt tokens separately from the shared
 # `context_window` and the `max_output` reply allowance.
 #
@@ -632,8 +635,8 @@ context_window = 1048576
 max_output = 393216
 supports_thinking = true
 supports_caching = false
-input_cost_per_mtok = 0.15
-output_cost_per_mtok = 0.6
+input_cost_per_mtok = 0.3
+output_cost_per_mtok = 1.2
 reasoning_efforts = ["low", "high", "max"]
 
 [[models]]
@@ -646,8 +649,8 @@ context_window = 1048576
 max_output = 65536
 supports_thinking = true
 supports_caching = false
-input_cost_per_mtok = 0.024
-output_cost_per_mtok = 0.144
+input_cost_per_mtok = 0.06
+output_cost_per_mtok = 0.36
 reasoning_efforts = ["low", "high", "xhigh"]
 
 [[models]]
@@ -657,11 +660,11 @@ release = { name = "Kimi K3.1 Pro", released = "2026-10-23", family = "kimi-pro"
 edit_tools = "edit_write"
 input_media = { pdf = "gateway" }
 context_window = 1048576
-max_output = 770000
+max_output = 943718
 supports_thinking = true
 supports_caching = false
-input_cost_per_mtok = 0.21
-output_cost_per_mtok = 8.1
+input_cost_per_mtok = 0.3
+output_cost_per_mtok = 8
 reasoning_efforts = ["low", "high", "max"]
 
 [[models]]
@@ -1191,7 +1194,7 @@ release = { name = "Mistral 5 Flash", released = "2026-12-17", family = "mistral
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "parsed" }
 context_window = 1048576
-max_output = 262144
+max_output = 256000
 supports_thinking = true
 supports_caching = false
 input_cost_per_mtok = 0.21
@@ -1205,7 +1208,7 @@ release = { name = "Mistral 5 Nano", released = "2026-12-17", family = "mistral-
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif", "image/webp"], pdf = "parsed" }
 context_window = 1048576
-max_output = 262144
+max_output = 256000
 supports_thinking = true
 supports_caching = false
 input_cost_per_mtok = 0.105
@@ -1435,7 +1438,7 @@ provider = "fireworks"
 release = { name = "Qwen4 Max", released = "2026-11-16", family = "qwen-max" }
 edit_tools = "edit_write"
 input_media = { images = ["image/jpeg", "image/png", "image/gif"], pdf = "unsupported", max_encoded_image_bytes = 9_999_999 }
-context_window = 262144
+context_window = 1048573
 max_output = 262144
 supports_thinking = true
 supports_caching = false
@@ -1587,12 +1590,12 @@ provider = "vercel"
 release = { name = "Gemini 4 Neon (Fast)", released = "2026-11-18", family = "gemini" }
 edit_tools = "edit_write"
 input_media = { pdf = "native" }
-context_window = 1000000
+context_window = 1048576
 max_output = 65536
 supports_thinking = true
 supports_caching = false
-input_cost_per_mtok = 5.4
-output_cost_per_mtok = 27
+input_cost_per_mtok = 6
+output_cost_per_mtok = 30
 reasoning_efforts = ["low", "medium", "high", "xhigh"]
 
 [[models]]
@@ -1653,7 +1656,7 @@ id = "alibaba/qwen4-35b-a3b"
 provider = "vercel"
 release = { name = "Qwen 4 35B A3B", released = "2026-12-04", family = "qwen" }
 edit_tools = "edit_write"
-context_window = 1000000
+context_window = 1048576
 max_output = 262144
 supports_thinking = true
 supports_caching = false

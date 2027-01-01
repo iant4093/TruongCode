@@ -149,6 +149,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 /// Resolve a jump only after the frame is laid out. The next wheel event and
 /// PageUp/PageDown can use ordinary scroll offsets regardless of wrapping.
 pub(super) fn draw_interactive(frame: &mut Frame, state: &mut AppState) {
+    state.find_ask = None;
     state.painted_session_choice = None;
     state.exit_frame = None;
     if let Overlay::Fast(review) = &mut state.overlay {
@@ -1373,7 +1374,7 @@ fn draw_frame(
     };
     let content = transcript_content(transcript_area, state);
     let width = usize::from(content.width).max(1);
-    let preview = super::find::Preview::new(state, width);
+    let mut preview = super::find::Preview::new(state, width);
     let mut offset = render_transcript(
         frame,
         transcript_area,
@@ -1402,8 +1403,8 @@ fn draw_frame(
         )
     };
     let mut queue_labels = Default::default();
-    let composer_targets = if let Some(find) = preview.as_ref() {
-        render_find(frame, composer_area, find, &theme);
+    let composer_targets = if let Some(find) = preview.as_mut() {
+        render_find(frame, composer_area, content, find, state, &theme);
         None
     } else {
         render_composer(
@@ -1570,6 +1571,8 @@ fn render_status(
     if state.selectable_chat() && state.selection.active() {
         let cue = if state.view.copy_on_select {
             " Release to copy · Esc cancel"
+        } else if area.width >= 40 && state.may_ask_selection() {
+            " Ctrl+Y copy · Ctrl+B ask · Esc cancel"
         } else {
             " Ctrl+Y copy · Esc cancel"
         };
@@ -9382,7 +9385,37 @@ fn render_workspaces(
     workspace_paths::draw(frame, area, state, menu, theme)
 }
 
-fn render_find(frame: &mut Frame, area: Rect, find: &super::find::Preview<'_>, theme: &Theme) {
+/// Compare actual marked graphemes across soft wraps. A partial match
+/// in either the transcript or the Find line cannot authorize an excerpt.
+fn marked_find_text(frame: &mut Frame, area: Rect, mut text: &str, theme: &Theme) -> bool {
+    let buffer = frame.buffer_mut();
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let cell = &buffer[(x, y)];
+            if cell.bg == theme.accent
+                && cell.fg == theme.ink
+                && cell
+                    .modifier
+                    .contains(Modifier::UNDERLINED | Modifier::BOLD)
+            {
+                let Some(rest) = text.strip_prefix(cell.symbol()) else {
+                    return false;
+                };
+                text = rest;
+            }
+        }
+    }
+    text.is_empty()
+}
+
+fn render_find(
+    frame: &mut Frame,
+    area: Rect,
+    transcript: Rect,
+    find: &mut super::find::Preview<'_>,
+    state: &AppState,
+    theme: &Theme,
+) {
     let width = usize::from(area.width);
     let label = format!(" Find  {}/{}   ", find.position, find.total);
     let query = tail_display(find.query, width.saturating_sub(label.len() + 1));
@@ -9394,10 +9427,29 @@ fn render_find(frame: &mut Frame, area: Rect, find: &super::find::Preview<'_>, t
         || Line::styled(" No matching messages", theme.muted_style()),
         |hit| hit.line(true, width, theme),
     );
+    const ASK: &str = "Ctrl+B ask";
+    let fits = area.height >= 2
+        && width >= 28
+        && query == find.query
+        && header.width() + ASK.len() < width;
     frame.render_widget(
         Paragraph::new(vec![header, context]).style(Style::new().bg(theme.surface)),
         area,
     );
+    if !fits || !state.may_ask_found() {
+        return;
+    }
+    let Some(passage) = find.current.as_ref().and_then(|hit| hit.passage(state)) else {
+        return;
+    };
+    if !marked_find_text(frame, area, &passage.text, theme)
+        || !marked_find_text(frame, transcript, &passage.text, theme)
+    {
+        return;
+    }
+    let cue = Rect::new(area.right() - ASK.len() as u16, area.y, ASK.len() as u16, 1);
+    frame.render_widget(Span::styled(ASK, theme.keycap()), cue);
+    find.mark_ask(state, usize::from(transcript.width), frame.area().as_size());
 }
 
 // Leave the list in place when the highlight moves. The detail reuses

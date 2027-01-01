@@ -27,6 +27,7 @@ import {
   selectElementText,
   setFieldValue,
 } from '../lib/fieldEdit';
+import { bindFindSelection } from '../lib/findSelection';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -232,6 +233,42 @@ describe('selection while the edit menu has focus', () => {
     expect((await press('f')).preventDefault).not.toHaveBeenCalled();
     expect(getContextMenuRequest()).toBeNull();
     expect(state.changes).toBe(0);
+    expect(clipboard.readText).not.toHaveBeenCalled();
+  });
+
+  it('exposes selection only on the registered field and retires stale menu actions', () => {
+    const clipboard = installClipboard('untouched');
+    editMenu();
+    const field = document.body.appendChild(document.createElement('input'));
+    field.className = 'find-input';
+    field.value = 'chosen';
+    const open = () => {
+      act(() => { field.focus(); field.setSelectionRange(1, 3); openEditContextMenu(field, { x: 10, y: 20 }); });
+      return document.querySelector<HTMLButtonElement>('[data-menu-item="select-match"]');
+    };
+    expect(open()).toBeNull();
+    const select = vi.fn();
+    const cancel = bindFindSelection(field, () => select);
+    const obsolete = open()!;
+    expect(obsolete.textContent).toContain('Select match in transcript');
+    const next = vi.fn();
+    const release = bindFindSelection(field, () => next);
+    cancel();
+    act(() => obsolete.click());
+    expect(select).not.toHaveBeenCalled();
+    expect(next).not.toHaveBeenCalled();
+    const stale = open()!;
+    field.dispatchEvent(new Event('input'));
+    act(() => stale.click());
+    expect(next).not.toHaveBeenCalled();
+    const item = open()!;
+    act(() => item.click());
+    expect(next).toHaveBeenCalledOnce();
+    expect(document.activeElement).toBe(field);
+    expect([field.value, field.selectionStart, field.selectionEnd]).toEqual(['chosen', 1, 3]);
+    release();
+    expect(open()).toBeNull();
+    expect(clipboard.writeText).not.toHaveBeenCalled();
     expect(clipboard.readText).not.toHaveBeenCalled();
   });
 

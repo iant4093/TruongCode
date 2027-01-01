@@ -85,6 +85,25 @@ it('omits the action when the source is hidden, stale, unsupported or formatted 
   expect(prompt.read()).toBeUndefined();
 });
 
+it('requires the literal selected code bytes for a side excerpt independently of quote formatting', () => {
+  const text = '\t  emit("two  words")';
+  const source = 'A saved paragraph.\n\n~~~python\n' + text + '\n~~~';
+  const { board, node, selection } = example('assistant', text, source);
+  const code = document.createElement('code');
+  code.textContent = text;
+  node.replaceChildren(code);
+  const read = () => {
+    const line = code.firstChild as Text;
+    selection.setBaseAndExtent(line, 0, line, line.length);
+    const captured = resolveQuoteSelection()!;
+    expect(captured.layout).toBe('code');
+    return selectedAside(captured, () => board);
+  };
+  expect(read()?.value.text).toBe(text);
+  code.textContent = text.replace('  words', ' words');
+  expect(read()).toBeUndefined();
+});
+
 it('accepts exactly one assistant text part or a recorded reply without including reasoning or metadata', () => {
   const answer = textPart('Visible answer 👩🏾‍💻');
   const reasoning = reasoningPart('PRIVATE notes', 'PRIVATE signature');

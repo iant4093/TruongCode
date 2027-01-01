@@ -33,6 +33,53 @@ function capture(cards: MessageQuote[], source = board()) {
   return parkQuotes(cards, source);
 }
 
+it('never substitutes a matching final reply for an earlier or unattributed selection', async () => {
+  const earlier = assistantMessage(SESSION_ID_2, [textPart('Earlier chapter 例🌲 response')]);
+  const source = board([user, earlier, assistant]);
+  for (const messageId of [null, SESSION_ID_2]) {
+    const card = { ...reply, messageId };
+    expect(capture([card], source)).toBeUndefined();
+    expect(await holdQuotes([card], source)).toBeUndefined();
+  }
+  const actual = { ...reply };
+  rememberQuoteOrigin(actual, source);
+  const held = (await holdQuotes([actual], source))!;
+  expect(held).toEqual([actual]);
+  expect(await verifyHeldQuotes(held, source)).toBe(true);
+  expect(await verifyHeldQuotes(held, board([user, assistant]))).toBe(false);
+  expect(await verifyHeldQuotes(held, board([user, assistant, earlier]))).toBe(false);
+});
+
+it('holds literal selected code only against its original saved source and carries layout across review', async () => {
+  const text = '\tif ready:\n    emit("two  words")';
+  const card: MessageQuote = { ...reply, text, layout: 'code' };
+  const source = 'Before\r\n\r\n~~~python\r\n' + text.replace('\n', '\r\n') + '\r\n~~~';
+  const make = (raw: string) => board([user, assistantMessage(MESSAGE_ID_2, [textPart(raw)])]);
+  const initial = make(source);
+  const parked = capture([card], initial)!;
+  const held = (await holdQuotes([card], initial))!;
+  expect(held).toEqual([card]);
+  expect(parked.cards).toEqual(held);
+  expect(JSON.stringify(held)).not.toMatch(/Before|~~~|python/);
+  expect(await verifyHeldQuotes(held, make(source))).toBe(true);
+  expect(await verifyParkedQuotes(parked, make(source))).toBe(true);
+  const edited = { ...held[0], comment: 'Edited' };
+  inheritQuoteOrigin(held[0], edited);
+  expect(await verifyHeldQuotes([edited], initial)).toBe(true);
+  const altered = { ...edited, layout: undefined };
+  inheritQuoteOrigin(edited, altered);
+  expect(isHeldQuote(altered)).toBe(false);
+  expect(await verifyHeldQuotes([altered], initial)).toBe(false);
+  for (const changed of [source.replace('  words', ' words'), source.replace('\t', '    '), source + '!']) {
+    expect(await verifyHeldQuotes(held, make(changed))).toBe(false);
+    expect(await verifyParkedQuotes(parked, make(changed))).toBe(false);
+  }
+  expect(capture([{ ...card }], make(source.replace('  words', ' words')))).toBeUndefined();
+  expect(capture([{ ...card, text: 'two words' }], make('**two** words'))).toBeUndefined();
+  expect(capture([{ ...card, messageId: null }], initial)).toBeUndefined();
+  expect(capture([{ ...request, layout: 'code' }], initial)).toBeUndefined();
+});
+
 it('binds exact user and answer passages to reconstructed persisted turns, stripping extra fields', async () => {
   const transient = { ...reply, raw: 'editor state', permit: { id: 'unknown' } };
   const saved = capture([request, transient])!;

@@ -1694,7 +1694,7 @@ struct ResponseState<B = Vec<u8>> {
     argument_bytes: usize,
     next_free_index: u64,
     usage: usage::Accumulator,
-    chat_billing: Option<charge::Source>,
+    chat_billing: Option<charge::Chat>,
     direct_chat: Option<routes::ChatArguments>,
     // The agent uses the same tool registry for definitions and dispatch.
     // Do not infer that a pending operation succeeded from a bare [DONE].
@@ -1765,13 +1765,16 @@ impl<B: AsRef<[u8]>> ResponseState<B> {
     }
 
     fn configure(&mut self, client: &OpenAiCompatProvider, protocol: Protocol) {
+        let provider = &client.provider_id;
+        let base = &client.config.base_url;
+        self.chat_billing = charge::Chat::for_route(provider, base, &protocol);
         self.set_protocol(protocol);
         self.usage = usage::Accumulator::for_route(client);
-        let source = charge::Source::for_route(&client.provider_id, &client.config.base_url);
         if let Some(decoder) = &mut self.responses {
-            decoder.billing_source = source;
+            self.chat_billing = None;
+            decoder.billing_source = charge::Source::for_route(provider, base);
         } else {
-            self.chat_billing = source;
+            self.private_errors |= matches!(self.chat_billing, Some(charge::Chat::Vercel { .. }));
             self.direct_chat = routes::direct_chat(&client.provider_id, &client.config.base_url);
             self.private_errors |= client.mistral_privacy().is_some();
         }
@@ -1969,13 +1972,18 @@ impl<B: AsRef<[u8]>> ResponseState<B> {
         Ok(())
     }
 
-    fn observe_chat_usage(&mut self, value: &Value) {
+    fn observe_chat_usage(
+        &mut self,
+        value: &Value,
+        choice: Option<&serde_json::Map<String, Value>>,
+    ) {
         self.usage.observe(value);
         // These are cumulative request totals. Publish each snapshot as it
         // arrives so cancellation before the terminal event retains the bill.
         if let Some(chunk) = self
             .chat_billing
-            .and_then(|source| source.reported(&value["usage"]))
+            .as_mut()
+            .and_then(|source| source.observe(&value["usage"], choice))
         {
             self.queue.push_back(Ok(chunk));
         }
@@ -1998,7 +2006,7 @@ impl<B: AsRef<[u8]>> ResponseState<B> {
                 self.queue
                     .extend(decoder.error_usage(value).into_iter().map(Ok));
             } else {
-                self.observe_chat_usage(value);
+                self.observe_chat_usage(value, None);
                 self.private_errors = self.private_chat_error(value);
             }
             if let Some(message) = response_error::quota_message(value) {
@@ -2114,8 +2122,25 @@ impl<B: AsRef<[u8]>> ResponseState<B> {
             }
             return;
         };
-        self.observe_chat_usage(value);
-        if let Some(error) = object.get("error").filter(|error| !error.is_null()) {
+        let choices = object.get("choices").filter(|v| !v.is_null());
+        // A request asks for one answer. Tool indexes are local to that
+        // choice, so combining deltas from alternatives could assemble an
+        // executable call that no single choice ever made. Check every
+        // frame, including those before the first call and after its finish.
+        let choice = match choices.and_then(Value::as_array).map(Vec::as_slice) {
+            Some([choice])
+                if (choice["index"].is_null() || choice["index"] == 0)
+                    && choice["error"].is_null()
+                    && (choice["delta"].is_null() || choice["delta"].is_object())
+                    && choice["delta"]["error"].is_null() =>
+            {
+                choice.as_object()
+            }
+            _ => None,
+        };
+        let error = object.get("error").filter(|error| !error.is_null());
+        self.observe_chat_usage(value, choice.filter(|_| error.is_none()));
+        if let Some(error) = error {
             if let Some(message) = response_error::quota_message(value) {
                 self.fail_stream(message.into());
                 return;
@@ -2136,26 +2161,10 @@ impl<B: AsRef<[u8]>> ResponseState<B> {
         if let Some(ChatCapture::OpenRouter(capture)) = &mut self.capture {
             capture.annotations(value, self.finish_reason.is_some());
         }
-        let Some(choices) = object.get("choices").filter(|v| !v.is_null()) else {
+        // Usage-only chunks can omit choices or carry an empty array.
+        if choices.is_none_or(|v| v.as_array().is_some_and(Vec::is_empty)) {
             return;
-        };
-        // A request asks for one answer. Tool indexes are local to that
-        // choice, so combining deltas from alternatives could assemble an
-        // executable call that no single choice ever made. Check every
-        // frame, including those before the first call and after its finish.
-        let choice = match choices.as_array().map(Vec::as_slice) {
-            // Usage-only chunks carry an empty choices array.
-            Some([]) => return,
-            Some([choice])
-                if (choice["index"].is_null() || choice["index"] == 0)
-                    && choice["error"].is_null()
-                    && (choice["delta"].is_null() || choice["delta"].is_object())
-                    && choice["delta"]["error"].is_null() =>
-            {
-                choice.as_object()
-            }
-            _ => None,
-        };
+        }
         let Some(choice) = choice else {
             self.reject_chat("Chat Completions: expected a single valid choice.");
             return;

@@ -2907,6 +2907,152 @@ async fn stop_by_send_receipt_survives_navigation_but_never_targets_a_successor(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_open_ipc_needs_the_reviewed_turn_and_a_working_destination() {
+    let provider = MockProvider::start(vec![ScriptedTurn::new(write_tool_turn(
+        "review.txt",
+        "should stay pending\n",
+    ))])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    fixture.write_workspace_file("review.txt", "before\n");
+    let other = fixture.add_workspace("other");
+    let broken = fixture.add_workspace("broken");
+    std::fs::write(broken.join("opencode.toml"), "[broken").unwrap();
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    app.manage(Arc::clone(&runtime));
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+
+    let sent = runtime.send_prompt("request permission").await.unwrap();
+    let id = sent.turn_id.unwrap();
+    wait_for_event(
+        &sink,
+        |e| matches!(e, AgentEvent::PermissionRequested { .. }),
+        EVENT_TIMEOUT,
+    )
+    .await;
+    let open = |args: Value| invoke_ipc(&webview, "open_workspace", args);
+    let unreviewed = open(json!({"path":other})).expect_err("ordinary navigation must be idle");
+    assert!(
+        unreviewed.as_str().unwrap().contains("active turn"),
+        "{unreviewed}"
+    );
+    for args in [
+        json!({"path":other,"confirmedTurn":Uuid::new_v4()}),
+        json!({"path":other,"confirmedTurn":sent.session_id}),
+        json!({"path":other.join("missing"),"confirmedTurn":id}),
+        json!({"path":fixture.workspace.join("review.txt"),"confirmedTurn":id}),
+        json!({"path":broken,"confirmedTurn":id}),
+    ] {
+        assert!(open(args.clone()).is_err(), "unexpected switch for {args}");
+        let current = runtime.bootstrap().await.unwrap();
+        assert!(current.busy);
+        assert_eq!(current.steer_turn_id, Some(id));
+        assert_eq!(current.session.as_ref().unwrap().id, sent.session_id);
+    }
+    let switched = open(json!({"path":other,"confirmedTurn":id})).unwrap();
+    assert!(switched["workspace_path"]
+        .as_str()
+        .unwrap()
+        .ends_with("/other"));
+    assert!(switched["session"].is_null());
+    assert!(matches!(
+        wait_for_turn_finished(&sink, sent.session_id, EVENT_TIMEOUT).await,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Cancelled,
+            ..
+        }
+    ));
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("review.txt")).unwrap(),
+        "before\n"
+    );
+    assert!(open(json!({"path":fixture.workspace,"confirmedTurn":id})).is_err());
+    assert!(open(json!({"path":fixture.workspace})).is_ok());
+    assert_eq!(provider.request_count(), 1);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_open_never_cancels_a_replacement_or_background_turn() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(write_tool_turn("review.txt", "first")),
+        ScriptedTurn::new(write_tool_turn("review.txt", "second")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    fixture.write_workspace_file("review.txt", "before");
+    let other = fixture.add_workspace("next");
+    let path = other.to_string_lossy();
+    let (runtime, sink) = start_runtime(&fixture).await;
+    let first = runtime.send_prompt("first permission").await.unwrap();
+    wait_for_event(
+        &sink,
+        |e| matches!(e, AgentEvent::PermissionRequested { .. }),
+        EVENT_TIMEOUT,
+    )
+    .await;
+    assert!(runtime.cancel_turn().await.unwrap());
+    wait_for_turn_finished(&sink, first.session_id, EVENT_TIMEOUT).await;
+    wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+    let offset = sink.events().len();
+    let second = runtime.send_prompt("second permission").await.unwrap();
+    assert_eq!(second.session_id, first.session_id);
+    assert_ne!(first.turn_id, second.turn_id);
+    wait_for_event_after(
+        &sink,
+        offset,
+        |e| matches!(e, AgentEvent::PermissionRequested { .. }),
+        EVENT_TIMEOUT,
+    )
+    .await
+    .unwrap();
+
+    assert!(runtime
+        .open_workspace_reviewed(&path, first.turn_id)
+        .await
+        .is_err());
+    assert_eq!(
+        runtime.bootstrap().await.unwrap().steer_turn_id,
+        second.turn_id
+    );
+    let fresh = runtime.new_session().await.unwrap();
+    assert!(!fresh.busy);
+    assert_eq!(fresh.running_session_id, Some(second.session_id));
+    assert!(runtime
+        .open_workspace_reviewed(&path, second.turn_id)
+        .await
+        .is_err());
+    let switched = runtime.open_workspace(&path).await.unwrap();
+    assert!(switched.workspace_path.ends_with("/next"));
+    assert_eq!(
+        switched.running_session_ids,
+        vec![second.session_id.to_string()]
+    );
+    let back = runtime
+        .load_session(&second.session_id.to_string())
+        .await
+        .unwrap();
+    assert_eq!(back.steer_turn_id, second.turn_id);
+    assert!(runtime.cancel_turn().await.unwrap());
+    assert!(matches!(
+        wait_for_turn_finished_from(&sink, second.session_id, offset, EVENT_TIMEOUT).await,
+        AgentEvent::TurnFinished {
+            reason: TurnStopReason::Cancelled,
+            ..
+        }
+    ));
+    assert_eq!(provider.request_count(), 2);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_turn_interrupts_the_active_turn_and_the_next_prompt_still_runs() {
     let provider = MockProvider::start(vec![
         ScriptedTurn::delayed(text_turn("never delivered"), Duration::from_secs(2)),

@@ -296,3 +296,177 @@ async fn provider_aliases_and_overrides_keep_only_usage_despite_spoofed_totals()
         assert!(stream.next_item().await.is_none());
     }
 }
+
+const VERCEL: &str = "https://ai-gateway.vercel.sh/v1";
+const GATEWAY_MODEL: &str = "google/gemini-4-neon-fast";
+
+fn terminal(gateway: Value) -> Value {
+    json!({"choices":[{"index":0,"finish_reason":"stop","delta":{"provider_metadata":{"gateway":gateway}}}]})
+}
+
+#[tokio::test]
+async fn vercel_final_gateway_bill_wins_over_same_frame_and_trailing_usage() {
+    for suffix in ["", "/", "/chat/completions", "/chat/completions/"] {
+        let mut last = terminal(json!({
+            "gatewayCost":"0.003102","marketCost":"100","surchargeCost":"0.000102",
+            "cost":"0.003","reportingTagWriteCost":"0.000102",
+            "routing":{"gatewayCost":"500"}
+        }));
+        last["usage"] = json!({"cost":0.003,"prompt_tokens":30});
+        let after =
+            json!({"choices":[],"usage":{"cost":0.003,"market_cost":700,"completion_tokens":7}});
+        let sse = format!("data: {last}\n\ndata: {after}\n\ndata: [DONE]\n\n");
+        let mut s = state("vercel", &format!("{VERCEL}{suffix}"), GATEWAY_MODEL, &sse);
+        assert_eq!(s.next_item().await, Some(Ok(charge(0.003102))));
+        assert!(
+            matches!(s.next_item().await,Some(Ok(StreamChunk::Usage(u))) if u.input_tokens==30 && u.output_tokens==7)
+        );
+        assert!(matches!(
+            s.next_item().await,
+            Some(Ok(StreamChunk::Done { .. }))
+        ));
+        assert!(s.next_item().await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn vercel_early_usage_survives_cancellation_and_yields_to_final_totals_including_zero() {
+    let early = "data: {\"choices\":[],\"usage\":{\"cost\":0.1,\"market_cost\":1}}\n\n";
+    let mut s = state("vercel", VERCEL, GATEWAY_MODEL, early);
+    s.body = Box::pin(s.body.chain(futures::stream::pending()));
+    assert_eq!(
+        futures::poll!(std::pin::pin!(s.next_item())),
+        std::task::Poll::Ready(Some(Ok(charge(0.1))))
+    );
+    drop(s);
+    for (gateway, total) in [
+        (json!({"cost":"0.125","marketCost":"2"}), 0.125),
+        (
+            json!({"cost":"0.125","surchargeCost":"0.03125","zeroDataRetentionCost":"0.03125"}),
+            0.15625,
+        ),
+        (json!({"gatewayCost":"0","marketCost":"3.0"}), 0.0),
+    ] {
+        let last = terminal(gateway);
+        let sse = format!("{early}data: {last}\n\n{early}data: [DONE]\n\n");
+        let mut s = state("vercel", VERCEL, GATEWAY_MODEL, &sse);
+        assert_eq!(s.next_item().await, Some(Ok(charge(0.1))));
+        assert_eq!(s.next_item().await, Some(Ok(charge(total))));
+        assert!(matches!(
+            s.next_item().await,
+            Some(Ok(StreamChunk::Done { .. }))
+        ));
+        assert!(s.next_item().await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn vercel_rejects_untrusted_routes_unfinished_metadata_and_bad_money() {
+    let last = terminal(json!({"gatewayCost":"12"}));
+    let sse = format!("data: {last}\n\ndata: [DONE]\n\n");
+    for (id, base) in [
+        ("alias", VERCEL),
+        ("vercel", "https://ai-gateway.vercel.sh/v1//"),
+        ("vercel", "https://proxy.invalid/v1"),
+        (
+            "vercel",
+            "https://ai-gateway.vercel.sh/v1/chat/completions//",
+        ),
+        ("openrouter", ROUTER),
+    ] {
+        let mut s = state(id, base, GATEWAY_MODEL, &sse);
+        assert!(matches!(
+            s.next_item().await,
+            Some(Ok(StreamChunk::Done { .. }))
+        ));
+    }
+    assert!(Chat::for_route(
+        "vercel",
+        &format!("{VERCEL}/responses"),
+        &super::super::Protocol::Chat
+    )
+    .is_none());
+    let mut pending = last.clone();
+    pending["choices"][0]["finish_reason"] = Value::Null;
+    let market = json!({"usage":{"cost":"14","market_cost":6},"provider_metadata":{"gateway":{"gatewayCost":"81"}}});
+    for gateway in [
+        json!({"marketCost":"99","routing":{"cost":"1"}}),
+        json!({"gatewayCost":99,"cost":"1"}),
+        json!({"gatewayCost":"-0.05","cost":"2"}),
+        json!({"cost":"0.05","surchargeCost":null}),
+        json!({"cost":"0.05","reportingTagWriteCost":"1"}),
+        json!({"surchargeCost":"4"}),
+        json!({"cost":" -3.0 "}),
+        json!({"gatewayCost":"NaN"}),
+        json!({"gatewayCost":"0.5e-7"}),
+        json!({"gatewayCost":"0.4.7"}),
+        json!({"gatewayCost":"1."}),
+        json!({"gatewayCost":"9".repeat(65)}),
+    ] {
+        let last = terminal(gateway);
+        let sse = format!("data: {pending}\n\ndata: {market}\n\ndata: {last}\n\ndata: [DONE]\n\n");
+        let mut s = state("vercel", VERCEL, GATEWAY_MODEL, &sse);
+        assert!(
+            matches!(s.next_item().await, Some(Ok(StreamChunk::Done { .. }))),
+            "{sse}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn vercel_choice_and_error_frames_cannot_spoof_terminal_metadata_or_leak_it() {
+    for key in ["named", "error", "index", "multiple", "nested"] {
+        let mut frame = terminal(json!({"gatewayCost":"12","generationId":"private"}));
+        let mut header = "";
+        match key {
+            "named" => header = "event: error\n",
+            "error" => frame["error"] = json!({"message":"private"}),
+            "index" => frame["choices"][0]["index"] = json!(2),
+            "multiple" => frame["choices"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"index":1})),
+            _ => frame["choices"][0]["delta"]["error"] = json!({"message":"private"}),
+        }
+        frame["usage"] = json!({"cost":0.012});
+        let mut s = state(
+            "vercel",
+            VERCEL,
+            GATEWAY_MODEL,
+            &format!("{header}data: {frame}\n\ndata: [DONE]\n\n"),
+        );
+        assert_eq!(s.next_item().await, Some(Ok(charge(0.012))));
+        assert!(
+            matches!(s.next_item().await,Some(Err(error)) if !error.to_string().contains("private"))
+        );
+        assert!(s.next_item().await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn vercel_malformed_bills_do_not_enable_subtotal_fallback_or_replace_a_good_total() {
+    for bill in [
+        json!({"gatewayCost":false}),
+        json!({"surchargeCost":"0.02"}),
+        json!({"cost":"1","zeroDataRetentionCost":"0.05"}),
+    ] {
+        let mut broken = terminal(bill);
+        broken["usage"] = json!({"cost":1});
+        let sse =
+            format!("data: {broken}\n\ndata: {{\"usage\":{{\"cost\":1}}}}\n\ndata: [DONE]\n\n");
+        let mut s = state("vercel", VERCEL, GATEWAY_MODEL, &sse);
+        assert!(matches!(
+            s.next_item().await,
+            Some(Ok(StreamChunk::Done { .. }))
+        ));
+    }
+    let good = terminal(json!({"gatewayCost":"0.11"}));
+    let partial = terminal(json!({"cost":"0.1"}));
+    let sse = format!("data: {good}\n\ndata: {partial}\n\ndata: [DONE]\n\n");
+    let mut s = state("vercel", VERCEL, GATEWAY_MODEL, &sse);
+    assert_eq!(s.next_item().await, Some(Ok(charge(0.11))));
+    assert!(matches!(
+        s.next_item().await,
+        Some(Ok(StreamChunk::Done { .. }))
+    ));
+}

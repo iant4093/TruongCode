@@ -45,7 +45,8 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu, blurred: bool) -> Paint {
     let columns = usize::from(width - 4);
     let rows = usize::from(height - 4);
     if blurred
-        && (menu.saved.panel.is_some()
+        && (menu.selection.is_some()
+            || menu.saved.panel.is_some()
             || menu
                 .receipt()
                 .is_some_and(|review| review.exploration.is_some()))
@@ -63,7 +64,9 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu, blurred: bool) -> Paint {
     let mut lines = Vec::new();
     let title = match &menu.phase {
         Phase::Edit => {
-            let hint = if menu.saved.origin.is_some() {
+            let hint = if menu.selection.is_some() {
+                "Ask about the selected passage only. Enter reviews the exact text and cost. No other messages, files or tools are included."
+            } else if menu.saved.origin.is_some() {
                 "Continuing a saved copy. Enter reviews the request. Only another explicit save replaces the copy. Ctrl+N starts fresh."
             } else if menu.history.is_empty() {
                 "Ask about this chat without adding a turn. Review the exact text and cost before sending. Closing discards unsaved answers."
@@ -80,7 +83,9 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu, blurred: bool) -> Paint {
                 text,
                 &[],
             ));
-            if menu.history.is_empty() {
+            if menu.selection.is_some() {
+                "Ask about selection · /btw"
+            } else if menu.history.is_empty() {
                 "Side question · /btw"
             } else {
                 "Follow up · /btw"
@@ -125,12 +130,12 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu, blurred: bool) -> Paint {
                 lines.extend(render_text_block("Separate request. Context stops at the main prompt and excludes its streaming reply.", columns,text,&[]));
             }
             lines.push(Line::default());
-            lines.extend(render_text_block(
-                &format!("Text to send · {} chat excerpts", review.entries),
-                columns,
-                accent,
-                &[],
-            ));
+            let heading = if review.selection.is_some() {
+                "Text to send · Selected passage".to_owned()
+            } else {
+                format!("Text to send · {} chat excerpts", review.entries)
+            };
+            lines.extend(render_text_block(&heading, columns, accent, &[]));
             if review.exchanges > 0 {
                 lines.extend(render_text_block(
                     &format!(
@@ -143,7 +148,7 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu, blurred: bool) -> Paint {
                     &[],
                 ));
             }
-            if review.exploration.is_some() {
+            if review.exploration.is_some() || review.selection.is_some() {
                 lookup::literal(&mut lines, &review.body, columns, text);
             } else {
                 lines.extend(render_text_block(&review.body, columns, text, &[]));
@@ -261,7 +266,12 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu, blurred: bool) -> Paint {
             } else {
                 "PgDn to review"
             };
-            (format!("{status}   {scroll}"), lookup::controls(menu))
+            let controls = if menu.selection.is_some() {
+                "Selection only · Esc Cancel"
+            } else {
+                lookup::controls(menu)
+            };
+            (format!("{status}   {scroll}"), controls)
         }
         Phase::Waiting(_, _) => ("".to_owned(), "Esc Cancel request"),
         Phase::Looking(..) => ("".to_owned(), "Esc Cancel lookup"),

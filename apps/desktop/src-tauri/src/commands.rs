@@ -2398,8 +2398,17 @@ pub(crate) async fn cancel_model_setup(
 pub async fn open_workspace(
     state: State<'_, Arc<AppRuntime>>,
     path: String,
+    confirmed_turn: Option<uuid::Uuid>,
 ) -> Result<WorkspaceSnapshot, String> {
-    state.inner().open_workspace(&path).await
+    match confirmed_turn {
+        Some(_) => {
+            state
+                .inner()
+                .open_workspace_reviewed(&path, confirmed_turn)
+                .await
+        }
+        None => state.inner().open_workspace(&path).await,
+    }
 }
 
 /// Capture the exact checkout at the root of the active workspace.

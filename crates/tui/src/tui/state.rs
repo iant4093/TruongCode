@@ -3189,6 +3189,7 @@ pub struct AppState {
     /// Resolve a logical message against the next frame's wrapped lines.
     pub(super) find_focus: Option<super::find::Focus>,
     pub(super) navigation_page: Option<Box<super::find::Page>>,
+    pub(super) find_ask: Option<Box<super::find::Ask>>,
     pub(super) transcript_width: usize,
     pub(super) summary_reflow_pending: bool,
     pub(super) pending_jump: Option<usize>,
@@ -3551,6 +3552,7 @@ impl AppState {
             follow_latest: true,
             find_focus: None,
             navigation_page: None,
+            find_ask: None,
             transcript_width: 1,
             summary_reflow_pending: false,
             pending_jump: None,
@@ -7699,6 +7701,7 @@ impl AppState {
             self.palette_pointer = Default::default();
         }
         self.stash.filter.reset();
+        self.find_ask = None;
         if self.navigation_page.take().is_some() {
             self.picker_barrier = true;
         }
@@ -7867,6 +7870,7 @@ impl AppState {
                     }
                     menu.invalidate_rows();
                 }
+                self.find_ask = None;
                 // Flatten just the cursor arithmetic, not all matching text.
                 if let Some(page) = &mut self.navigation_page {
                     page.reset();

@@ -7,6 +7,8 @@ mod handoff;
 mod lookup;
 #[path = "aside_host/saved.rs"]
 mod saved;
+#[path = "aside_host/selection.rs"]
+mod selection;
 
 use std::sync::Arc;
 
@@ -130,6 +132,7 @@ impl Host {
         if target.len() > 256 || !guard.safe(&target) || target.chars().any(char::is_control) {
             return Err(PRIVATE);
         }
+        self.check_selection_owner(menu, &row)?;
         self.check_saved_origin(menu, &row, &guard)?;
         Ok((row, guard))
     }
@@ -168,13 +171,27 @@ impl Host {
             .take(128)
             .take_while(|(_, row)| !matches!(row, TranscriptEntry::Compaction { .. }))
             .filter_map(|(index, _)| visible.as_ref()?.part(index));
-        let request = guard.review_with_lookups(
-            &self.runner,
-            &menu.question,
-            &menu.history,
-            excerpts,
-            exploration,
-        )?;
+        let request = if let Some(selected) = &menu.selection {
+            if include || exploration.is_some() {
+                return Err(STALE);
+            }
+            let passage = &selected.0.passage;
+            guard.review_selection(
+                model,
+                &menu.question,
+                passage.role,
+                passage.checked_source(&self.state, &guard)?,
+                &passage.text,
+            )?
+        } else {
+            guard.review_with_lookups(
+                &self.runner,
+                &menu.question,
+                &menu.history,
+                excerpts,
+                exploration,
+            )?
+        };
         if menu.turn.is_some() {
             // Auto-titling and recency can advance during a running turn.
             // Neither is sent. Keep every ownership field for comparison.
@@ -184,6 +201,7 @@ impl Host {
         let workspace = WorkspaceDirectory::open(&runtime.workspace_root).map_err(|_| STALE)?;
         Ok((
             Review {
+                selection: menu.selection.clone(),
                 row,
                 workspace,
                 route: Route(Arc::clone(&config.provider)),
@@ -341,6 +359,7 @@ impl Host {
                     return;
                 }
                 menu.question = Zeroizing::new(String::new());
+                menu.selection = None;
                 // Reusing a side answer never opts the next question into
                 // sharing more of the foreground conversation.
                 menu.include = false;

@@ -13,6 +13,14 @@ const raw = (content: string) => QUOTE_CONTEXT_HEADER + '\n' + content;
 const compact = (text: string) => promptQuotePreview(text)?.map(item => item.text).join('');
 
 describe('folded quoted context', () => {
+  it('retains code layout in a folded assistant quote without changing adjacent plain text', () => {
+    const text = '\tif ready:\n    emit("two  words")\n\treturn\nelse:\n    wait()';
+    const source = composePromptWithQuotes('Next', [{ ...quote('assistant', text, 'Note'), layout: 'code' }]);
+    expect(compact(source)).toBe(raw('> [Assistant] \tif ready:\n>     emit("two  words")\n> \treturn\n\nNote\n\nNext'));
+    expect(promptQuotePreview(source.replace('[Assistant]', '[User]'))).toBeNull();
+    expect(promptQuotePreview(source.replace('> \treturn', 'unmarked text'))).toBeNull();
+  });
+
   it.each<QuoteRole>(['user', 'assistant', 'terminal', 'browser', 'file', 'file-comment', 'review', 'review-comment'])(
     'retains the raw %s marker and keeps an unmarked paragraph and request in order', role => {
       const prompt = '   Request text\n\n> This is part of the request.\n';

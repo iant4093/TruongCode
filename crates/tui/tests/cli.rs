@@ -1603,6 +1603,23 @@ async fn models_shows_shortest_fractional_rates_for_custom_and_bundled_models() 
         "{line}"
     );
 
+    let custom_rates = std::fs::read_to_string(&env.models_path)
+        .unwrap()
+        .replace("input_cost_per_mtok = 0.001", "input_cost_per_mtok = 0.024")
+        .replace(
+            "output_cost_per_mtok = 1.0e-20",
+            "output_cost_per_mtok = 0.144",
+        );
+    std::fs::write(&env.models_path, custom_rates).unwrap();
+    let custom = env.run_cli(&["models"], None, None).await;
+    assert_exit(&custom, 0, "custom three-decimal prices");
+    let table = stdout_of(&custom);
+    let line = table.lines().find(|row| row.contains(TEST_MODEL)).unwrap();
+    assert!(
+        line.split_whitespace().rev().take(2).eq(["0.144", "0.024"]),
+        "{line}"
+    );
+
     let bundled_env = TestEnv::new();
     let mut command = bundled_env.command(&["models"]);
     command.env_remove("OPENCODE_RS_MODELS");
@@ -1614,8 +1631,16 @@ async fn models_shows_shortest_fractional_rates_for_custom_and_bundled_models() 
         .find(|row| row.contains("qwen/qwen4-35b-a3b"))
         .unwrap();
     assert!(
-        line.split_whitespace().rev().take(2).eq(["0.144", "0.024"]),
+        line.split_whitespace().rev().take(2).eq(["0.36", "0.06"]),
         "{line}"
+    );
+    let nano = table
+        .lines()
+        .find(|row| row.contains("mistral-5-nano"))
+        .unwrap();
+    assert!(
+        nano.split_whitespace().rev().take(2).eq(["0.30", "0.105"]),
+        "{nano}"
     );
 }
 

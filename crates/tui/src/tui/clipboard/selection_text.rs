@@ -10,12 +10,32 @@ use crate::tui::{aside, markdown, render, theme::Theme};
 use ratatui::text::Line;
 use std::ops::Range;
 
-fn check_source(state: &AppState, index: usize, guard: &Guard) -> Result<(), &'static str> {
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Purpose {
+    Copy,
+    Ask,
+}
+
+impl Purpose {
+    fn safe(self, guard: &Guard, text: &str) -> bool {
+        match self {
+            Self::Copy => guard.safe(text),
+            Self::Ask => guard.safe_selection_fragment(text),
+        }
+    }
+}
+
+pub(super) fn check_source(
+    state: &AppState,
+    index: usize,
+    guard: &Guard,
+    purpose: Purpose,
+) -> Result<(), &'static str> {
     let entry = &state.transcript[index];
     if let TranscriptEntry::User { text } = entry {
-        return (aside::printable(text)
-            && guard.safe(text)
-            && guard.safe(&markdown::search_text(text, true)))
+        return ((purpose == Purpose::Ask || aside::printable(text))
+            && purpose.safe(guard, text)
+            && purpose.safe(guard, &markdown::search_text(text, true)))
         .then_some(())
         .ok_or(PRIVATE);
     }
@@ -34,16 +54,37 @@ fn check_source(state: &AppState, index: usize, guard: &Guard) -> Result<(), &'s
         .rposition(boundary)
         .map_or(0, |n| n + 1);
     let mut text = super::super::Text::default();
+    let mut joined = Zeroizing::new(String::new());
     for part in state.transcript[first..]
         .iter()
         .take_while(|entry| !boundary(entry))
     {
         if let TranscriptEntry::Assistant { text: body, .. } = part {
-            if !guard.safe(body) {
+            if !purpose.safe(guard, body) {
                 return Err(PRIVATE);
             }
-            text.append("", body, None)?;
+            if purpose == Purpose::Ask {
+                // Clipboard text disallows joiners. Verify both versions
+                // of a joined answer without changing the selected bytes.
+                if joined.len().saturating_add(body.len()) > super::MAX_BYTES {
+                    return Err(PRIVATE);
+                }
+                joined.push_str(body.trim());
+                text.append("", &Zeroizing::new(body.replace('\u{200d}', "")), None)?;
+            } else {
+                text.append("", body, None)?;
+            }
         }
+    }
+    if !joined.is_empty()
+        && joined.as_str() != text.unformatted.as_str()
+        && (!guard.safe_selection_fragment(&joined)
+            || !guard.safe_selection_fragment(&markdown::search_text(
+                &joined,
+                state.view.markdown_source,
+            )))
+    {
+        return Err(PRIVATE);
     }
     (guard.safe(&text.output)
         && guard.safe(&text.unformatted)
@@ -55,7 +96,7 @@ fn check_source(state: &AppState, index: usize, guard: &Guard) -> Result<(), &'s
     .ok_or(PRIVATE)
 }
 
-fn restore_tabs(raw: &str, range: Range<usize>) -> Zeroizing<String> {
+fn restore_tabs(raw: &str, range: Range<usize>, purpose: Purpose) -> Option<Zeroizing<String>> {
     let mut selected = Zeroizing::new(String::new());
     let mut pos = 0;
     for c in raw.chars() {
@@ -65,6 +106,9 @@ fn restore_tabs(raw: &str, range: Range<usize>) -> Zeroizing<String> {
         let next = pos + if c == '\t' { 4 } else { c.len_utf8() };
         if next > range.start {
             if c == '\t' && (pos < range.start || next > range.end) {
+                if purpose == Purpose::Ask {
+                    return None;
+                }
                 selected.push_str(&"    "[..next.min(range.end) - pos.max(range.start)]);
             } else {
                 selected.push(c);
@@ -72,7 +116,7 @@ fn restore_tabs(raw: &str, range: Range<usize>) -> Zeroizing<String> {
         }
         pos = next;
     }
-    selected
+    Some(selected)
 }
 
 // Only restore source bytes if the renderer identified this exact panel,
@@ -82,6 +126,7 @@ fn align_code(
     body: &[Line<'_>],
     first: (usize, usize),
     last: (usize, usize),
+    purpose: Purpose,
 ) -> Option<Zeroizing<String>> {
     let start = panel.rows.start + 1;
     let [header, code @ .., footer] = body.get(panel.rows)? else {
@@ -92,7 +137,7 @@ fn align_code(
     }
     let first = (first.0.checked_sub(start)?, first.1);
     let last = (last.0.checked_sub(start)?, last.1);
-    align(panel.source, code, first, last, true)
+    align(panel.source, code, first, last, true, purpose)
 }
 
 fn align(
@@ -101,10 +146,11 @@ fn align(
     first: (usize, usize),
     last: (usize, usize),
     code: bool,
+    purpose: Purpose,
 ) -> Option<Zeroizing<String>> {
     let expanded = Zeroizing::new(raw.replace('\t', "    "));
     let range = aligned_range(&expanded, body, first, last, code)?;
-    Some(restore_tabs(raw, range))
+    restore_tabs(raw, range, purpose)
 }
 
 // Return exact byte offsets before tab restoration. The click path needs
@@ -165,11 +211,12 @@ pub(super) fn selected(
     map: &Projection,
     g: &Gesture,
     guard: &Guard,
+    purpose: Purpose,
 ) -> Result<Zeroizing<String>, &'static str> {
     let (first, last) = g.ordered();
     let rows = &map.rows[first.row..=last.row];
     let index = rows[0].entry;
-    check_source(state, index, guard)?;
+    check_source(state, index, guard, purpose)?;
     let code = rows[0].code;
     let width = usize::from(map.area.right() - rows[0].x) + if code { 4 } else { 0 };
     let theme = Theme::default();
@@ -219,21 +266,30 @@ pub(super) fn selected(
         visible.push_str(part);
         flat.push_str(part);
     }
-    if !guard.safe(&flat) || !guard.safe(&visible) {
+    if !purpose.safe(guard, &flat) || !purpose.safe(guard, &visible) {
         return Err(PRIVATE);
     }
     let start = (rows[0].line, first.from);
     let end = (map.rows[last.row].line, last.to);
     let result = if code {
-        panel.and_then(|panel| align_code(panel, &body, start, end))
+        panel.and_then(|panel| align_code(panel, &body, start, end, purpose))
     } else {
-        align(&g.raw, &body, start, end, false).or_else(|| {
-            let shown = markdown::search_text(
-                &g.raw,
-                rows[0].reply.is_none() || state.view.markdown_source,
-            );
-            align(&shown, &body, start, end, false)
-        })
+        align(&g.raw, &body, start, end, false, purpose)
     };
-    Ok(result.unwrap_or(visible))
+    // Copy can intentionally use painted Markdown. A paid excerpt must
+    // map to the original bytes, including tabs and every line boundary.
+    if purpose == Purpose::Ask {
+        return result.ok_or("Select literal text or switch to Markdown source.");
+    }
+    let copied = result.or_else(|| {
+        if code {
+            return None;
+        }
+        let shown = markdown::search_text(
+            &g.raw,
+            rows[0].reply.is_none() || state.view.markdown_source,
+        );
+        align(&shown, &body, start, end, false, purpose)
+    });
+    Ok(copied.unwrap_or(visible))
 }

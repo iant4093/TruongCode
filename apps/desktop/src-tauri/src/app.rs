@@ -21,16 +21,13 @@
 //!   immediately; completion clears `busy`. A cancelled runner has a spent
 //!   cancellation token, so the next `send_prompt` rebuilds it from the same
 //!   session and live mode.
-//! * Lifecycle commands (`new_session`, `load_session`, `set_model`,
-//!   `open_workspace`) serialize on a `transitioning` flag. They cancel any
-//!   active turn, wait (bounded) for it to wind down, then rebuild/adopt the
-//!   runtime. When a runtime is replaced, the old bridge is stopped, the new
-//!   event receiver is subscribed **before** the bridge is spawned and before
-//!   any new session is created, and the old runtime is shut down so LSP/MCP
-//!   children are reaped.
-//! * Rebuilding for a new workspace/model cancels the old turn; events already
-//!   published before cancellation are still delivered on the old bridge,
-//!   then the frontend receives events from the new runtime only.
+//! * Lifecycle commands serialize transitions and display switches. Local
+//!   project navigation requires an idle display. The workspace dialog can
+//!   explicitly confirm cancellation of one particular displayed turn, after
+//!   its destination runtime builds. Other sessions keep their own bridges.
+//!   When a runtime is replaced, its bridge is stopped, the new receiver is
+//!   subscribed before the new bridge is spawned, and the old runtime shuts
+//!   down to reap its LSP/MCP children.
 //! * `undo_snapshot` is refused while a turn is running.
 //! * [`AppRuntime::shutdown`] cancels the active turn, stops the bridge and
 //!   shuts down MCP/LSP children; the Tauri host calls it on `RunEvent::Exit`.
@@ -1273,6 +1270,45 @@ impl Inner {
         };
     }
 
+    fn check_project_switch(&self, confirmed: Option<Uuid>) -> Result<(), String> {
+        if self.retired {
+            return Err("the TruongCode runtime has been shut down".to_owned());
+        }
+        if self.pending_new_session {
+            return Err("Wait for the pending message before opening a project.".into());
+        }
+        if let Some(expected) = confirmed {
+            let turn = self
+                .steerable_turn()
+                .filter(|turn| turn.id == expected)
+                .ok_or_else(|| {
+                    "The active turn changed. Review the project switch again.".to_owned()
+                })?;
+            self.check_display_owner(&turn.runtime)?;
+        } else if self
+            .session
+            .as_ref()
+            .is_some_and(|session| self.session_turn_busy(session.id))
+        {
+            return Err("Finish or stop the active turn before opening a project.".into());
+        }
+        Ok(())
+    }
+
+    fn take_displayed_turn(&mut self) -> Option<TransitionTurn> {
+        let id = self.session.as_ref()?.id;
+        let turn = self.running.remove(&id)?;
+        turn.runner.cancel();
+        let subtree = subtree_session_ids(self, &turn);
+        let task = self.turn_tasks.remove(&id);
+        self.auto_resumed.remove(&id);
+        Some(TransitionTurn {
+            turn,
+            task,
+            subtree,
+        })
+    }
+
     fn displayed_turn_id(&self) -> Option<Uuid> {
         let session = self.session.as_ref()?;
         let turn = self.running.get(&session.id)?;
@@ -1449,6 +1485,13 @@ struct RunningTurn {
     runner: Arc<AgentRunner>,
     runtime: Arc<Runtime>,
     bridge: Option<BridgeHandle>,
+}
+
+/// Resources detached atomically when a lifecycle operation cancels a turn.
+struct TransitionTurn {
+    turn: RunningTurn,
+    task: Option<JoinHandle<()>>,
+    subtree: Vec<Uuid>,
 }
 
 impl RunningTurn {
@@ -9123,24 +9166,34 @@ impl AppRuntime {
         self.snapshot().await
     }
 
-    /// Rebuild the runtime for another project directory.
-    ///
-    /// Cancels and waits for any active turn first, canonicalizes `path`,
-    /// builds a fresh runtime with the same config/auth/state roots and the
-    /// current mode, and adopts its event bridge. The previously selected
-    /// model is kept when it still resolves in the new workspace's catalog;
-    /// otherwise the workspace's configured model for the active mode is used.
-    /// A failure leaves the previous runtime, session and workspace intact and
-    /// returns the actionable error.
+    /// Ordinary folder navigation is idle-only. Hidden chats keep running.
     pub async fn open_workspace(&self, path: &str) -> Result<WorkspaceSnapshot, String> {
+        self.open_workspace_reviewed(path, None).await
+    }
+
+    /// Only the workspace dialog can supply the run it offered to cancel.
+    /// Claim the display before building the destination, but leave that run
+    /// and its questions intact if validation or startup fails.
+    pub(crate) async fn open_workspace_reviewed(
+        &self,
+        path: &str,
+        confirmed_turn: Option<Uuid>,
+    ) -> Result<WorkspaceSnapshot, String> {
         let path = path.trim();
         if path.is_empty() {
             return Err("workspace path cannot be empty".to_owned());
         }
-        self.begin_transition().await?;
+        self.begin_checked_transition(|state| {
+            state.check_project_switch(confirmed_turn)?;
+            Ok(((), false))
+        })
+        .await?;
         let result: Result<(), String> = async {
             let workspace = canonicalize_workspace(Path::new(path))
                 .map_err(|error| format!("cannot open workspace `{path}`: {error}"))?;
+            if !workspace.is_dir() {
+                return Err("cannot open workspace: choose a folder".to_owned());
+            }
             let (mode, preferred) = {
                 let state = self.inner.lock().await;
                 (
@@ -9155,6 +9208,23 @@ impl AppRuntime {
             let runtime = self
                 .build_preferred(&workspace, preferred, ChatStart::Fresh(mode))
                 .await?;
+            if confirmed_turn.is_some() {
+                let retiring = {
+                    let mut state = self.inner.lock().await;
+                    state.check_project_switch(confirmed_turn).map(|()| {
+                        let retiring = state.take_displayed_turn();
+                        state.sync_running_summary();
+                        retiring
+                    })
+                };
+                match retiring {
+                    Ok(turn) => self.retire_transition_turn(turn).await,
+                    Err(error) => {
+                        runtime.shutdown().await;
+                        return Err(error);
+                    }
+                }
+            }
             self.install_runtime(runtime).await
         }
         .await;
@@ -10961,7 +11031,7 @@ impl AppRuntime {
         &self,
         check: impl FnOnce(&Inner) -> Result<(T, bool), String>,
     ) -> Result<T, String> {
-        let (claim, turn, task, subtree) = {
+        let (claim, retiring) = {
             let mut state = self.inner.lock().await;
             if state.retired {
                 return Err("the TruongCode runtime has been shut down".to_owned());
@@ -10975,25 +11045,26 @@ impl AppRuntime {
             let (claim, cancel_displayed) = check(&state)?;
             state.transitioning = true;
             self.file_search_epoch.send_replace(());
-            let displayed = state
-                .session
-                .as_ref()
-                .map(|session| session.id)
-                .filter(|_| cancel_displayed);
-            let mut turn = None;
-            let mut task = None;
-            let mut subtree = Vec::new();
-            if let Some(id) = displayed {
-                if let Some(entry) = state.running.remove(&id) {
-                    entry.runner.cancel();
-                    subtree = subtree_session_ids(&state, &entry);
-                    task = state.turn_tasks.remove(&id);
-                    state.auto_resumed.remove(&id);
-                    turn = Some(entry);
-                }
-            }
+            let retiring = if cancel_displayed {
+                state.take_displayed_turn()
+            } else {
+                None
+            };
             state.sync_running_summary();
-            (claim, turn, task, subtree)
+            (claim, retiring)
+        };
+        self.retire_transition_turn(retiring).await;
+        Ok(claim)
+    }
+
+    async fn retire_transition_turn(&self, retiring: Option<TransitionTurn>) {
+        let Some(TransitionTurn {
+            turn,
+            task,
+            subtree,
+        }) = retiring
+        else {
+            return;
         };
         // T43/T70: only the cancelled displayed turn's pending questions clear;
         // other concurrent sessions' questions stay pending.
@@ -11005,12 +11076,8 @@ impl AppRuntime {
         if let Some(task) = task {
             join_turn_task(task).await;
         }
-        if let Some(turn) = turn {
-            // Flush the turn bridge so the cancelled TurnFinished reaches the
-            // frontend, then shut down the turn's own runtime.
-            retire_runtime(turn.bridge, Some(turn.runtime)).await;
-        }
-        Ok(claim)
+        // Flush the cancelled turn's final events before retiring its runtime.
+        retire_runtime(turn.bridge, Some(turn.runtime)).await;
     }
 
     /// Leave a lifecycle transition started by [`AppRuntime::begin_transition`].
@@ -12737,6 +12804,33 @@ fn classic_fork_waits_for_reserved_sends_before_claiming_a_transition() {
     assert!(state.check_fork_target(target).is_err());
     state.pending_new_session = false;
     assert!(state.check_fork_target(target).is_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn project_open_refuses_display_reservations_without_blocking_hidden_chats() {
+    let mut state = Inner::new(AgentMode::Build);
+    let visible = Uuid::new_v4();
+    state.pending_turns.insert(Uuid::new_v4());
+    assert!(state.check_project_switch(None).is_ok());
+    state.pending_new_session = true;
+    assert!(state.check_project_switch(None).is_err());
+    state.session = Some(SessionRecord {
+        id: visible,
+        parent_id: None,
+        title: "Visible".into(),
+        workspace_path: "workspace".into(),
+        mode: AgentMode::Build,
+        model_id: "fixture".into(),
+        created_at: 1,
+        updated_at: 1,
+    });
+    assert!(state.check_project_switch(None).is_err());
+    state.pending_new_session = false;
+    assert!(state.check_project_switch(None).is_ok());
+    state.pending_turns.insert(visible);
+    assert!(state.check_project_switch(None).is_err());
+    assert!(state.check_project_switch(Some(visible)).is_err());
 }
 
 #[cfg(test)]

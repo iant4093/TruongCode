@@ -32,6 +32,7 @@ export function ProjectMenu({
   projects,
   projectNames,
   locked,
+  switchBlocked,
   scope = 'current',
   onSelect,
   onSelectAll,
@@ -46,6 +47,7 @@ export function ProjectMenu({
   projectNames?: ProjectNames;
   /** True while a workspace switch/sync/update blocks switching projects. */
   locked: boolean;
+  switchBlocked?: string;
   /** T62: which session scope is active (`All projects` vs the current project). */
   scope?: SidebarScope;
   onSelect: (path: string) => void;
@@ -148,7 +150,7 @@ export function ProjectMenu({
   }
 
   function choose(entry: ProjectMenuEntry) {
-    if (locked) return;
+    if (locked || (!entry.current && switchBlocked)) return;
     onSelect(entry.path);
   }
 
@@ -212,7 +214,8 @@ export function ProjectMenu({
               aria-checked={scope === 'current' && entry.current}
               className={`project-menu-item project-menu-project${entry.current ? ' is-current' : ''}`}
               data-project-path={entry.path}
-              title={entry.path}
+              title={!entry.current && switchBlocked ? entry.path + ' · ' + switchBlocked : entry.path}
+              aria-disabled={!entry.current && switchBlocked ? true : undefined}
               disabled={locked}
               tabIndex={-1}
               onClick={() => choose(entry)}
@@ -225,7 +228,7 @@ export function ProjectMenu({
                   <span className="project-menu-name">{projectNames?.get(entry.path) ?? entry.name}</span>
                   {entry.current && <span className="project-menu-current">Current</span>}
                   <span className="project-menu-item-aside">
-                    <span className="project-menu-meta">{projectMenuMeta(entry, now)}</span>
+                    <span className="project-menu-meta">{(!entry.current && switchBlocked) || projectMenuMeta(entry, now)}</span>
                     {entry.current && <Check size={14} aria-hidden="true" />}
                   </span>
                 </span>

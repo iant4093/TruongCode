@@ -77,6 +77,7 @@ mod aside_guard;
 mod aside_host;
 #[path = "goal_host.rs"]
 mod goal_host;
+pub(super) use aside_guard::complete_selection;
 pub use aside_guard::Guard;
 mod admission;
 #[path = "approvals.rs"]
@@ -1883,6 +1884,9 @@ impl Host {
     // before replacing a price, tool or question review.
     fn drain_before_redraw(&self) -> bool {
         self.awaiting_confirmation_frame()
+            // A Ctrl+B buffered together with a new query or cursor move
+            // predates the highlighted excerpt. Only a fresh key can use it.
+            || (self.state.find_ask.is_none() && self.state.may_ask_found())
             || matches!(self.state.overlay, Overlay::Fast(_) | Overlay::ConfirmExit)
             || self.state.question_page.is_some()
             || self.state.restored_review().is_some()
@@ -2233,6 +2237,7 @@ impl Host {
                 self.refresh_worker_launches();
                 self.refresh_interruption_notice();
                 self.refresh_saved_aside_page();
+                self.refresh_selection_page();
                 self.refresh_lookup_page();
                 self.expire_compact_preview();
                 if !title_failed
@@ -2271,6 +2276,7 @@ impl Host {
                 let mut startup_ready = false;
                 if native {
                     self.copy_frame = None;
+                    self.state.find_ask = None;
                     self.undo_frame = None;
                     self.state.debug.mark_local_bar(false);
                     self.state.failure = None;
@@ -2342,6 +2348,7 @@ impl Host {
                     self.paint_background_hint(completed.area.as_size());
                     self.paint_queue_labels(completed.area.as_size());
                     self.paint_copy_frame(completed.area.as_size());
+                    self.paint_find_ask();
                     self.paint_interruption_frame(completed.buffer);
                     self.paint_paste_labels(completed.area.as_size());
                     self.paint_completions(completed.area.as_size());
@@ -2563,7 +2570,7 @@ impl Host {
                             if matches!(self.state.overlay, Overlay::Stash { .. } | Overlay::SavedDrafts(_)) {
                                 self.state.check_draft_screen(terminal.size()?);
                             }
-                            if self.state.navigation_page.is_some() {
+                            if self.state.navigation_page.is_some() || self.state.find_ask.is_some() {
                                 self.state.check_navigation_screen(terminal.size()?);
                             }
                             if let Overlay::Update(menu) = &mut self.state.overlay {
@@ -2600,6 +2607,12 @@ impl Host {
                                 menu.check_size(terminal.size()?);
                             }
                             if let Event::Key(key) = &event {
+                                if self.state.selection.active() && super::clipboard::selection::ask_key(*key)
+                                    && self.state.selection.moved_screen(terminal.size()?)
+                                {
+                                    dirty = true;
+                                    continue;
+                                }
                                 if let Some(pointer) = &self.attachment_pointer {
                                     if pointer.screen != terminal.size()? {
                                         self.attachment_pointer = None;
@@ -4452,6 +4465,21 @@ impl Host {
                     && matches!(key.code, crossterm::event::KeyCode::Char('r' | 'R'));
                 let local = self.state.session_id == Some(self.session_id)
                     && self.state.workspace_root == self.runtime.workspace_root;
+                if self.state.find_ask.is_some()
+                    && super::find::active(&self.state)
+                    && super::clipboard::selection::ask_key(source_key)
+                {
+                    if local
+                        && !selected
+                        && !clipboard
+                        && permission_press.is_none()
+                        && source_key == key
+                        && key.kind == crossterm::event::KeyEventKind::Press
+                    {
+                        self.ask_find_passage();
+                    }
+                    return true;
+                }
                 if key.code == crossterm::event::KeyCode::Enter
                     && self.state.prompt_available()
                     && self.state.selected_prompt_history().is_some()

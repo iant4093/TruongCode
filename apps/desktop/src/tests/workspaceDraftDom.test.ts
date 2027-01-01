@@ -556,6 +556,129 @@ describe('completed move proposals in an active chat', () => {
     });
 });
 
+describe('locating a draft outside Recent projects', () => {
+  const parked = '/private/location/notes';
+  const dialog = () => container.querySelector<HTMLElement>('.workspace-dialog')!;
+  const path = () => dialog().querySelector<HTMLInputElement>('#workspace-path-input')!;
+  const open = () => dialog().querySelector<HTMLButtonElement>('button[type=submit]')!;
+  const folders = () => Array.from(dialog().querySelectorAll<HTMLButtonElement>('.workspace-draft-folder'));
+  async function chooser() {
+    await click('.sidebar-project-switcher');
+    await act(async () => document.querySelector<HTMLButtonElement>('.project-menu-open')!.click());
+  }
+
+  beforeEach(() => localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({
+    interfaceLayout: 'side', sidebarVisible: true,
+  })));
+
+  it('fills only the reviewed path and restores the exact blank-chat draft on a separate open', async () => {
+    const text = '  First line\n  Private note in 青  ';
+    displayed = pending(parked);
+    await mount();
+    await type(text);
+    input().setSelectionRange(5, 11, 'backward');
+    await project(bravo);
+    await type('Unrelated draft');
+    await chooser();
+    expect(folders().map(row => row.textContent)).toEqual(['notes']);
+    expect(dialog().innerHTML).not.toContain('Private note');
+    expect(dialog().innerHTML).not.toContain(parked);
+    const stored = localStorage.getItem(WORKSPACE_DRAFTS_KEY);
+    const requests = bridge.invoke.mock.calls.length;
+    await click('.workspace-draft-folder');
+    expect(document.activeElement).toBe(path());
+    expect(path().value).toBe(parked);
+    const enter = new KeyboardEvent('keydown', { key: 'Enter', cancelable: true, bubbles: true });
+    act(() => { path().dispatchEvent(enter); });
+    expect(enter.defaultPrevented).toBe(true);
+    act(() => { dialog().querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); });
+    expect(bridge.invoke.mock.calls.length).toBe(requests);
+    expect(localStorage.getItem(WORKSPACE_DRAFTS_KEY)).toBe(stored);
+    await act(async () => open().click());
+    expect(calls('open_workspace')).toEqual([
+      ['open_workspace', { path: bravo }], ['open_workspace', { path: parked }],
+    ]);
+    expect(dialog()).toBeNull();
+    expect(input().value).toBe(text);
+    expect([input().selectionStart, input().selectionEnd, input().selectionDirection]).toEqual([5, 11, 'backward']);
+    expect(draftAt(loadWorkspaceDrafts(), bravo)?.text).toBe('Unrelated draft');
+    expectNoSideEffects();
+  });
+
+  it('offers an unlisted queue without revealing it, opening on selection or sending after confirmation', async () => {
+    saveWorkspaceDrafts({ entries: [
+      { workspace: parked, queue, held: true }, { workspace: bravo, text: 'Listed already' },
+      { workspace: '/other/choice', choice }, { workspace: '/other/locked', access: 'ask' },
+    ] });
+    await mount();
+    await chooser();
+    expect(folders().map(row => row.textContent)).toEqual(['notes']);
+    expect(dialog().innerHTML).not.toContain(queue[0].text);
+    await click('.workspace-draft-folder');
+    expect(calls('open_workspace')).toHaveLength(0);
+    await act(async () => open().click());
+    expect(calls('open_workspace')).toEqual([['open_workspace', { path: parked }]]);
+    expect(queueView()?.textContent).toContain(queue[0].text);
+    expectNoSideEffects();
+  });
+
+  it.each([WORKSPACE_DRAFTS_KEY, null])('retires a picked folder on an external draft change (%s)', async key => {
+    saveWorkspaceDrafts({ entries: [{ workspace: parked, text: 'Other draft' }] });
+    await mount();
+    await chooser();
+    await click('.workspace-draft-folder');
+    const stale = folders()[0];
+    act(() => {
+      localStorage.removeItem(WORKSPACE_DRAFTS_KEY);
+      window.dispatchEvent(new StorageEvent('storage', { key }));
+    });
+    expect(folders()).toHaveLength(0);
+    expect(open().disabled).toBe(true);
+    expect(dialog().textContent).toContain('no longer available');
+    act(() => { stale.click(); open().click(); });
+    expect(calls('open_workspace')).toHaveLength(0);
+    await click('.workspace-actions .button');
+    await chooser();
+    expect(folders()).toHaveLength(0);
+    expect(path().value).toBe(alpha);
+    expectNoSideEffects();
+  });
+
+  it('leaves a refused path editable without replacing the active draft or sending anything', async () => {
+    saveWorkspaceDrafts({ entries: [{ workspace: parked, text: 'Other draft' }] });
+    await mount();
+    await type('Active here');
+    await chooser();
+    await click('.workspace-draft-folder');
+    const previous = bridge.invoke.getMockImplementation()!;
+    bridge.invoke.mockImplementation(async (name, args) => {
+      if (name === 'open_workspace') throw Error('Folder unavailable');
+      return previous(name, args);
+    });
+    await act(async () => open().click());
+    expect(dialog().textContent).toContain('Folder unavailable');
+    expect(path().value).toBe(parked);
+    expect(open().disabled).toBe(false);
+    expect(calls('open_workspace')).toEqual([['open_workspace', { path: parked }]]);
+    await click('.workspace-actions .button');
+    expect(input().value).toBe('Active here');
+    expect(draftAt(loadWorkspaceDrafts(), parked)?.text).toBe('Other draft');
+    expectNoSideEffects();
+  });
+
+  it('keeps pending draft locations out of an active turn review', async () => {
+    saveWorkspaceDrafts({ entries: [{ workspace: parked, text: 'Private notes' }] });
+    displayed = pending(alpha, { session: session(), sessions: [session()], busy: true,
+      running_session_id: SESSION_ID, running_session_ids: [SESSION_ID], steer_turn_id: SESSION_ID_2 });
+    await mount();
+    await chooser();
+    expect(folders()).toHaveLength(0);
+    expect(dialog().textContent).toContain('will stop the current turn');
+    expect(calls('open_workspace')).toHaveLength(0);
+    expectNoSideEffects();
+  });
+});
+
 describe('pending project drafts', () => {
   it('leaves the trusted primary untouched on the blank composer and scopes it to this workspace', async () => {
     displayed = pending(alpha, { agent: 'coach', default_agent: 'coach', model_id: 'special' });

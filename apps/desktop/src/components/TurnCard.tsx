@@ -951,6 +951,7 @@ function TurnCardImpl({
         : {
             role: selectedQuote.role,
             text: selectedQuote.text,
+            ...(selectedQuote.layout && { layout: selectedQuote.layout }),
             turnId: selectedQuote.turnId,
             messageId: selectedQuote.messageId,
           };

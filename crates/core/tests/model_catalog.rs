@@ -371,3 +371,81 @@ fn choices_match_exact_first_declarations_even_when_the_first_is_retired() {
     assert_eq!(catalog.model(&a.id), Some(&a));
     assert_eq!(catalog.models.len(), 5);
 }
+
+#[test]
+fn router_base_rates_and_serving_limits_stay_bound_to_their_own_routes() {
+    let catalog: ModelCatalog =
+        toml::from_str(include_str!("../../../config/models.toml")).unwrap();
+    for (provider, id, context, output, input_price, output_price) in [
+        (
+            "openrouter",
+            "deepseek/deepseek-v4.1-flash-1214",
+            1_048_576,
+            393_216,
+            0.3,
+            1.2,
+        ),
+        (
+            "openrouter",
+            "qwen/qwen4-35b-a3b",
+            1_048_576,
+            65_536,
+            0.06,
+            0.36,
+        ),
+        (
+            "openrouter",
+            "moonshotai/kimi-k3.1-pro",
+            1_048_576,
+            943_718,
+            0.3,
+            8.0,
+        ),
+        // Use the lower serving provider limit when the router advertises more.
+        (
+            "openrouter",
+            "minimax/minimax-m4",
+            1_000_000,
+            524_288,
+            0.8,
+            3.1,
+        ),
+        (
+            "vercel",
+            "google/gemini-4-neon-fast",
+            1_048_576,
+            65_536,
+            6.0,
+            30.0,
+        ),
+        (
+            "vercel",
+            "alibaba/qwen4-35b-a3b",
+            1_048_576,
+            262_144,
+            0.06,
+            0.36,
+        ),
+        (
+            "fireworks",
+            "accounts/fireworks/models/qwen4-max",
+            1_048_573,
+            262_144,
+            1.5,
+            4.5,
+        ),
+    ] {
+        let row = catalog.model(id).unwrap();
+        assert_eq!(row.provider, provider, "{id}");
+        assert_eq!(
+            (row.context_window, row.max_output),
+            (context, output),
+            "{id}"
+        );
+        assert_eq!(
+            (row.input_cost_per_mtok, row.output_cost_per_mtok),
+            (input_price, output_price),
+            "{id}"
+        );
+    }
+}

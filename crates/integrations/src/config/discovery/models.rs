@@ -1,12 +1,13 @@
 //! A proxy alias may balance requests across multiple deployments. Keep the
 //! strictest limit and only advertise capabilities common to every route.
-use super::{DiscoveredModel, DiscoveryError, Preview, Source};
+use super::{routers::Gateway, DiscoveredModel, DiscoveryError, Preview, Source};
 use opencode_core::ReasoningEffort;
 use serde_json::Value;
 use std::collections::btree_map::{BTreeMap, Entry};
 
 #[derive(Default)]
 pub(super) struct Collector {
+    router: Gateway,
     pub(super) count: usize,
     entries: BTreeMap<String, Option<DiscoveredModel>>,
 }
@@ -60,6 +61,10 @@ fn chat_route(info: &Value) -> Option<bool> {
                     | "audio"
                     | "rerank"
                     | "reranker"
+                    | "reranking"
+                    | "realtime"
+                    | "extraction"
+                    | "evaluation"
                     | "speech"
                     | "transcription"
                     | "audio_transcription"
@@ -167,7 +172,7 @@ pub(super) fn count(v: &Value) -> Option<u32> {
     (number > 0).then_some(number)
 }
 
-fn price(v: &Value) -> Option<f64> {
+pub(super) fn price(v: &Value) -> Option<f64> {
     let price = v.as_f64().or_else(|| v.as_str()?.parse::<f64>().ok())? * 1_000_000.0;
     (price >= 0.0 && price.is_finite()).then_some(price)
 }
@@ -245,7 +250,7 @@ fn project(id: &str, row: &Value, info: &Value, key: &str) -> DiscoveredModel {
     }
 }
 
-fn least(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+pub(super) fn least(a: Option<u32>, b: Option<u32>) -> Option<u32> {
     match (a, b) {
         (Some(a), Some(b)) => Some(a.min(b)),
         _ => a.or(b),
@@ -287,6 +292,13 @@ fn combine(current: &mut DiscoveredModel, other: DiscoveredModel) {
 }
 
 impl Collector {
+    pub(super) fn for_base(base: &str) -> Self {
+        Self {
+            router: Gateway::for_base(base),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn add(&mut self, row: Value, source: Source, key: &str) {
         self.count += 1;
         let (id, info) = match source {
@@ -302,6 +314,7 @@ impl Collector {
         } else {
             is_chat(id, info)
                 .then(|| project(id, &row, info, key))
+                .and_then(|model| self.router.refine(model, source, info))
                 .filter(|model| {
                     source != Source::ModelInfo
                         || !model.upstream.as_deref().is_some_and(non_chat_id)

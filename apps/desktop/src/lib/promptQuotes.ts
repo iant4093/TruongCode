@@ -31,8 +31,10 @@ function canonical(block: string) {
   }
   const passage = lines.join('\n');
   const limit = role === 'file' || role === 'file-comment' ? MAX_FILE_CONTEXT_CHARS : MAX_QUOTE_CHARS;
+  // Assistant passages can include selected code. Both layouts share
+  // the same line prefixes, label and length limit.
   return passage.length <= 2 * limit && Array.from(passage).length <= limit &&
-    formatQuoteBlock(role, passage, detail) === block;
+    formatQuoteBlock(role, passage, detail, role === 'assistant' ? 'code' : undefined) === block;
 }
 
 function excerpt(block: string): PromptPart {

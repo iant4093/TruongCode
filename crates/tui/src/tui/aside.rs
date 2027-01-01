@@ -79,8 +79,30 @@ impl PartialEq for Route {
     }
 }
 
+/// Identity only for the parked input. The selection retains just the
+/// chosen span, with the original saved message and chat revision.
+pub(super) struct SelectionProof {
+    pub passage: super::clipboard::selection::Passage,
+    pub revision: Uuid,
+    pub editor: super::app::EditorField,
+    pub history: std::sync::Weak<()>,
+    pub queue: Uuid,
+    pub mini: Option<usize>,
+    pub view: super::display::TranscriptDisplay,
+}
+
+#[derive(Clone)]
+pub(super) struct Selected(pub Arc<SelectionProof>);
+
+impl PartialEq for Selected {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 #[derive(PartialEq)]
 pub(super) struct Review {
+    pub selection: Option<Selected>,
     pub row: SessionRecord,
     pub workspace: WorkspaceDirectory,
     pub route: Route,
@@ -185,6 +207,7 @@ pub struct Menu {
     pub(super) destination: Option<handoff::Target>,
     pub(super) cursor: usize,
     pub(super) include: bool,
+    pub(super) selection: Option<Selected>,
     pub(super) phase: Phase,
     pub(super) error: Option<&'static str>,
     pub(super) paint: Paint,
@@ -212,6 +235,9 @@ impl Menu {
 
     pub(super) fn set_phase(&mut self, phase: Phase) {
         self.local_view(None);
+        if matches!(phase, Phase::Failed(_)) {
+            self.selection = None;
+        }
         if matches!(phase, Phase::Failed(_)) && self.saved.origin.is_some() {
             self.saved.origin = None;
             self.history = Default::default();
@@ -226,13 +252,17 @@ impl Menu {
     }
 
     pub(super) fn paste(&mut self, text: &str) {
+        if self.selection.is_some() && matches!(self.phase, Phase::Edit) && !self.paint.visible {
+            return;
+        }
         if self.saved.panel.is_some() || self.saved.pending() {
             self.local_view(None);
             self.error = Some("Paste cancelled the local review.");
             return;
         }
         if matches!(self.phase, Phase::Answer(..) | Phase::Lookup(..))
-            || matches!(&self.phase, Phase::Review(review) if review.exploration.is_some())
+            || matches!(&self.phase, Phase::Review(review)
+                if review.exploration.is_some() || review.selection.is_some())
         {
             self.invalidate();
             return;
@@ -440,6 +470,28 @@ impl AppState {
         }
     }
 
+    fn passage_ready(&self) -> bool {
+        self.aside_start()
+            && !self.directory_blurred
+            && self.permission_note.is_none()
+            && self.pip.is_none()
+            && !self.terminals.private()
+            && !self.history_barrier
+            && !self.picker_barrier
+            && !self.clipboard_barrier
+    }
+
+    pub(super) fn may_ask_selection(&self) -> bool {
+        self.passage_ready() && self.selection.can_ask(self)
+    }
+
+    pub(super) fn may_ask_found(&self) -> bool {
+        super::find::active(self)
+            && self.passage_ready()
+            && self.passage_frame_ready()
+            && !self.selection.active()
+    }
+
     pub(super) fn request_aside(&mut self, slash: bool) -> Vec<Effect> {
         self.suppress_repeat = true;
         if self.overlay.is_modal() {
@@ -488,6 +540,7 @@ impl AppState {
             saved: Default::default(),
             destination: None,
             include: true,
+            selection: None,
             phase: Phase::Edit,
             error: None,
             paint: Paint::default(),
@@ -545,6 +598,9 @@ impl AppState {
             return Vec::new();
         }
         if matches!(menu.phase, Phase::Edit) {
+            if menu.selection.is_some() && !menu.paint.visible {
+                return Vec::new();
+            }
             return menu.edit(key);
         }
         if menu.answer_gesture(key) {
@@ -561,7 +617,7 @@ impl AppState {
             && press
             && menu.paint.visible
         {
-            if key.modifiers.is_empty() && key.code == KeyCode::Tab {
+            if key.modifiers.is_empty() && key.code == KeyCode::Tab && menu.selection.is_none() {
                 menu.include = !menu.include;
                 menu.set_phase(Phase::Edit);
                 return menu.request();

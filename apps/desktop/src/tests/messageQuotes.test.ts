@@ -152,6 +152,31 @@ describe('T46 quote text normalization + caps', () => {
 });
 
 describe('T46 add / dedupe / limit / remove quote cards', () => {
+  it('preserves only selected assistant code through capture, comment editing, caps and prompt composition', () => {
+    const body = '\tif ready:\r\n    emit("two  words")\r\n\r\n\t> next\tstep';
+    const source = draft(body, { layout: 'code' });
+    const added = addMessageQuote([], source, { id: 'code' });
+    expect(added.quote).toEqual({ ...source, id: 'code', text: body.replaceAll('\r\n', '\n') });
+    expect(addMessageQuote(added.quotes, source, { id: 'copy' }).reason).toBe('duplicate');
+    expect(addMessageQuote(added.quotes, { ...source, text: body.replace('  words', ' words') },
+      { id: 'other' }).added).toBe(true);
+    let cards = added.quotes;
+    for (const stage of [{ type: 'open' }, { type: 'edit', text: 'Note' }, { type: 'save' }] as const) {
+      cards = changeQuoteComment(cards, cards[0], stage);
+    }
+    expect(composePromptWithQuotes('Try it', cards)).toBe(
+      'Quoted context:\n> [Assistant] \tif ready:\n>     emit("two  words")\n>\n> \t> next\tstep\n\nNote\n\nTry it');
+    const long = draft('\t' + '🌲'.repeat(MAX_QUOTE_CHARS), { layout: 'code' });
+    const capped = addMessageQuote([], long, { id: 'long' }).quote!;
+    expect(capped.text).toBe('\t' + '🌲'.repeat(MAX_QUOTE_CHARS - 2) + '…');
+    expect(addMessageQuote([], draft('\n \t ', { layout: 'code' }), { id: 'blank' }).reason).toBe('empty');
+    for (const item of [draft(body), draft(body, { role: 'user', layout: 'code' })]) {
+      const prose = addMessageQuote([], item, { id: 'prose' }).quote!;
+      expect(prose.layout).toBeUndefined();
+      expect(prose.text).toBe('if ready:\nemit("two words")\n\n> next step');
+    }
+  });
+
   it('adds a normalized, capped quote with role, turn/message ids and caller id', () => {
     const result = addMessageQuote([], draft('  Hello   world  ', { role: 'user' }), { id: 'q-1' });
     expect(result.added).toBe(true);

@@ -22,7 +22,7 @@ fn emoji_component(value: &str) -> bool {
     units.next().is_some_and(|unit| unit.symbol == joined)
 }
 
-fn complete_selection(source: &str, passage: &str) -> bool {
+pub(in crate::tui) fn complete_selection(source: &str, passage: &str) -> bool {
     let Some(start) = source.find(passage) else {
         return false;
     };
@@ -49,16 +49,23 @@ fn complete_selection(source: &str, passage: &str) -> bool {
 }
 
 impl Guard {
-    /// Include a single user-selected span, exactly or not at all. Apply
-    /// the excerpt check to the entire saved source before isolating the span.
-    pub fn review_selection(
+    /// Used only to check visible fragments around an explicit selection.
+    /// Retain the complete source check below, including both boundaries.
+    pub(in crate::tui) fn safe_selection_fragment(&self, text: &str) -> bool {
+        if !text.contains(JOIN) {
+            return self.safe(text);
+        }
+        complete_selection(text, text)
+            && !self.0.contains_diff_value(text)
+            && self.safe(&PrivateText::new(text.replace(JOIN, "")))
+    }
+
+    pub(in crate::tui) fn check_selection(
         &self,
-        model: &opencode_core::ModelSpec,
-        question: &str,
         role: &str,
         source: &str,
         passage: &str,
-    ) -> Result<SideReview, &'static str> {
+    ) -> Result<(), &'static str> {
         if passage.len() > 2048
             || passage.trim().is_empty()
             || !matches!(role, "user" | "assistant")
@@ -76,6 +83,20 @@ impl Guard {
                 return Err(PRIVATE);
             }
         }
+        Ok(())
+    }
+
+    /// Include a single user-selected span, exactly or not at all. Apply
+    /// the excerpt check to the entire saved source before isolating the span.
+    pub fn review_selection(
+        &self,
+        model: &opencode_core::ModelSpec,
+        question: &str,
+        role: &str,
+        source: &str,
+        passage: &str,
+    ) -> Result<SideReview, &'static str> {
+        self.check_selection(role, source, passage)?;
         let flattened = PrivateText::new(passage.replace(JOIN, ""));
         for text in [passage, flattened.as_str()] {
             if protected_fragments(&self.0, [question, text].into_iter())

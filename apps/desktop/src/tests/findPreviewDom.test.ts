@@ -62,6 +62,23 @@ function setup(total = 1191) {
   return { query: query.current!, owner, pick, other, browse, render };
 }
 
+it('describes the keyboard route to select a match without confusing it with a pending preview', () => {
+  const { query, pick } = setup();
+  expect(query.getAttribute('aria-keyshortcuts')).toBe('Shift+F10');
+  expect(query.title).toContain('Select match in transcript');
+  expect(query.getAttribute('aria-description')).toContain(query.title);
+  press(query, 'ArrowDown');
+  expect(query.title).toBe('');
+  expect(query.getAttribute('aria-description')).not.toContain('Select match in transcript');
+  press(query, 'Escape');
+  expect(query.title).toContain('Shift+F10');
+  act(() => { query.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+  expect(query.dataset.composing).toBe('true');
+  act(() => { query.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+  expect(query.dataset.composing).toBeUndefined();
+  expect(pick).not.toHaveBeenCalled();
+});
+
 it('keeps the marked text in view on oversized previews at zoom and leaves manual scrolling alone', () => {
   host.className = 'workbench-shell';
   let resize!: () => void;

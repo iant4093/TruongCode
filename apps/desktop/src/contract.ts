@@ -4166,9 +4166,9 @@ export function setReasoningEffort(
   });
 }
 
-/** Rebuild the runtime for another project directory. `path` is an absolute directory path. */
-export function openWorkspace(path: string): Promise<WorkspaceSnapshot> {
-  return invoke<WorkspaceSnapshot>('open_workspace', { path });
+/** Only the workspace dialog can explicitly confirm stopping the displayed run. */
+export function openWorkspace(path: string, confirmedTurn?: string): Promise<WorkspaceSnapshot> {
+  return invoke<WorkspaceSnapshot>('open_workspace', confirmedTurn ? { path, confirmedTurn } : { path });
 }
 
 // ---------------------------------------------------------------------------

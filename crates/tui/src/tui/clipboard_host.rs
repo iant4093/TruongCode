@@ -11,7 +11,7 @@ use crate::{
     tui::{
         clipboard::{
             checked,
-            selection::{Action, ReplyHover},
+            selection::{ask_key, Action, ReplyHover},
             ChatCopy, DirectoryChoice, DirectoryCopy, DirectoryPointer, DirectorySource, Intent,
             Stamp, DIRECT,
         },
@@ -828,6 +828,12 @@ impl Host {
         send: impl AsyncFnOnce(&str) -> std::io::Result<&'static str>,
     ) -> bool {
         if let Event::Key(key) = event {
+            if self.state.selection.active() && ask_key(*key) {
+                if key.kind == KeyEventKind::Press {
+                    self.ask_selected_passage();
+                }
+                return true;
+            }
             if self.reply_shortcut(*key) {
                 if key.kind == KeyEventKind::Press {
                     self.review_reply_links().await;
@@ -838,7 +844,18 @@ impl Host {
         let prior = self.state.selection.hover.take();
         match self.state.selection_action(event) {
             Action::Skip => return false,
-            Action::Changed => return true,
+            Action::Changed => {
+                use crossterm::event::{MouseButton, MouseEventKind};
+                if matches!(event, Event::Mouse(mouse)
+                    if mouse.kind == MouseEventKind::Down(MouseButton::Left))
+                    && !self.state.view.copy_on_select
+                {
+                    if let Some(field) = EditorField::identity(self, false) {
+                        self.state.selection.bind_field(field);
+                    }
+                }
+                return true;
+            }
             Action::Prompt(source, created, mention) => {
                 self.state.selection.clear();
                 if let Some(link) = self.review_clicked_prompt(source, created, mention) {

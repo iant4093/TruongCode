@@ -6,7 +6,7 @@ import { FOLLOWUPS_STORAGE_KEY, loadQueueStore, MAX_QUEUE_ITEMS } from '../lib/f
 import { NEW_THREAD_DRAFT_STORAGE_KEY } from '../lib/newThreadDraft';
 import { draftSelection } from '../lib/modelSelection';
 import {
-  draftAt, draftDelivery, loadWorkspaceDrafts, migrateWorkspaceDrafts, patchDraft, projectPending, replaceWorkspaceDrafts,
+  draftAt, draftDelivery, loadWorkspaceDrafts, migrateWorkspaceDrafts, parkedDraftFolders, patchDraft, projectPending, replaceWorkspaceDrafts,
   saveWorkspaceDrafts, withoutPending, WORKSPACE_DRAFTS_KEY, WorkspaceDraftQueues,
 } from '../lib/workspaceDrafts';
 import { stateFromSnapshot } from '../lib/workbench';
@@ -19,6 +19,50 @@ const choice = {
 };
 const item = { id: 'one', text: 'Review', createdAt: 1 };
 beforeEach(() => localStorage.clear());
+
+describe('unlisted draft folders', () => {
+  it('offers only safe local text or queue owners in last-used order, without reading queue rows', () => {
+    const queue = [item];
+    Object.defineProperty(queue, '0', { get: () => { throw Error('Queue content inspected'); } });
+    const book = {
+      entries: [
+        { workspace: '/team/first', text: 'Keep this private' },
+        { workspace: '/team/second', queue },
+        { workspace: '/team/current', text: 'Already here' },
+        { workspace: '/team/listed', text: 'Already listed' },
+        { workspace: '/team/blank', text: '  ' },
+        { workspace: '/team/agent', choice },
+        { workspace: '/team/access', access: 'ask' as const },
+      ],
+      unassigned: { text: 'Unassigned' },
+    };
+    expect(parkedDraftFolders(book, '/team/current', [{ path: '/team/listed' }], false)).toEqual([
+      { workspace: '/team/second', label: 'second' },
+      { workspace: '/team/first', label: 'first' },
+    ]);
+    expect(parkedDraftFolders(book, '', [], false)).toEqual([]);
+  });
+
+  it('uses one parent to distinguish equal names and omits unresolved or misleading locations', () => {
+    const entries = [
+      '/a/one/notes', '/b/two/Notes', '/a/one/tool', '/b/one/tool',
+      '/', '//host/share', '/tmp/', '/a/../bad', '/a/./bad', '/a/ hidden', '/private/ab\\cd',
+      '/hidden/\u202ename', '/bad\u2060/path', '/a/' + 'x'.repeat(65), 'C:/another/platform',
+    ].map(workspace => ({ workspace, text: 'Private' }));
+    expect(parkedDraftFolders({ entries }, '/team/demo', [], false)).toEqual([
+      { workspace: '/b/two/Notes', label: 'two / Notes' },
+      { workspace: '/a/one/notes', label: 'one / notes' },
+    ]);
+  });
+
+  it('keeps exact local Windows keys and skips drive roots, aliases, remote paths and invalid proposals', () => {
+    const entries = ['C:/', 'C:/team/One', 'C:/two.', 'C:/x:y', 'D:/external/青 User', 'D:/team/DEMO',
+      'C:/work/trailing/', 'D:\\work\\slashes', '//server/share/team', '/work/foreign']
+      .map(workspace => ({ workspace, text: 'Only a label' }));
+    expect(parkedDraftFolders({ entries }, 'C:/team/one', [{ path: 'd:/team/demo' }], true))
+      .toEqual([{ workspace: 'D:/external/青 User', label: '青 User' }]);
+  });
+});
 
 describe('project draft records', () => {
   it('projects only saved text into an unconfirmed first message and keeps a separate editable tail', () => {

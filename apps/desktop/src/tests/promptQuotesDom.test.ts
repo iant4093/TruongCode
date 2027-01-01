@@ -7,8 +7,9 @@ import { QuoteSelectionPopover } from '../components/QuoteSelectionPopover';
 import { TurnCard } from '../components/TurnCard';
 import * as clipboard from '../lib/clipboard';
 import { buildTurnsFromMessages } from '../lib/ledger';
-import { composePromptWithQuotes, type MessageQuote } from '../lib/messageQuotes';
-import { MESSAGE_ID, SESSION_ID_2, assistantMessage, textPart, userMessage } from './fixtures';
+import { addMessageQuote, composePromptWithQuotes, type MessageQuote } from '../lib/messageQuotes';
+import { holdQuotes, rememberQuoteOrigin } from '../lib/parkedQuotes';
+import { MESSAGE_ID, MESSAGE_ID_2, SESSION_ID_2, assistantMessage, session, textPart, userMessage } from './fixtures';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const lines = Array.from({ length: 20 }, (_, i) => 'Evidence line ' + i).join('\n');
@@ -57,6 +58,80 @@ function requestFor(target: Element) {
   expect(menu.textActions).toMatchObject({ selectAll: 'select-all', copy: 'copy-selection' });
   return menu;
 }
+
+it('keeps live quotes from identical replies distinct and retires a stale selection menu', async () => {
+  const text = 'Repeated words';
+  const turn = buildTurnsFromMessages([
+    userMessage(MESSAGE_ID, words),
+    assistantMessage(SESSION_ID_2, [textPart(text)]),
+    assistantMessage(MESSAGE_ID_2, [textPart(text)]),
+  ])[0]!;
+  renderTurn(turn);
+  const replies = el.querySelectorAll<HTMLElement>('.turn-feed > .md-body');
+  expect(replies).toHaveLength(2);
+  expect(replies[1].parentElement?.dataset.quoteMessageId).toBe(MESSAGE_ID_2);
+  expect(Array.from(replies, item => item.dataset.findMessageId)).toEqual([SESSION_ID_2, MESSAGE_ID_2]);
+  function command(index: number, id = 'quote-selection') {
+    const target = replies[index].querySelector('p')!;
+    document.getSelection()!.setBaseAndExtent(target.firstChild!, text.length, target.firstChild!, 0);
+    const action = requestFor(target).sections.flatMap(section => section.items).find(item => item.id === id)!;
+    hideContextMenu();
+    return action;
+  }
+  await command(0).onSelect();
+  await command(1).onSelect();
+  const selected = { text, role: 'assistant', turnId: turn.id };
+  expect(quote.mock.calls).toEqual([
+    [{ ...selected, messageId: null }],
+    [{ ...selected, messageId: MESSAGE_ID_2 }],
+  ]);
+  const board = { activeSession: session(), workspacePath: '/workspace', turns: [turn] };
+  for (const [index, [draft]] of quote.mock.calls.entries()) {
+    const card = addMessageQuote([], draft, { id: 'quote-1' }).quote!;
+    rememberQuoteOrigin(card, board);
+    expect(await holdQuotes([card], board)).toEqual(index === 0 ? undefined : [card]);
+  }
+  const stale = command(1);
+  delete replies[1].dataset.findMessageId;
+  await stale.onSelect();
+  expect(quote).toHaveBeenCalledTimes(2);
+  replies[1].dataset.findMessageId = MESSAGE_ID_2;
+  await command(0, 'quote-message').onSelect();
+  expect(quote).toHaveBeenLastCalledWith({ ...selected, text: text + '\n\n' + text, messageId: MESSAGE_ID_2 });
+});
+
+it('captures the same literal reply code from the floating Quote and the selection menu', async () => {
+  const text = '\t  emit("two  words")';
+  const turn = buildTurnsFromMessages([
+    userMessage(MESSAGE_ID, words), assistantMessage(SESSION_ID_2, [textPart('~~~\n' + text + '\n~~~')]),
+  ])[0]!;
+  renderTurn(turn);
+  const code = el.querySelector<HTMLElement>('.turn-feed .md-body pre code')!;
+  const pop = createRoot(el.appendChild(document.createElement('div')));
+  const selection = document.getSelection()!;
+  const select = () => {
+    const range = document.createRange();
+    range.selectNodeContents(code);
+    range.getBoundingClientRect = () => new DOMRect(20, 50, 100, 12);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    act(() => { document.dispatchEvent(new Event('selectionchange')); });
+  };
+  try {
+    act(() => pop.render(createElement(QuoteSelectionPopover, { onQuote: quote })));
+    select();
+    expect(selection.toString()).toBe(text);
+    act(() => document.querySelector<HTMLButtonElement>('.quote-selection-button')!.click());
+    select();
+    const command = requestFor(code).sections.flatMap(section => section.items).find(item => item.id === 'quote-selection')!;
+    act(() => hideContextMenu());
+    await command.onSelect();
+    const expected = { text, layout: 'code', role: 'assistant', turnId: turn.id, messageId: SESSION_ID_2 };
+    expect(quote.mock.calls).toEqual([[expected], [expected]]);
+  } finally {
+    act(() => pop.unmount());
+  }
+});
 
 it('keeps a reversed selection inside one message and never substitutes a matching occurrence', async () => {
   show('same same', false, false);

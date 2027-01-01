@@ -3099,7 +3099,7 @@ fn direct_model_controls_match_documented_chat_routes_and_prices() {
             "mistral",
             "mistral-5-flash",
             1_048_576,
-            262_144,
+            256_000,
             0.21,
             0.60,
             vec![Low, High, Max],
@@ -3108,7 +3108,7 @@ fn direct_model_controls_match_documented_chat_routes_and_prices() {
             "mistral",
             "mistral-5-nano",
             1_048_576,
-            262_144,
+            256_000,
             0.105,
             0.30,
             vec![Low, High, Max],
@@ -3203,7 +3203,14 @@ fn gateway_output_and_effort_updates_do_not_override_local_models_or_move_defaul
     free.max_output = 4_096;
     free.reasoning_efforts = Some(vec![ReasoningEffort::Medium]);
     custom.models.push(free.clone());
+    // Existing user prices and endpoint-specific caps survive catalog updates.
+    let mut kimi = bundled.model("moonshotai/kimi-k3.1-pro").unwrap().clone();
+    kimi.max_output = 770_000;
+    kimi.input_cost_per_mtok = 0.21;
+    kimi.output_cost_per_mtok = 8.1;
+    custom.models.push(kimi.clone());
     let merged = merge_model_catalogs(&bundled, &custom);
+    assert_eq!(merged.model(&kimi.id), Some(&kimi));
     assert_eq!(merged.model(&free.id), Some(&free));
     let glm = "z-ai/glm-5.3:free";
     assert_eq!(bundled.model(glm).unwrap().max_output, 131_072);
