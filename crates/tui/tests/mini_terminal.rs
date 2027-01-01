@@ -19025,6 +19025,22 @@ async fn continue_fixture(
     MockCassetteServer,
     MockCassetteServer,
 ) {
+    continue_with_title_gate(root, empty, None).await
+}
+
+async fn continue_with_title_gate(
+    root: &Path,
+    empty: bool,
+    gate: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
+) -> (
+    Command,
+    SqliteRepository,
+    MockCassetteServer,
+    MockCassetteServer,
+) {
     let cassette = root.join("reply.jsonl");
     let answer = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
         .lines()
@@ -19034,7 +19050,17 @@ async fn continue_fixture(
     let server = MockCassetteServer::start(&cassette).await;
     // A fresh chat normally issues a separate title request. Assert that
     // neither provider is contacted until the user approves the draft.
-    let titles = MockCassetteServer::start(&cassette).await;
+    let titles = MockCassetteServer::start_with_gate(&cassette, gate).await;
+    let (cmd, db) = continue_with_servers(root, empty, &server, &titles);
+    (cmd, db, server, titles)
+}
+
+fn continue_with_servers(
+    root: &Path,
+    empty: bool,
+    server: &MockCassetteServer,
+    titles: &MockCassetteServer,
+) -> (Command, SqliteRepository) {
     let template = Pty::fixture_command(root, server.base_url(), &[], None, None, None, None);
     let workspace = template.get_current_dir().unwrap();
     let data = root.join(if empty { "empty-data" } else { "data" });
@@ -19074,7 +19100,263 @@ output_cost_per_mtok=2.0
                 .filter_map(|(key, value)| value.map(|v| (key, v))),
         )
         .env("XDG_DATA_HOME", data);
-    (cmd, db, server, titles)
+    (cmd, db)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn always_allow_saves_a_rule_only_for_the_current_prompt_in_both_layouts() {
+    for mode in ["mini", "tui"] {
+        for (review, rewind) in [(false, true), (true, true), (true, false)] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let file = root.join("read.jsonl");
+            fs::write(
+                &file,
+                approval_cassette("read", serde_json::json!({"path":"greeting.txt"})),
+            )
+            .unwrap();
+            let server = MockCassetteServer::start(&file).await;
+            let mut term = Pty::launch_mode(root, server.base_url(), &[mode], None, None);
+            term.wait_for_draft_frame("RECENT_REPLY");
+            let paths = ConfigPaths::from_roots(
+                root.join("config"),
+                root.join("data"),
+                root.join("project"),
+            );
+            let db = SqliteRepository::open(database_path(&paths)).unwrap();
+            let sql = rusqlite::Connection::open_with_flags(
+                database_path(&paths),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let rules = || {
+                sql.query_row("SELECT count(*) FROM permission_approvals", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap()
+            };
+            let owner = db.list_sessions().unwrap().pop().unwrap();
+            let original = db.load_messages(owner.id).unwrap();
+            term.send(b"Read one file\r");
+            term.wait("permission required");
+            term.wait("greeting.txt");
+            term.wait("\x1b[?25l");
+            if review {
+                let mut screen = WorkbenchScreen::new();
+                term.send(b"\x1b[C");
+                term.wait("\x1b[?25l");
+                screen.wait(&mut term, &["> a  allow always", "Enter Choose"]);
+                term.send(b"\r");
+                term.wait("\x1b[?25l");
+                screen.wait(&mut term, &["S Save and run", "greeting.txt"]);
+            }
+            assert_eq!(rules(), 0);
+            if rewind {
+                let live = db.load_messages(owner.id).unwrap();
+                assert_eq!(live.len(), original.len() + 2);
+                let prompt = &live[original.len()];
+                assert_eq!(prompt.role, Role::User);
+                let plan = db.plan_rewind_to_message(owner.id, prompt.id).unwrap();
+                db.apply_rewind(&plan).unwrap();
+            }
+            term.send(if review { b"s" } else { b"a" });
+            if rewind {
+                term.wait_for_draft_frame("The chat changed.");
+                term.send(b"\x03\x03");
+                wait_for_export_exit(&mut term, 1);
+                assert_eq!(rules(), 0);
+                assert_eq!(server.request_count(), 1);
+                assert_eq!(db.load_messages(owner.id).unwrap(), original);
+                assert!(!String::from_utf8_lossy(&term.bytes).contains("private tool payload"));
+            } else {
+                term.wait_for_draft_frame(if mode == "mini" {
+                    "2 steps"
+                } else {
+                    "Turn complete"
+                });
+                term.shutdown();
+                assert_eq!(rules(), 1);
+                assert_eq!(server.request_count(), 2);
+                assert_eq!(
+                    server.recorded_requests()[1]
+                        .body
+                        .matches("private tool payload")
+                        .count(),
+                    1
+                );
+            }
+            let public = Pty::primary(&term.bytes);
+            assert!(!public.contains("greeting.txt") && !public.contains("private tool payload"));
+            server.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn withdrawn_prompt_blocks_pending_provider_and_permission_replies_in_both_layouts() {
+    for mini in [true, false] {
+        for permission in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let file = root.join("tool.jsonl");
+            fs::write(
+                &file,
+                approval_cassette("read", serde_json::json!({"path":"greeting.txt"})),
+            )
+            .unwrap();
+            let (arrived, ready) = tokio::sync::oneshot::channel();
+            let (release, held) = tokio::sync::oneshot::channel();
+            let server = MockCassetteServer::start_with_gate(&file, Some((arrived, held))).await;
+            let titles = MockCassetteServer::start(&file).await;
+            let (mut cmd, db) = continue_with_servers(root, true, &server, &titles);
+            cmd.args([if mini { "mini" } else { "tui" }, "--continue"]);
+            let mut term = Pty::attach(cmd, false);
+            term.wait_for_draft_frame("No active chat");
+            term.send(b"\x1b[200~Read one synthetic file\x1b[201~");
+            term.wait_for_draft_frame("Read one synthetic file");
+            term.send(b"\r");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while server.request_count() == 0 {
+                term.pump();
+                assert!(Instant::now() < deadline && term.child.try_wait().unwrap().is_none());
+            }
+            tokio::time::timeout(Duration::from_secs(10), ready)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut release = Some(release);
+            if permission {
+                release.take().unwrap().send(()).unwrap();
+                term.wait("permission required");
+                term.wait("greeting.txt");
+                term.wait("\x1b[?25l");
+            }
+            let row = db.list_sessions().unwrap().pop().unwrap();
+            let history = db.load_messages(row.id).unwrap();
+            assert_eq!(history.len(), if permission { 2 } else { 1 });
+            let plan = db.plan_rewind_to_message(row.id, history[0].id).unwrap();
+            db.apply_rewind(&plan).unwrap();
+            let replacement = Message::text(
+                row.id,
+                Role::User,
+                "A new question",
+                opencode_core::now_millis(),
+            );
+            db.save_message(&replacement).unwrap();
+            if let Some(release) = release {
+                release.send(()).unwrap();
+            } else {
+                term.send(b"y");
+            }
+            term.wait_for_draft_frame("The chat changed.");
+            term.send(b"\x03\x03");
+            wait_for_export_exit(&mut term, 1);
+            assert_eq!(server.request_count(), 1);
+            assert_eq!(titles.request_count(), 0);
+            assert_eq!(db.load_messages(row.id).unwrap(), [replacement]);
+            assert_eq!(db.get_session(row.id).unwrap().unwrap().title, "");
+            let screen = String::from_utf8_lossy(&term.bytes);
+            assert!(!screen.contains("private tool payload") && !screen.contains(KEY));
+            assert_eq!(screen.contains("permission required"), permission);
+            server.shutdown().await;
+            titles.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delayed_title_cannot_rename_a_rewound_chat_in_either_layout() {
+    for mini in [false, true] {
+        for rewind in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let (arrived, ready) = tokio::sync::oneshot::channel();
+            let (release, held) = tokio::sync::oneshot::channel();
+            let (mut cmd, db, server, titles) =
+                continue_with_title_gate(root, true, Some((arrived, held))).await;
+            let paths = ConfigPaths::from_roots(
+                root.join("config"),
+                root.join("empty-data"),
+                cmd.get_current_dir().unwrap(),
+            );
+            let sql = rusqlite::Connection::open_with_flags(
+                database_path(&paths),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            if mini {
+                cmd.arg("mini");
+            } else {
+                cmd.arg("tui");
+            }
+            cmd.arg("--continue");
+            let mut term = Pty::attach(cmd, false);
+            term.wait_for_draft_frame("No active chat");
+            term.send(b"\x1b[200~PRIVATE_FIRST_PROMPT\x1b[201~");
+            term.wait_for_draft_frame("PRIVATE_FIRST_PROMPT");
+            term.send(b"\r");
+            term.wait_for_draft_frame(if mini { "Done ·" } else { "Turn complete" });
+            tokio::time::timeout(Duration::from_secs(10), ready)
+                .await
+                .unwrap()
+                .unwrap();
+            let row = db.list_sessions().unwrap().pop().unwrap();
+            assert_eq!(row.title, "");
+            let history = db.load_messages(row.id).unwrap();
+            assert_eq!(history.len(), 2);
+            assert!(titles.recorded_requests()[0]
+                .json()
+                .to_string()
+                .contains("PRIVATE_FIRST_PROMPT"));
+            if rewind {
+                let plan = db.plan_rewind_to_message(row.id, history[0].id).unwrap();
+                db.apply_rewind(&plan).unwrap();
+            } else {
+                db.update_session_model(row.id, "another-model").unwrap();
+            }
+            let later = Message::text(
+                row.id,
+                Role::User,
+                "Unrelated next question",
+                opencode_core::now_millis(),
+            );
+            db.save_message(&later).unwrap();
+            release.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let charges = || {
+                sql.query_row(
+                    "SELECT count(*) FROM session_auxiliary_usage
+                     WHERE session_id=?1 AND kind='title'",
+                    [row.id.to_string()],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap()
+            };
+            while charges() == 0
+                || (!rewind && db.get_session(row.id).unwrap().unwrap().title.is_empty())
+            {
+                term.pump();
+                assert!(Instant::now() < deadline && term.child.try_wait().unwrap().is_none());
+            }
+            term.send(b"\x1b[200~PRIVATE_DRAFT\x1b[201~");
+            term.wait_for_draft_frame("PRIVATE_DRAFT");
+            term.shutdown();
+            assert_eq!(charges(), 1);
+            assert_eq!(server.request_count(), 1);
+            assert_eq!(titles.request_count(), 1);
+            let after = db.get_session(row.id).unwrap().unwrap();
+            if rewind {
+                assert_eq!(after.title, "");
+                assert_eq!(db.load_messages(row.id).unwrap(), [later]);
+            } else {
+                assert!(after.title.starts_with("All done"));
+                assert_eq!(after.model_id, "another-model");
+                assert_eq!(db.load_messages(row.id).unwrap().len(), 3);
+            }
+            server.shutdown().await;
+            titles.shutdown().await;
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

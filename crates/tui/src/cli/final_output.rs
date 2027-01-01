@@ -8,6 +8,7 @@ use std::io::{self, Write};
 
 pub(super) struct RunOutput {
     pub(super) file: Option<OutputTarget>,
+    pub(super) final_stdout: bool,
     pub(super) schema: Option<OutputSchema>,
 }
 
@@ -56,18 +57,22 @@ impl RunOutput {
         } else {
             None
         };
-        Ok(Self { file, schema })
+        Ok(Self {
+            file,
+            schema,
+            final_stdout: args.format == Some(super::RunFormat::Final),
+        })
     }
 
     pub(super) fn requested(&self) -> bool {
-        self.file.is_some() || self.schema.is_some()
+        self.final_stdout || self.file.is_some() || self.schema.is_some()
     }
 
     pub(super) fn deliver(
         self,
         repository: &SqliteRepository,
         outcome: &TurnOutcome,
-        json_events: bool,
+        file_only: bool,
     ) -> Result<(), CliError> {
         let body = completed_answer(repository, outcome)?;
         if let Some(schema) = &self.schema {
@@ -78,7 +83,23 @@ impl RunOutput {
         if let Some(file) = self.file {
             file.write_new(body.as_bytes())?;
         }
-        if self.schema.is_some() && !json_events {
+        // A machine stream already owns stdout, or the progress writer failed.
+        // Neither should receive an extra successful answer.
+        if file_only {
+            return Ok(());
+        }
+        if self.final_stdout && self.schema.is_none() {
+            // Apply the same terminal filtering and line ending as --format
+            // text. An explicit answer file above retains the original bytes.
+            let shown = super::display::prose(body);
+            super::TextStream::default().send(|out| {
+                out.write_all(shown.as_bytes())?;
+                if !shown.is_empty() && !shown.ends_with('\n') {
+                    out.write_all(b"\n")?;
+                }
+                Ok(())
+            })?;
+        } else if self.schema.is_some() {
             // Preserve the original numeric literals and property order.
             let mut out = io::stdout().lock();
             let result = writeln!(out, "{}", body.trim()).and_then(|()| out.flush());

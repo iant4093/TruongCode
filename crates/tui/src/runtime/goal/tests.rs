@@ -10,8 +10,10 @@ use tempfile::TempDir;
 const OBJECTIVE: &str = "Check this build 🧰\nVerify the result.";
 const SECRET: &str = "goal-protected-credential";
 
+type ReviewHook = Box<dyn FnOnce() + Send>;
+
 #[derive(Default)]
-struct Script(AtomicUsize);
+struct Script(AtomicUsize, Mutex<Option<(usize, ReviewHook)>>);
 
 #[async_trait::async_trait]
 impl Provider for Script {
@@ -33,6 +35,12 @@ impl Provider for Script {
         if n == 1 || n == 3 {
             assert!(request.tools.is_empty());
             assert_eq!(request.messages.len(), 1);
+            let mut hook = self.1.lock().unwrap();
+            if hook.as_ref().is_some_and(|(at, _)| *at == n) {
+                let (_, run) = hook.take().unwrap();
+                drop(hook);
+                run();
+            }
         }
         Ok(Box::pin(futures::stream::iter([
             Ok(StreamChunk::TextDelta(text.into())),
@@ -229,6 +237,48 @@ async fn approved_goal_persists_one_user_message_with_receipt_and_only_completes
         .approve(&h.runtime, &h.secrets, &owner, &h.runner)
         .is_err());
     assert_eq!(h.messages(), rows);
+}
+
+#[tokio::test]
+async fn approving_a_goal_does_not_authorize_another_store_for_the_same_chat() {
+    let h = Session::new(PermissionMode::Interactive).await;
+    let approved = h.approve();
+    let mut config = h.runner.config().clone();
+    config.store = Arc::clone(&h.runtime.runner_for(&h.owner).config().store);
+    let other = AgentRunner::new(config);
+    assert!(!approved.current(&other));
+    assert!(other.run_goal_turn(&approved).await.is_err());
+    assert_eq!(h.script.0.load(Ordering::SeqCst), 0);
+    assert!(h.messages().is_empty() && h.status().is_none());
+    assert!(approved.current(&h.runner));
+}
+
+#[tokio::test]
+async fn rewinding_a_submitted_goal_during_review_revokes_the_verdict_even_after_restore() {
+    for at in [1, 3] {
+        let h = Session::new(PermissionMode::Interactive).await;
+        let approved = h.approve();
+        let peer = SqliteRepository::open(&h.runtime.db_path).unwrap();
+        let id = h.owner.id;
+        let withdraw = move || {
+            let messages = peer.load_messages(id).unwrap();
+            let plan = peer.plan_rewind_to_message(id, messages[0].id).unwrap();
+            peer.apply_rewind(&plan).unwrap();
+            assert!(peer.load_messages(id).unwrap().is_empty());
+            for message in &messages {
+                peer.append_message(message).unwrap();
+            }
+            assert_eq!(peer.load_messages(id).unwrap(), messages);
+        };
+        *h.script.1.lock().unwrap() = Some((at, Box::new(withdraw)));
+        let result = h.runner.run_goal_turn(&approved).await.unwrap();
+        assert_eq!(result.reason, opencode_core::TurnStopReason::Cancelled);
+        assert_eq!(h.script.0.load(Ordering::SeqCst), at + 1);
+        assert!(h.script.1.lock().unwrap().is_none());
+        let status = h.status().unwrap();
+        assert_eq!(status.rounds as usize, at / 2);
+        assert!(!status.complete);
+    }
 }
 
 #[tokio::test]

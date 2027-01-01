@@ -288,3 +288,245 @@ async fn opencode_cancel_on_a_held_stream_is_an_interrupt_instead_of_provider_eo
     no_run_scratch(&env);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn final_format_discards_interrupted_text_then_reports_only_the_completed_continuation() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    let server = MockCassetteServer::start(write_cassette(
+        &env,
+        "final-resume",
+        &[cut_off("Partial dra"), text_turn("Recovered.")],
+    ))
+    .await;
+    env.write_models(server.base_url());
+    let failed = env
+        .run_cli(
+            &["run", "--format=final", "--title", "Interrupted", PROMPT],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&failed, 1, "mid-answer disconnect");
+    assert!(failed.stdout.is_empty());
+    assert!(stderr_of(&failed).contains(CUTOFF));
+    assert_eq!(server.request_count(), 1);
+    let recovered = env
+        .run_cli(
+            &["run", "--format=final", "--continue", "Try again"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&recovered, 0, "explicit retry");
+    assert_eq!(stdout_of(&recovered), "Recovered.\n");
+    assert!(stderr_of(&recovered).contains("| completed |"));
+    assert!(!stderr_of(&recovered).contains("Partial dra"));
+    assert_eq!(server.request_count(), 2);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn final_retry_discards_the_failed_step_before_a_single_recovery() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    let server = MockCassetteServer::start(write_cassette(
+        &env,
+        "retry-partial",
+        &[cut_off("Partial dra"), text_turn("Recovered.")],
+    ))
+    .await;
+    env.write_models(server.base_url());
+    let out = env
+        .run_cli(
+            &[
+                "run",
+                "--format=final",
+                "--retry-interrupted",
+                "--max-steps=2",
+                "-o",
+                "answer.txt",
+                PROMPT,
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&out, 0, "retry after a lost step");
+    assert_eq!(stdout_of(&out), "Recovered.\n");
+    let progress = stderr_of(&out);
+    assert_eq!(
+        progress.matches("Retrying interrupted text once").count(),
+        1
+    );
+    assert!(
+        progress.contains("billed")
+            && progress.contains("usage incomplete")
+            && progress.contains("2 steps"),
+        "{progress}"
+    );
+    assert!(!progress.contains("Partial dra") && !progress.contains(PROMPT));
+    assert_eq!(env.read_workspace_file("answer.txt"), "Recovered.");
+    assert_eq!(server.request_count(), 2);
+    let attempts = server.recorded_requests();
+    assert!(!attempts[1].json().to_string().contains("Partial dra"));
+    let db = env.repository();
+    let sessions = db.list_sessions().unwrap();
+    assert_eq!(sessions.len(), 1);
+    let messages = db.load_messages(sessions[0].id).unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(message_text(&messages[0]), PROMPT);
+    assert_eq!(message_text(&messages[1]), "Recovered.");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn requested_eof_recovery_stops_at_the_step_budget_or_second_failure() {
+    for (limit, count) in [("--max-steps=1", 1), ("--max-steps=5", 2)] {
+        let env = TestEnv::new();
+        env.write_project_config("allow");
+        let server = MockCassetteServer::start(write_cassette(
+            &env,
+            "double-cutoff",
+            &[
+                cut_off("First fragment"),
+                cut_off("Last fragment"),
+                text_turn("never"),
+            ],
+        ))
+        .await;
+        env.write_models(server.base_url());
+        let out = env
+            .run_cli(
+                &[
+                    "run",
+                    "--format=final",
+                    "--retry-interrupted",
+                    limit,
+                    "-o",
+                    "reply.txt",
+                    PROMPT,
+                ],
+                Some(TEST_API_KEY),
+                None,
+            )
+            .await;
+        assert_exit(&out, 1, "interrupted reply");
+        assert!(out.stdout.is_empty());
+        let err = stderr_of(&out);
+        assert!(err.contains(CUTOFF) && !err.contains("fragment"));
+        assert_eq!(
+            err.matches("Retrying interrupted text once").count(),
+            count - 1
+        );
+        assert!(!env.workspace.join("reply.txt").exists());
+        assert_eq!(server.request_count(), count);
+        let db = env.repository();
+        let id = db.list_sessions().unwrap()[0].id;
+        let messages = db.load_messages(id).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            message_text(&messages[1]),
+            if count == 1 {
+                "First fragment"
+            } else {
+                "Last fragment"
+            }
+        );
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn requested_eof_recovery_cannot_reissue_a_started_call_or_run_a_partial_edit() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    let mut turn: Value = serde_json::from_str(&tool_use_turn(
+        "writer",
+        "write",
+        &json!({"path":"unused.txt","content":"not authorized"}),
+    ))
+    .unwrap();
+    let first: Value = serde_json::from_str(&text_turn("Updating the file")).unwrap();
+    let frames = turn["sse_frames"].as_array_mut().unwrap();
+    let tool: Vec<_> = frames.drain(1..).take(3).collect();
+    frames.extend_from_slice(&first["sse_frames"].as_array().unwrap()[1..4]);
+    frames.extend(
+        tool.iter()
+            .map(|f| json!(f.as_str().unwrap().replace("\"index\":0", "\"index\":1"))),
+    );
+    let server = MockCassetteServer::start(write_cassette(
+        &env,
+        "broken-tool",
+        &[turn.to_string(), text_turn("never")],
+    ))
+    .await;
+    env.write_models(server.base_url());
+    let out = env
+        .run_cli(
+            &["run", "--format=final", "--retry-interrupted", PROMPT],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&out, 1, "EOF after tool");
+    assert!(out.stdout.is_empty());
+    let error = stderr_of(&out);
+    assert!(error.contains(CUTOFF) && !error.contains("Retrying interrupted"));
+    assert_eq!(server.request_count(), 1);
+    assert!(!env.workspace.join("unused.txt").exists());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_interrupted_followup_repeats_only_the_incomplete_step_and_keeps_prior_tool_receipts() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    env.write_workspace_file("prior.txt", "earlier body");
+    let first = tool_use_turn("once", "read", &json!({"path":"prior.txt"}));
+    let server = MockCassetteServer::start(write_cassette(
+        &env,
+        "after-read",
+        &[first, cut_off("Obsolete"), text_turn("Only this result.")],
+    ))
+    .await;
+    env.write_models(server.base_url());
+    let out = env
+        .run_cli(
+            &["run", "--format=final", "--retry-interrupted", PROMPT],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&out, 0, "recover the answer after a read");
+    let progress = stderr_of(&out);
+    assert_eq!(progress.matches("tool read started").count(), 1);
+    assert_eq!(progress.matches("tool read ok").count(), 1);
+    assert_eq!(stdout_of(&out), "Only this result.\n");
+    let attempts = server.recorded_requests();
+    assert_eq!(attempts.len(), 3);
+    let retried = attempts[2].json()["messages"].to_string();
+    assert!(!retried.contains("Obsolete"));
+    assert_eq!(retried.matches("earlier body").count(), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn interrupted_recovery_requires_explicit_final_output_without_a_schema() {
+    for flags in [
+        &[][..],
+        &["--format=text"],
+        &["--format=transcript"],
+        &["--format=final", "--output-schema=missing.json"],
+    ] {
+        let env = TestEnv::new();
+        let mut args = vec!["run", "--retry-interrupted", "text"];
+        args.extend(flags);
+        let out = env.run_cli(&args, None, None).await;
+        assert_exit(&out, 1, "recovery requires a withheld plain answer");
+        assert!(out.stdout.is_empty());
+        assert!(stderr_of(&out).contains("--retry-interrupted requires --format final"));
+        assert!(!stderr_of(&out).contains("missing.json"));
+        assert!(!env.db_path().exists());
+    }
+}

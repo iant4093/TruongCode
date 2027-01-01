@@ -71,6 +71,25 @@ impl StepAccumulator {
         !self.pending.is_empty()
     }
 
+    /// An explicit recovery is limited to a bare transport EOF after text.
+    /// A token or price receipt belongs to that exact attempt. Never discard
+    /// it, a signature, a provider replay block, or even a withdrawn call.
+    pub(super) fn interrupted_text(&self, error: &ProviderError) -> bool {
+        !self.saw_usage
+            && self.provider_charge.is_none()
+            && !self.separate_reasoning
+            && self.pending.is_empty()
+            && self.discarded.is_empty()
+            && matches!(self.parts.as_slice(), [MessagePart::Text {text}] if !text.trim().is_empty())
+            && matches!(error,ProviderError::Stream {message} if matches!(message.as_str(),
+                "provider stream ended before a Done chunk"
+                | "anthropic SSE stream ended before message_stop"
+                | "stream ended before completion (no finish_reason or [DONE])"
+                | "Responses stream ended without a terminal response"
+                | "Google Interactions stream ended before completion."
+            ))
+    }
+
     /// Apply one non-terminal stream chunk and publish live delta events.
     ///
     /// `Done` is handled by [`consume_provider_stream`]; if it reaches this
@@ -427,6 +446,76 @@ pub(crate) async fn consume_provider_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_plain_unmetered_text_can_qualify_for_requested_eof_recovery() {
+        let empty = StepAccumulator::new();
+        let plain = || {
+            let mut step = StepAccumulator::new();
+            apply(&mut step, StreamChunk::TextDelta("Partial".to_owned()));
+            step
+        };
+        let unexpected = "anthropic SSE stream ended before message_stop";
+        let eof = ProviderError::Stream {
+            message: unexpected.to_owned(),
+        };
+        assert!(!empty.interrupted_text(&eof));
+        let mut no_text = StepAccumulator::new();
+        apply(&mut no_text, StreamChunk::TextDelta(" \n ".to_owned()));
+        assert!(!no_text.interrupted_text(&eof));
+        for msg in [
+            "provider stream ended before a Done chunk",
+            unexpected,
+            "stream ended before completion (no finish_reason or [DONE])",
+            "Responses stream ended without a terminal response",
+            "Google Interactions stream ended before completion.",
+        ] {
+            assert!(plain().interrupted_text(&ProviderError::Stream {
+                message: msg.into()
+            }));
+        }
+        for error in [
+            ProviderError::Stream {
+                message: format!("Provider declined. {unexpected}"),
+            },
+            ProviderError::Decode {
+                message: unexpected.into(),
+            },
+            ProviderError::Transport {
+                message: unexpected.into(),
+            },
+            ProviderError::SchemaEnforcementFailed,
+        ] {
+            assert!(!plain().interrupted_text(&error));
+        }
+        for fragment in [
+            StreamChunk::ReasoningBoundary,
+            StreamChunk::ReasoningDelta("earlier".into()),
+            StreamChunk::ReasoningSignature("signed".into()),
+            StreamChunk::Usage(TokenUsage::default()),
+            StreamChunk::ProviderCharge { usd: 0.0 },
+        ] {
+            let mut step = plain();
+            apply(&mut step, fragment);
+            assert!(!step.interrupted_text(&eof));
+        }
+        let mut step = plain();
+        apply(
+            &mut step,
+            StreamChunk::ToolCallStart {
+                call_id: "r".into(),
+                name: "read".into(),
+            },
+        );
+        assert!(!step.interrupted_text(&eof));
+        apply(
+            &mut step,
+            StreamChunk::ToolCallDiscarded {
+                call_id: "r".into(),
+            },
+        );
+        assert!(!step.interrupted_text(&eof));
+    }
 
     fn apply(accumulator: &mut StepAccumulator, chunk: StreamChunk) {
         let events = EventBus::new(16);

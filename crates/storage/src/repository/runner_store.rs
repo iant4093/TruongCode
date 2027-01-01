@@ -1,6 +1,9 @@
 //! A live runner can outlast its tab, a project move and even deletion.
 //! Bind every operation to the reviewed chat, not just its reusable UUID.
 
+mod title_review;
+mod turn_review;
+
 use super::{
     insert_session_row, load_messages_on, save_message_on, select_session, session_info,
     session_record, NewSession, SessionRecord, SqliteRepository,
@@ -8,7 +11,7 @@ use super::{
 use crate::{auxiliary, native_compaction};
 use opencode_core::{
     agent::{
-        AgentError, AuxiliaryUsage, CompactionCommit, CompactionWrite, MessageStore,
+        AgentError, AuxiliaryKind, AuxiliaryUsage, CompactionCommit, CompactionWrite, MessageStore,
         NativeCheckpoint, SessionInfo, SessionSpec,
     },
     AgentMode, Message,
@@ -45,12 +48,14 @@ type LoadGuard = (
 );
 
 struct RunnerStore {
-    change_guard: Option<LoadGuard>,
+    change_guard: Option<Arc<LoadGuard>>,
     repository: SqliteRepository,
     workspace: String,
     anchor: Uuid,
     // Never shared across independent runners. Take the database lock first.
-    owners: Mutex<HashMap<Uuid, Owner>>,
+    owners: Arc<Mutex<HashMap<Uuid, Owner>>>,
+    turn: Option<turn_review::Review>,
+    title_reviews: Mutex<HashMap<Uuid, title_review::Receipt>>,
 }
 
 const CHAT_CHANGED: &str = "The chat changed. Open it again.";
@@ -101,11 +106,13 @@ impl SqliteRepository {
     ) -> Arc<dyn MessageStore> {
         let owners = self.runner_owners(expected, workspace).unwrap_or_default();
         Arc::new(RunnerStore {
-            change_guard,
+            change_guard: change_guard.map(Arc::new),
             repository: self.clone(),
             workspace: workspace.to_owned(),
             anchor: expected.id,
-            owners: Mutex::new(owners),
+            owners: Arc::new(Mutex::new(owners)),
+            turn: None,
+            title_reviews: Mutex::new(HashMap::new()),
         })
     }
 
@@ -147,6 +154,9 @@ enum Access<'a> {
     // Only this read can enroll a child of an already enrolled parent.
     History,
     Write,
+    // A title request already in flight owns a separate receipt. Its
+    // charge survives a rewind of the source on this same chat.
+    DetachedTitle,
     Create(&'a SessionRecord),
 }
 
@@ -176,9 +186,22 @@ impl RunnerStore {
         let mut db = self.repository.lock().map_err(storage)?;
         let behavior = match access {
             Access::Read | Access::History => TransactionBehavior::Deferred,
-            Access::Create(_) | Access::Write => TransactionBehavior::Immediate,
+            Access::Create(_) | Access::Write | Access::DetachedTitle => {
+                TransactionBehavior::Immediate
+            }
         };
         let tx = db.transaction_with_behavior(behavior).map_err(storage)?;
+        if let Some(turn) = &self.turn {
+            let already_requested = matches!(access, Access::DetachedTitle)
+                && self
+                    .title_reviews
+                    .lock()
+                    .map_err(|_| changed())?
+                    .contains_key(&id);
+            if !already_requested {
+                turn.check(&tx)?;
+            }
+        }
         let mut owners = self.owners.lock().map_err(|_| changed())?;
         let checked = |id| {
             select_session(&tx, id)
@@ -237,6 +260,33 @@ impl RunnerStore {
 }
 
 impl MessageStore for RunnerStore {
+    fn bind_submitted_turn(
+        &self,
+        prompt: &Message,
+    ) -> Result<Option<Arc<dyn MessageStore>>, AgentError> {
+        let turn = self.with_session(prompt.session_id, Access::Write, |tx, _| {
+            turn_review::Review::capture(tx, &self.repository, prompt)
+        })?;
+        // Share the reviewed owner chain and preview policy, never one
+        // turn's identity or title receipt with the idle runner or a peer.
+        Ok(Some(Arc::new(Self {
+            repository: self.repository.clone(),
+            anchor: self.anchor,
+            workspace: self.workspace.clone(),
+            owners: Arc::clone(&self.owners),
+            change_guard: self.change_guard.clone(),
+            turn: Some(turn),
+            title_reviews: Mutex::new(HashMap::new()),
+        })))
+    }
+
+    fn check_submitted_turn(&self) -> Result<(), AgentError> {
+        let Some(turn) = &self.turn else {
+            return Ok(());
+        };
+        self.with_session(turn.session, Access::Read, |_, _| Ok(()))
+    }
+
     fn load_messages(&self, id: Uuid) -> Result<Vec<Message>, AgentError> {
         self.with_session(id, Access::History, |tx, _| {
             // The runner publishes this diagnostic verbatim on the event
@@ -308,7 +358,7 @@ impl MessageStore for RunnerStore {
     ) -> Result<(), AgentError> {
         let Some((identity, check)) = self
             .change_guard
-            .as_ref()
+            .as_deref()
             .filter(|_| result.session_id == self.anchor && assistant.session_id == self.anchor)
             .and_then(|(identity, load)| Some((*identity, load()?)))
         else {
@@ -323,7 +373,25 @@ impl MessageStore for RunnerStore {
     }
 
     fn session_title(&self, id: Uuid) -> Result<Option<String>, AgentError> {
-        self.with_session(id, Access::Read, |_, row| Ok(Some(row.title)))
+        let (title, writable) = self.with_session(id, Access::Read, |tx, row| {
+            let writable = !tx.is_readonly(rusqlite::MAIN_DB).map_err(storage)?;
+            Ok((row.title, writable))
+        })?;
+        if !title.trim().is_empty() || !writable {
+            return Ok(Some(title));
+        }
+        // The runner checks once before dispatching its automatic title.
+        // Recheck ownership and blankness under the writer lock. A second
+        // read on this runner may not renew a vetoed attempt.
+        self.with_session(id, Access::Write, |tx, row| {
+            if row.title.trim().is_empty() {
+                let mut reviews = self.title_reviews.lock().map_err(|_| changed())?;
+                if let std::collections::hash_map::Entry::Vacant(slot) = reviews.entry(id) {
+                    slot.insert(title_review::Receipt::capture(tx, id).map_err(storage)?);
+                }
+            }
+            Ok(Some(row.title))
+        })
     }
 
     fn update_session_title(&self, id: Uuid, title: &str) -> Result<(), AgentError> {
@@ -339,9 +407,14 @@ impl MessageStore for RunnerStore {
         id: Uuid,
         title: &str,
     ) -> Result<Option<i64>, AgentError> {
-        self.with_session(id, Access::Write, |tx, row| {
+        self.with_session(id, Access::DetachedTitle, |tx, row| {
             if !row.title.trim().is_empty() {
                 return Ok(None);
+            }
+            if let Some(review) = self.title_reviews.lock().map_err(|_| changed())?.get(&id) {
+                if !review.accepts_title(tx, id).map_err(storage)? {
+                    return Ok(None);
+                }
             }
             SqliteRepository::apply_title(tx, row, title)
                 .map(|row| row.map(|r| r.updated_at))
@@ -372,7 +445,24 @@ impl MessageStore for RunnerStore {
     }
 
     fn record_auxiliary_usage(&self, row: &AuxiliaryUsage) -> Result<(), AgentError> {
-        self.with_session(row.session_id, Access::Write, |tx, _| {
+        let access = if row.kind == AuxiliaryKind::Title {
+            Access::DetachedTitle
+        } else {
+            Access::Write
+        };
+        self.with_session(row.session_id, access, |tx, _| {
+            if row.kind == AuxiliaryKind::Title {
+                if let Some(review) = self
+                    .title_reviews
+                    .lock()
+                    .map_err(|_| changed())?
+                    .get(&row.session_id)
+                {
+                    if !review.owns_charge(tx, row.session_id).map_err(storage)? {
+                        return Err(changed());
+                    }
+                }
+            }
             auxiliary::record(tx, row).map_err(storage)
         })
     }

@@ -551,7 +551,7 @@ probe login --method=k
 test ! -e bad
 "#;
     let expected = [
-        "[default json opencode text transcript]",
+        "[default json opencode text transcript final]",
         "[--format=opencode]",
         "[table json opencode]",
         "[opencode]",
@@ -614,7 +614,7 @@ probe session list --format = table -- --sort re
         ),
         [
             "[opencode]",
-            "[default json opencode text transcript]",
+            "[default json opencode text transcript final]",
             "[auto always]",
             "[relevance]",
             "[]"
@@ -685,7 +685,7 @@ test ! -e bad
         assert_eq!(
             actual,
             [
-                "[default json opencode text transcript ]",
+                "[default json opencode text transcript final ]",
                 "[json ]",
                 "[--format=opencode ]",
                 "[--format=default --format=json ]",
@@ -698,7 +698,7 @@ test ! -e bad
                 "[]",
                 "[]",
                 "[]",
-                "[default json opencode text transcript ]"
+                "[default json opencode text transcript final ]"
             ],
             "{shell}"
         );

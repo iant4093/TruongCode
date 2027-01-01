@@ -63,6 +63,9 @@ pub trait TurnGoal: Send + Sync {
 
 pub(super) struct ActiveGoal<'a> {
     host: &'a dyn TurnGoal,
+    // The host reviewed this exact runner, including its store identity.
+    // Submission installs a separate, revocable view on the active clone.
+    reviewed: &'a AgentRunner,
     rounds: u32,
     stalls: u32,
     tools: usize,
@@ -95,7 +98,7 @@ struct Check {
 }
 
 impl<'a> ActiveGoal<'a> {
-    pub(super) fn new(host: &'a dyn TurnGoal, runner: &AgentRunner) -> Result<Self, AgentError> {
+    pub(super) fn new(host: &'a dyn TurnGoal, runner: &'a AgentRunner) -> Result<Self, AgentError> {
         if host.session_id() != runner.session_id()
             || host.objective().trim().is_empty()
             || host.objective().chars().count() > MAX_GOAL_OBJECTIVE
@@ -107,6 +110,7 @@ impl<'a> ActiveGoal<'a> {
         }
         Ok(Self {
             host,
+            reviewed: runner,
             rounds: 0,
             stalls: 0,
             tools: 0,
@@ -116,7 +120,9 @@ impl<'a> ActiveGoal<'a> {
     }
 
     pub(super) fn current(&self, runner: &AgentRunner) -> bool {
-        !runner.is_cancelled() && self.host.current(runner)
+        !runner.is_cancelled()
+            && self.host.current(self.reviewed)
+            && runner.config().store.check_submitted_turn().is_ok()
     }
 
     pub(super) fn tools(&mut self, count: usize, failed: bool) {

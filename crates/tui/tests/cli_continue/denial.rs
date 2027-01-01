@@ -399,3 +399,32 @@ async fn continue_refuses_success_only_outputs_before_opening_paths_or_calling_t
         assert!(stderr_of(&out).contains("error: permission denied"));
     }
 }
+
+#[tokio::test]
+async fn final_format_does_not_deliver_after_denial_or_conflicting_flags() {
+    let out = denied_edit(&["--format=final", "--yes"], &[text_turn(REPLY)], 2).await;
+    assert!(out.stdout.is_empty());
+    assert!(!stderr_of(&out).contains(REPLY));
+    assert!(stderr_of(&out).contains("permission denied"));
+    // Clap rejects --json as a syntax error. Semantic conflicts follow
+    // the same exit status and pre-startup checks as -o and --output-schema.
+    for (conflict, code, diagnostic) in [
+        ("--json", 2, "--json"),
+        (
+            "--on-denial=continue",
+            1,
+            "--on-denial continue cannot be used with --format final.",
+        ),
+    ] {
+        let env = TestEnv::new();
+        let out = env
+            .run_cli(&["run", "--format=final", conflict, "x"], None, None)
+            .await;
+        assert_exit(&out, code, "incompatible output request");
+        assert!(stderr_of(&out).contains(diagnostic));
+        assert!(!env.state_home.join("opencode-rs/debug.log").exists());
+        assert!(out.stdout.is_empty());
+        assert!(stderr_of(&out).contains("--format"));
+        assert!(!env.db_path().exists());
+    }
+}

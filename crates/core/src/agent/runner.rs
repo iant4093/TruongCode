@@ -873,6 +873,7 @@ pub struct AgentRunner {
     skill_mentions: Option<Arc<SkillMentions>>,
     worker_mentions: Option<Arc<mentions::Selection>>,
     one_shot_titles: bool,
+    retry_interrupted_text: bool,
     pub(super) job_wait: Option<super::foreground_wait::Policy>,
     output_schema: Option<serde_json::Value>,
     primary_mode_hint: bool,
@@ -1105,6 +1106,14 @@ impl AgentRunner {
     #[must_use]
     pub fn with_job_wait(mut self, budget: Duration) -> Self {
         self.job_wait = Some(super::foreground_wait::Policy::Foreground(budget));
+        self
+    }
+
+    /// Explicitly authorize one additional step after an unmetered text
+    /// stream disconnects. The host must disclose possible extra charges
+    /// and publish only the verified answer, never intermediate deltas.
+    pub fn with_interrupted_text_retry(mut self) -> Self {
+        self.retry_interrupted_text = true;
         self
     }
 
@@ -1436,6 +1445,7 @@ impl AgentRunner {
             skill_mentions: None,
             worker_mentions: None,
             one_shot_titles: false,
+            retry_interrupted_text: false,
             job_wait: None,
             output_schema: None,
             primary_mode_hint: false,
@@ -2024,9 +2034,10 @@ impl AgentRunner {
             return Err(self.abort_turn(0, error));
         }
 
-        // Keep the idle runner unchanged. Every step and retry observes the
-        // same snapshot even if project instructions change during a tool.
-        let active = if let (Some(_), Some(source)) = (prompt, &self.turn_system_prompt) {
+        // Keep the idle runner unchanged. Only this turn owns its bound store
+        // and instruction snapshot. Clones share locks, steering and children.
+        let mut active = Box::new(self.clone());
+        if let (Some(_), Some(source)) = (prompt, &self.turn_system_prompt) {
             let source = Arc::clone(source);
             let cancel = config.cancel.clone();
             let result = tokio::task::spawn_blocking(move || {
@@ -2052,21 +2063,15 @@ impl AgentRunner {
             // A config shadow alone would leave native compaction reading
             // the original instructions via self.config(). A runner clone
             // shares this turn's locks, control channels and child registry.
-            let mut active = Box::new(self.clone());
             active.config.system_prompt = system_prompt;
-            Some(active)
-        } else {
-            None
-        };
+        }
         active
-            .as_deref()
-            .unwrap_or(self)
             .run_validated_turn(prompt, attachments, fast, write, goal, supports_fast)
             .await
     }
 
     async fn run_validated_turn(
-        &self,
+        &mut self,
         prompt: Option<&str>,
         attachments: Vec<UserAttachment>,
         fast: bool,
@@ -2144,10 +2149,18 @@ impl AgentRunner {
                 return Err(self.abort_turn(0, error));
             }
             self.observe_saved(&user_message);
+            // Reviewed and goal writes bypass MessageStore::save_message.
+            // Bind only after their compare-and-append has succeeded.
+            match config.store.bind_submitted_turn(&user_message) {
+                Ok(Some(bound)) => self.config.store = bound,
+                Ok(None) => {}
+                Err(error) => return Err(self.abort_turn(0, error)),
+            }
             submitted = Some(user_message.id);
             history.push(user_message);
         }
 
+        let config = &self.config;
         // Only a final provider refusal of this precise prompt can mark it.
         // A retry, background wake, steer or subsequent tool step must never
         // attach a failure to an older question.
@@ -2207,6 +2220,7 @@ impl AgentRunner {
         // policy. Only a direct prompt can ask for a missing answer.
         let recover_empty =
             self.recover_empty_answer && schema.is_none() && prompt.is_some() && goal.is_none();
+        let mut retry_interrupted_text = self.retry_interrupted_text && recover_empty;
         let mut continuation = Continuation::default();
 
         loop {
@@ -2223,6 +2237,9 @@ impl AgentRunner {
                     TurnStopReason::Cancelled,
                     last_assistant.as_ref(),
                 ));
+            }
+            if let Err(error) = config.store.check_submitted_turn() {
+                return Err(self.abort_turn(steps, error));
             }
             // Nested Explore reserves step one before session creation.
             // Every additional call draws from the same root-turn budget.
@@ -2533,6 +2550,9 @@ impl AgentRunner {
                         status,
                     });
                 });
+            if let Err(error) = config.store.check_submitted_turn() {
+                return Err(self.abort_turn(steps, error));
+            }
             let provider_result = tokio::select! {
                 biased;
                 _ = config.cancel.cancelled() => {
@@ -2738,6 +2758,23 @@ impl AgentRunner {
                     }
                 }
                 StreamStop::Failed(error) => {
+                    // This is a new parent step authorized by the caller,
+                    // never an adapter replay. Re-enter the normal loop to
+                    // check cancellation, the submitted prompt and budgets.
+                    if retry_interrupted_text
+                        && steps < max_steps
+                        && continuation.prefix().is_empty()
+                        && !config.cancel.is_cancelled()
+                        && accumulator.interrupted_text(&error)
+                    {
+                        retry_interrupted_text = false;
+                        self.emit(AgentEvent::Error{
+                            session_id:Some(session_id),
+                            message:"Retrying interrupted text once (--retry-interrupted). The provider may have billed the incomplete attempt.".into(),
+                            fatal:false,
+                        });
+                        continue;
+                    }
                     // A rejected schema invalidates prior complete blocks too.
                     // Never finalize tool arguments, synthesize results or
                     // replay rejected text. Preserve the charge if reported.
@@ -3085,6 +3122,9 @@ impl AgentRunner {
                         }
                         None
                     };
+                    if let Err(error) = config.store.check_submitted_turn() {
+                        return Err(self.abort_turn(steps, error));
+                    }
                     let mut outcomes = self
                         .execute_tool_calls(
                             assistant_id,
@@ -3316,7 +3356,9 @@ impl AgentRunner {
     /// Title at most once after a completed turn. Skip named sessions and
     /// stores without session metadata.
     async fn maybe_title(&self, first_user_prompt: Option<&str>) {
-        if self.title_attempted.swap(true, Ordering::SeqCst) {
+        if self.config.store.check_submitted_turn().is_err()
+            || self.title_attempted.swap(true, Ordering::SeqCst)
+        {
             return;
         }
         let session_id = self.config.session_id;
@@ -3334,14 +3376,17 @@ impl AgentRunner {
             }
         }
         let cheap = self.title_provider();
-        let finish = title::finish_title(
-            session_id,
-            first_user_prompt.unwrap_or_default().to_owned(),
-            cheap,
-            self.config.title_timeout,
-            Arc::clone(&self.config.store),
-            self.config.events.clone(),
-        );
+        let store = Arc::clone(&self.config.store);
+        let first = first_user_prompt.unwrap_or_default().to_owned();
+        let timeout = self.config.title_timeout;
+        let events = self.config.events.clone();
+        let finish = async move {
+            // Detached work may first be polled after another terminal has
+            // already removed the prompt. Do not send a stale title request.
+            if store.check_submitted_turn().is_ok() {
+                title::finish_title(session_id, first, cheap, timeout, store, events).await;
+            }
+        };
         if self.one_shot_titles {
             tokio::select! {
                 _ = self.config.cancel.cancelled() => {}

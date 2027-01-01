@@ -114,7 +114,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::agent::ReadReview;
+use crate::agent::{ReadReview, TurnWait};
 use crate::event::{AgentEvent, EventBus};
 use crate::path_util::normalize_path;
 use crate::permission::{
@@ -214,6 +214,7 @@ struct QueuedPrompt {
     request: PermissionRequest,
     for_tool: bool,
     review: Option<(ReadReview, usize)>,
+    turn: Option<TurnWait>,
     sender: oneshot::Sender<Reply>,
 }
 
@@ -225,6 +226,7 @@ struct ActivePrompt {
     sender: Option<oneshot::Sender<Reply>>,
     for_tool: bool,
     review: Option<(ReadReview, usize)>,
+    turn: Option<TurnWait>,
     /// `true` while a responder owns finalization of this prompt.
     claimed: bool,
 }
@@ -292,6 +294,7 @@ impl EngineState {
             sender: Some(queued.sender),
             for_tool: queued.for_tool,
             review: queued.review,
+            turn: queued.turn,
             claimed: false,
         });
         self.events.publish(AgentEvent::PermissionRequested {
@@ -579,6 +582,9 @@ impl PermissionEngine {
         let classifier = paid_classification(request.action, &request.target);
         match self.mode {
             PermissionMode::Interactive => {
+                // Match the forwarded request before adding an engine-owned
+                // one-time consent or paid classification description.
+                let turn = TurnWait::capture(&request);
                 let mut request = request;
                 if let Some(description) = consent {
                     // The host constructs a complete session preview. Without
@@ -600,7 +606,7 @@ impl PermissionEngine {
                         "Send text or JSON to {model} for a separately billed classification. Always allow covers this model in this project."
                     ));
                 }
-                self.enqueue_and_wait(request, for_tool, None).await
+                self.enqueue_with_turn(request, for_tool, None, turn).await
             }
             PermissionMode::AutoApprove if consent.is_some() || classifier.is_some() => {
                 Ok((PermissionDecision::Deny, None))
@@ -839,14 +845,27 @@ impl PermissionEngine {
                         return false;
                     };
                     active.claimed = true;
-                    Some((sender, active.request.clone()))
+                    Some((sender, active.request.clone(), active.turn.take()))
                 }
                 _ => None,
             }
         };
-        let Some((sender, request)) = claimed else {
+        let Some((sender, request, turn)) = claimed else {
             return false;
         };
+
+        // Claim this exact wait first. Checking a live turn may read the
+        // history database, so release the queue before doing so. Retire a
+        // withdrawn request once, without delivering or remembering consent.
+        if decision != PermissionDecision::Deny
+            && turn.is_some_and(|wait| {
+                sender.is_closed() || self.is_cancelled() || !wait.current() || self.is_cancelled()
+            })
+        {
+            drop(sender);
+            self.finalize_claimed(request_id, PermissionDecision::Deny);
+            return false;
+        }
 
         if sender.send((decision, note.map(|(_, n)| n))).is_err() {
             // The waiting future (and its receiver) is gone. Finalize as a
@@ -936,6 +955,18 @@ impl PermissionEngine {
         for_tool: bool,
         review: Option<(ReadReview, usize)>,
     ) -> Result<Reply, PermissionError> {
+        let turn = TurnWait::capture(&request);
+        self.enqueue_with_turn(request, for_tool, review, turn)
+            .await
+    }
+
+    async fn enqueue_with_turn(
+        &self,
+        request: PermissionRequest,
+        for_tool: bool,
+        review: Option<(ReadReview, usize)>,
+        turn: Option<TurnWait>,
+    ) -> Result<Reply, PermissionError> {
         if self.is_cancelled() {
             return Err(PermissionError::Cancelled);
         }
@@ -968,6 +999,7 @@ impl PermissionEngine {
                 sender,
                 for_tool,
                 review,
+                turn,
             });
             self.state.promote_next_locked(&mut queue, true);
         }
@@ -1271,6 +1303,14 @@ fn escape_glob_literal(target: &str) -> String {
         }
     }
     escaped
+}
+
+#[cfg(test)]
+impl PermissionEngine {
+    pub(crate) fn assert_turn_check_unlocked(&self) {
+        assert!(self.state.queue.try_lock().is_ok());
+        assert!(self.state.rules.try_write().is_ok());
+    }
 }
 
 #[cfg(test)]

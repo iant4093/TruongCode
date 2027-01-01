@@ -490,3 +490,155 @@ async fn transcript_refuses_a_structured_stream_before_startup() {
     assert!(stderr_of(&out).contains("structured") && !stderr_of(&out).contains("PRIVATE"));
     assert!(!env.db_path().exists());
 }
+
+#[tokio::test]
+async fn final_format_excludes_tool_preambles_and_sanitizes_only_the_printed_copy() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    env.write_workspace_file("sample.txt", "private tool body");
+    let mut prior: Value = serde_json::from_str(&tool_use_turn(
+        "reader",
+        "read",
+        &json!({"path":"sample.txt"}),
+    ))
+    .unwrap();
+    let intro: Value = serde_json::from_str(&text_turn("I will inspect the file.")).unwrap();
+    let frames = prior["sse_frames"].as_array_mut().unwrap();
+    let rest = frames.split_off(1);
+    frames.extend_from_slice(&intro["sse_frames"].as_array().unwrap()[1..4]);
+    frames.extend(
+        rest.iter()
+            .map(|f| json!(f.as_str().unwrap().replace("\"index\":0", "\"index\":1"))),
+    );
+    let answer = "  kept layout\tβ\r\n\u{202e}end\n";
+    let server = MockCassetteServer::start(write_cassette(
+        &env,
+        "final-only",
+        &[
+            prior.to_string(),
+            split_reasoning(&text_turn(answer), "reviewed\n", false),
+        ],
+    ))
+    .await;
+    env.write_models(server.base_url());
+    let out = env
+        .run_cli(
+            &[
+                "run",
+                "--format",
+                "final",
+                "--thinking",
+                "--output-last-message",
+                "answer.txt",
+                "inspect",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&out, 0, "print final parent text");
+    assert_eq!(stdout_of(&out), "  kept layout\tβ\nend\n");
+    let progress = stderr_of(&out);
+    assert!(progress.contains("Thinking: 分割 reviewed"));
+    assert!(progress.contains("tool read ok"));
+    assert!(progress.contains("| completed | 2 steps |"));
+    for hidden in [
+        "private tool body",
+        "I will inspect the file.",
+        "kept layout",
+        "PRIVATE_SIGNATURE",
+    ] {
+        assert!(!progress.contains(hidden));
+    }
+    assert_eq!(env.read_workspace_file("answer.txt"), answer);
+    assert_eq!(server.request_count(), 2);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn final_format_keeps_a_pre_stream_retry_out_of_the_answer() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server = MockCassetteServer::start(
+        repo_root().join("tests/cassettes/anthropic/retry_429_then_ok.jsonl"),
+    )
+    .await;
+    env.write_models(server.base_url());
+    let out = env
+        .run_cli(
+            &["run", "--format=final", "try once more"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&out, 0, "retry after a rate limit");
+    assert_eq!(stdout_of(&out), "recovered\n");
+    assert_eq!(stderr_of(&out).matches("Retry 1 ").count(), 1);
+    assert_eq!(server.request_count(), 2);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn final_format_prints_one_validated_reply_and_nothing_when_validation_fails() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    let schema = json!({"type":"object","properties":{"n":{"type":"integer"}},"required":["n"],"additionalProperties":false});
+    env.write_workspace_file("schema.json", &schema.to_string());
+    let good = r#"{"n":42.0}"#;
+    let server = MockCassetteServer::start(write_cassette(
+        &env,
+        "final-schema",
+        &[text_turn(good), text_turn(r#"{"n":"not public"}"#)],
+    ))
+    .await;
+    env.write_models(server.base_url());
+    let args = [
+        "run",
+        "--format=final",
+        "--output-schema",
+        "schema.json",
+        "return JSON",
+    ];
+    let first = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+    assert_exit(&first, 0, "good schema");
+    assert_eq!(stdout_of(&first), format!("{good}\n"));
+    let second = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+    assert_exit(&second, 1, "bad schema");
+    assert!(second.stdout.is_empty());
+    assert!(!stderr_of(&second).contains("not public"));
+    assert_eq!(server.request_count(), 2);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn final_format_keeps_the_answer_file_and_receipt_when_the_reader_exits() {
+    let env = TestEnv::new();
+    env.write_project_config("allow");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "pipe", "saved")).await;
+    env.write_models(server.base_url());
+    let mut child = temporary_command(
+        &env,
+        &[
+            "run",
+            "--ephemeral",
+            "--format=final",
+            "-o",
+            "result.txt",
+            "send",
+        ],
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    drop(child.stdout.take().unwrap());
+    let out = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_exit(&out, 0, "closed reader");
+    assert!(stderr_of(&out).contains("| completed | 1 steps |"));
+    assert_eq!(env.read_workspace_file("result.txt"), "saved");
+    assert_eq!(server.request_count(), 1);
+    server.shutdown().await;
+}

@@ -352,6 +352,9 @@ pub enum RunFormat {
     /// requested reasoning together. May include private text. Costs go to stderr.
     #[value(alias = "opencode-text")]
     Transcript,
+    /// Print only the completed parent answer on success. Withhold partial
+    /// and earlier steps. Progress and cost go to stderr.
+    Final,
 }
 
 /// How a denied permission affects a completed run's exit status.
@@ -512,13 +515,18 @@ pub struct RunArgs {
     pub yes: bool,
     /// Choose the exit status after a denied request. The action stays blocked.
     /// Use continue to exit 0 for a completed reply. This option conflicts
-    /// with --output-last-message and --output-schema only in continue mode.
+    /// with --output-last-message, --output-schema and --format final only in continue mode.
     #[arg(long, value_enum, default_value_t = OnDenial::Fail)]
     pub on_denial: OnDenial,
-    /// Choose answer text, a human transcript, native JSON or OpenCode-compatible JSON lines.
+    /// Choose streaming text, the final answer, a transcript, native JSON or OpenCode JSON lines.
     #[arg(long, value_enum, conflicts_with = "json")]
     pub format: Option<RunFormat>,
-    /// Include parent reasoning on stderr in default or text mode, on stdout in
+    /// With --format final, try once more if an unmetered text reply
+    /// disconnects. Both attempts count as steps and may be billed.
+    /// Excludes tools, reasoning, structured output and completed replies.
+    #[arg(long)]
+    pub retry_interrupted: bool,
+    /// Include parent reasoning on stderr in default, text or final mode, on stdout in
     /// transcript mode or as opencode events. Human displays are limited to 64 KiB per run.
     /// The native JSON event stream always includes reasoning.
     #[arg(long)]
@@ -1566,6 +1574,9 @@ impl RunArgs {
     }
 
     fn validate_denial_output(&self) -> Result<(), FlagError> {
+        if self.on_denial == OnDenial::Continue && self.format == Some(RunFormat::Final) {
+            return Err(FlagError::new("on_denial","--on-denial continue cannot be used with --format final. Use --format text for a streamed answer."));
+        }
         if self.on_denial == OnDenial::Continue
             && (self.output_last_message.is_some() || self.output_schema.is_some())
         {
@@ -1575,6 +1586,12 @@ impl RunArgs {
     }
 
     fn validate_launch(&self) -> Result<Option<CliMode>, FlagError> {
+        if self.retry_interrupted
+            && (self.format != Some(RunFormat::Final) || self.output_schema.is_some() || self.json)
+        {
+            return Err(FlagError::new("retry_interrupted",
+                "--retry-interrupted requires --format final without --output-schema. An additional attempt may be billed."));
+        }
         if self.format == Some(RunFormat::Transcript) && (self.output_schema.is_some() || self.json)
         {
             return Err(FlagError::new("format", "Use --format text or json for structured answers. A transcript includes tool activity."));
@@ -2598,6 +2615,9 @@ async fn execute_run(
     if let Some(seconds) = args.wait_for_jobs {
         runner = runner.with_job_wait(std::time::Duration::from_secs(u64::from(seconds)));
     }
+    if args.retry_interrupted {
+        runner = runner.with_interrupted_text_retry();
+    }
     if let Some(schema) = &output.schema {
         runner = runner.with_output_schema(schema.as_value().clone());
     }
@@ -2611,12 +2631,7 @@ async fn execute_run(
     } else {
         renderer.tool_names = display.into_check();
     }
-    if matches!(args.format, Some(RunFormat::Text | RunFormat::Transcript)) {
-        renderer.text = Some(TextStream::default());
-    }
-    if args.format == Some(RunFormat::Transcript) {
-        renderer.transcript = Some(Box::new(transcript::Stream::new(args.thinking)));
-    }
+    renderer.configure_reply(args.format, output.schema.is_some());
     if opencode {
         // Once the parent renderer owns the stream, it also owns its only
         // terminal error, including late failures during answer delivery.
@@ -2626,7 +2641,6 @@ async fn execute_run(
                 .with_adapter(runner.config().provider.name()),
         );
     }
-    renderer.structured = output.schema.is_some();
     if !json && renderer.text.is_none() && !args.yes && !args.stdin && !output.requested() {
         renderer.waiting = progress::Line::for_run(&runtime.loaded.paths.data_dir);
     }
@@ -2714,7 +2728,7 @@ async fn execute_run(
                 progress(stream.turn_failed(
                     &mut io::stdout().lock(),
                     &error,
-                    renderer.structured,
+                    output.schema.is_some(),
                 ))?;
             } else {
                 progress(renderer.end_answer())?;
@@ -2748,9 +2762,8 @@ async fn execute_run(
             return Err(error);
         }
     }
-    if renderer.text.is_some() {
-        // A schema answer is validated and delivered above, without a
-        // second copy of its contents in the live progress stream.
+    if renderer.text.is_some() || args.format == Some(RunFormat::Final) {
+        // Final-only and schema answers are delivered once above.
         renderer.summary(io::stderr().lock(), &outcome, denied, input_failed)?;
     }
     if let Some(stream) = &mut renderer.opencode {
@@ -2974,7 +2987,7 @@ struct EventRenderer {
     reasoning: ReasoningOutput,
     tool_names: Option<TaskTextCheck>,
     waiting: Option<progress::Line>,
-    structured: bool,
+    hold_answer: bool,
     text: Option<TextStream>,
     transcript: Option<Box<transcript::Stream>>,
     streamed_text: bool,
@@ -2994,7 +3007,7 @@ impl EventRenderer {
             reasoning: ReasoningOutput::default(),
             tool_names: None,
             waiting: None,
-            structured: false,
+            hold_answer: false,
             text: None,
             transcript: None,
             streamed_text: false,
@@ -3003,6 +3016,18 @@ impl EventRenderer {
             output_tokens: 0,
             coverage: RunCoverage::default(),
             cost_usd: 0.0,
+        }
+    }
+
+    fn configure_reply(&mut self, format: Option<RunFormat>, schema: bool) {
+        // Final stdout is sourced from the validated parent outcome. Lost
+        // progress affects the usage estimate, not the answer's integrity.
+        self.hold_answer = schema || format == Some(RunFormat::Final);
+        if matches!(format, Some(RunFormat::Text | RunFormat::Transcript)) {
+            self.text = Some(TextStream::default());
+        }
+        if format == Some(RunFormat::Transcript) {
+            self.transcript = Some(Box::new(transcript::Stream::new(self.thinking)));
         }
     }
 
@@ -3123,7 +3148,7 @@ impl EventRenderer {
                     launch_label(model_id, self.tool_names.as_ref())
                 );
             }
-            AgentEvent::TextDelta { .. } if self.structured => {}
+            AgentEvent::TextDelta { .. } if self.hold_answer => {}
             AgentEvent::TextDelta { delta, .. } => {
                 let delta = display::prose(delta);
                 if delta.is_empty() {
@@ -3241,7 +3266,7 @@ impl EventRenderer {
         input_failed: bool,
     ) -> io::Result<()> {
         self.end_answer()?;
-        if self.text.is_some() || self.json || self.structured {
+        if self.text.is_some() || self.json || self.hold_answer {
             return Ok(());
         }
         let mut stdout = io::stdout().lock();
@@ -5422,6 +5447,75 @@ mod event_tests {
         assert_eq!(renderer.output_tokens as usize, total);
         assert_eq!(renderer.cost_usd, total as f64 * 0.125);
         assert_eq!(rx.try_recv().unwrap(), step);
+    }
+
+    #[tokio::test]
+    async fn final_retry_reconciles_dropped_events_with_the_completed_parent_answer() {
+        use opencode_core::{Message, Role};
+        use opencode_storage::repository::NewSession;
+
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let session_id = db
+            .create_session(&NewSession::new("here", "model"))
+            .unwrap()
+            .id;
+        let row = Message::text(session_id, Role::Assistant, "Recovered.", 42);
+        db.append_message(&row).unwrap();
+        for done in [false, true] {
+            let mut renderer = EventRenderer::new(false);
+            renderer.configure_reply(Some(RunFormat::Final), false);
+            assert!(renderer.hold_answer && renderer.text.is_none());
+            let failed = Uuid::new_v4();
+            let delta = |message_id, text: &str| AgentEvent::TextDelta {
+                session_id,
+                message_id,
+                delta: text.into(),
+            };
+            renderer
+                .handle_for_turn(&delta(failed, "Partial "), session_id)
+                .unwrap();
+            let (tx, mut rx) = broadcast::channel(2);
+            for event in [
+                delta(failed, "dra"),
+                AgentEvent::Error {
+                    session_id: Some(session_id),
+                    message: "Retrying interrupted text once".into(),
+                    fatal: false,
+                },
+                delta(row.id, "covered."),
+                AgentEvent::TurnFinished {
+                    session_id,
+                    steps: 2,
+                    reason: TurnStopReason::Completed,
+                },
+            ] {
+                tx.send(event).unwrap();
+            }
+            let notify = Arc::new(Notify::new());
+            if done {
+                notify.notify_one();
+            }
+            render_events(&mut rx, &mut renderer, notify, session_id)
+                .await
+                .unwrap();
+            assert!(renderer.coverage.lagged);
+            assert!(!renderer.streamed_text);
+            assert!(summary_line(&renderer, session_id, 2).contains("usage incomplete"));
+            let mut outcome = TurnOutcome {
+                session_id,
+                steps: 2,
+                reason: TurnStopReason::Completed,
+                final_message_id: Some(row.id),
+                final_text: Some("Recovered.".into()),
+            };
+            renderer.finish(&outcome, false, false).unwrap();
+            assert_eq!(
+                final_output::completed_answer(&db, &outcome).unwrap(),
+                "Recovered."
+            );
+            outcome.final_message_id = Some(failed);
+            assert!(final_output::completed_answer(&db, &outcome).is_err());
+        }
     }
 
     #[tokio::test]

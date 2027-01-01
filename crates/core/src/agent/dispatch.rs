@@ -251,7 +251,7 @@ impl AgentRunner {
         let work = calls.iter().enumerate().map(|(index, call)| async move {
             let mut context = self.step_context(assistant_id, call.call_id.clone(), mode, directory);
             context.cancel = context.cancel.child_token();
-            let note = feedback::Note::new(&context, &call.name);
+            let note = feedback::Note::new(&context, &call.name, Arc::clone(&self.config.store));
             let outcome = file_commit::interruptible(stop, &context.cancel, async {
                 if skipped {
                     self.error_outcome(
@@ -407,6 +407,9 @@ impl AgentRunner {
         let execute = async {
             // A tool waiting on another call's mutation lock is not yet working.
             let run = |args| async {
+                if self.config.store.check_submitted_turn().is_err() {
+                    return Err(ToolError::Cancelled);
+                }
                 let _resource = self.active_children.executing(context.session_id);
                 if mcp_media != crate::ToolMediaSupport::default() {
                     tool.execute_with_native_media(args, context, mcp_media)
@@ -445,6 +448,11 @@ impl AgentRunner {
             execute.await
         };
 
+        // A started tool can finish after a rewind. Avoid mirroring its
+        // output into the next turn or spilling it to another local file.
+        if self.config.store.check_submitted_turn().is_err() {
+            return CallOutcome::cancelled(call);
+        }
         match result {
             Ok(output) => {
                 // Preserve the newest todo list across compaction: `todowrite`

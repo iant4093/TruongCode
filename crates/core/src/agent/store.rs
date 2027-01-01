@@ -190,6 +190,24 @@ pub trait MessageStore: Send + Sync {
     /// Rewriting an existing message preserves its position in the history.
     fn save_message(&self, message: &Message) -> Result<(), AgentError>;
 
+    /// After a successful initial prompt write, optionally return an isolated
+    /// view for this turn. The view must still own the exact saved user row
+    /// when appending replies, even if another client rewinds and restores it.
+    /// Never hold a transaction or exclusive access for the lifetime of a view.
+    fn bind_submitted_turn(
+        &self,
+        _prompt: &Message,
+    ) -> Result<Option<std::sync::Arc<dyn MessageStore>>, AgentError> {
+        Ok(None)
+    }
+
+    /// Revalidate this turn before a new request or tool action. Unbound
+    /// stores retain their existing behavior. A successful check does not
+    /// replace validation in the transaction that persists a reply.
+    fn check_submitted_turn(&self) -> Result<(), AgentError> {
+        Ok(())
+    }
+
     /// Capture a version before an explicit compaction loads its history.
     /// A versioned store checks it atomically with the write. A refused
     /// commit is final. Unversioned stores retain the ordinary save path.
