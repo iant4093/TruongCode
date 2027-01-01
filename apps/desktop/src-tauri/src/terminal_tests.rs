@@ -313,6 +313,39 @@ fn unknown_terminals_return_clean_errors() {
 
 #[cfg(windows)]
 #[test]
+fn windows_cmd_prompt_marks_cross_the_reviewed_conpty_event_stream() {
+    let sink = Arc::new(RecordingSink::default());
+    let manager = TerminalManager::new(sink.clone());
+    let (_root, workspace) = temp_workspace();
+    let cwd = workspace.join("marked shell");
+    std::fs::create_dir(&cwd).unwrap();
+    let marks = serde_json::from_value(serde_json::json!({"cmd":true})).unwrap();
+    let launch = manager
+        .prepare_reviewed(&workspace, &cwd, Some("cmd"))
+        .unwrap()
+        .with_prompt_marks(marks);
+    let terminal = manager
+        .open_reviewed(&launch, 120, 30, "owner", || true, || {})
+        .unwrap();
+    manager.attach(&terminal.id, "owner").unwrap();
+    let first = sink.wait_for_output("\x1b]133;B", WAIT);
+    assert!(first.contains("\x1b]133;A"));
+    manager.write(&terminal.id, "set /a 6042+7000\r").unwrap();
+    sink.wait_for_output("13042", WAIT);
+    manager.write(&terminal.id, "exit 0\r").unwrap();
+    assert_eq!(sink.wait_for_exit(&terminal.id, WAIT).code, Some(0));
+    assert!(manager.wait_until_idle(WAIT));
+    let output = sink.output_text();
+    let (before, after) = output.split_once("13042").unwrap();
+    for part in [before, after] {
+        let (_, prompt) = part.split_once("\x1b]133;A").unwrap();
+        assert!(prompt.contains("\x1b]133;B"));
+    }
+    assert!(manager.list().is_empty());
+}
+
+#[cfg(windows)]
+#[test]
 fn windows_cmd_conpty_starts_resizes_exits_and_drains_without_a_webview() {
     let sink = Arc::new(RecordingSink::default());
     let manager = TerminalManager::new(sink.clone());
@@ -759,7 +792,7 @@ fn allowed_shell_ids_are_a_fixed_curated_allowlist() {
     #[cfg(windows)]
     assert_eq!(
         allowed_shell_ids(),
-        ["default", "pwsh", "powershell", "cmd"]
+        ["default", "pwsh", "powershell", "cmd", "gitbash", "wsl"]
     );
     assert!(allowed_shell_ids().contains(&"default"));
     // Plain lowercase names only: no separators, flags, whitespace or control

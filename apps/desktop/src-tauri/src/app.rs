@@ -185,10 +185,11 @@ use crate::settings::{
     validate_general_model, validate_subagent_model, LocalFeature, McpServerInput,
 };
 use crate::setup::{
-    apply_onboarding_config, build_setup_info, persist_default_model, prepare_custom_provider,
-    read_global_config, read_global_config_with_source, serialize_global_config, validate_api_key,
-    validate_provider_model, validate_workspace, CustomProviderInput, ModelConfigEdit, SetupInfo,
-    CUSTOM_LOCAL_KEY_PLACEHOLDER,
+    apply_onboarding_config, build_setup_info, persist_default_model,
+    prepare_custom_provider_from_source, read_custom_catalog, read_global_config,
+    read_global_config_with_source, serialize_global_config, validate_api_key,
+    validate_provider_model, validate_workspace, verify_setup_route, CustomProviderInput,
+    ModelConfigEdit, SetupFailure, SetupInfo, CUSTOM_LOCAL_KEY_PLACEHOLDER, SETUP_ROUTE_CHANGED,
 };
 use crate::updater::UpdateLockGuard;
 use crate::workspace_watch::{
@@ -9611,8 +9612,8 @@ impl AppRuntime {
     /// OpenAI-compatible provider** into the user catalog before opening the
     /// workspace.
     ///
-    /// `custom_provider` carries `{ id, baseUrl, apiKey?, modelIds,
-    /// contextWindow? }` (camelCase over IPC). Validation runs before any
+    /// `custom_provider` carries `{ id, baseUrl, api?, apiKey?, modelIds,
+    /// contextWindow?, modelSettings? }` (camelCase over IPC). Validation runs before any
     /// write: workspace, custom provider fields (slug id, http/https base URL,
     /// non-empty unique model ids, context window), provider/model membership
     /// and the API key (required for bundled hosted providers, optional for
@@ -9630,6 +9631,22 @@ impl AppRuntime {
         workspace: &str,
         custom_provider: Option<CustomProviderInput>,
     ) -> Result<WorkspaceSnapshot, String> {
+        self.complete_setup_reviewed(provider, model, api_key, workspace, custom_provider, None)
+            .await
+            .map_err(SetupFailure::into_message)
+    }
+
+    /// Native callers choose the current catalog directly. The webview must
+    /// echo the destination it reviewed before it can submit a key.
+    pub(crate) async fn complete_setup_reviewed(
+        &self,
+        provider: &str,
+        model: &str,
+        api_key: Option<&str>,
+        workspace: &str,
+        custom_provider: Option<CustomProviderInput>,
+        route_revision: Option<&str>,
+    ) -> Result<WorkspaceSnapshot, SetupFailure> {
         // --- read-only validation: nothing is written on any error here -----
         let workspace_path = validate_workspace(workspace)?;
         let paths = self.paths_for(&workspace_path)?;
@@ -9638,17 +9655,40 @@ impl AppRuntime {
         // Capture the catalog before parsing it, so any overlapping save
         // makes the eventual comparison fail instead of replacing new models.
         let user_catalog_path = paths.user_model_catalog();
-        let previous_user_catalog = custom_provider
-            .as_ref()
-            .and_then(|_| std::fs::read_to_string(&user_catalog_path).ok());
+        let previous_user_catalog = if custom_provider.is_some() {
+            read_custom_catalog(&paths)?
+        } else {
+            None
+        };
         let prepared_custom = match &custom_provider {
-            Some(input) => Some(prepare_custom_provider(&paths, &bundled, input)?),
+            Some(input) => Some(prepare_custom_provider_from_source(
+                &paths,
+                &bundled,
+                input,
+                previous_user_catalog.as_deref(),
+            )?),
             None => None,
         };
         let catalog = match &prepared_custom {
             Some(prepared) => prepared.catalog.clone(),
             None => catalog_for(&paths)
                 .map_err(|error| format!("Could not load the model catalog: {error}"))?,
+        };
+        let prior_route = match (route_revision, &custom_provider) {
+            (Some(revision), Some(input)) => {
+                let prior = opencode_integrations::config::catalog_from_source(
+                    &paths,
+                    previous_user_catalog.as_deref(),
+                )
+                .map_err(|_| SETUP_ROUTE_CHANGED)?;
+                verify_setup_route(&prior, provider, true, revision)?;
+                Some((prior, revision, input.confirm_replace.as_deref()))
+            }
+            (Some(revision), None) => {
+                verify_setup_route(&catalog, provider, false, revision)?;
+                None
+            }
+            (None, _) => None,
         };
         // Setup receives the remote name the user entered or selected.
         // Resolve it in the reviewed provider before validating or saving.
@@ -9662,7 +9702,8 @@ impl AppRuntime {
                 return Err(format!(
                     "The custom provider must be used with its own ID `{}`.",
                     prepared.id
-                ));
+                )
+                .into());
             }
         }
         let provider_id = provider_spec.id.clone();
@@ -9719,6 +9760,15 @@ impl AppRuntime {
             None
         };
 
+        let review_replacement = || -> Result<(), SetupFailure> {
+            if let (Some((prior, revision, approval)), Some(prepared)) =
+                (&prior_route, &prepared_custom)
+            {
+                prepared.review_replacement(prior, revision, &model_id, *approval)?;
+            }
+            Ok(())
+        };
+        review_replacement()?;
         self.begin_transition().await?;
         let result: Result<(), String> = async {
             if self.inner.lock().await.retired {
@@ -9730,9 +9780,19 @@ impl AppRuntime {
             let write_result: Result<(), String> = async {
                 // Recheck the provider after acquiring the transition. An
                 // edit while waiting may have changed this route's key policy.
-                let changed = "The provider or model changed. Refresh setup and try again.";
-                if prepared_custom.is_none() {
+                let changed = SETUP_ROUTE_CHANGED;
+                if prepared_custom.is_some() {
+                    // Reject stale edits before touching credentials. The
+                    // catalog write also compares these bytes atomically.
+                    if read_custom_catalog(&paths)? != previous_user_catalog {
+                        return Err(changed.to_owned());
+                    }
+                    review_replacement().map_err(|_| changed)?;
+                } else {
                     let current = catalog_for(&paths).map_err(|_| changed)?;
+                    if let Some(revision) = route_revision {
+                        verify_setup_route(&current, &provider_id, false, revision)?;
+                    }
                     let (provider, model) =
                         validate_provider_model(&current, &provider_id, &model_id)
                             .map_err(|_| changed)?;
@@ -9826,7 +9886,7 @@ impl AppRuntime {
         .await;
         self.end_transition().await;
         result?;
-        self.snapshot().await
+        self.snapshot().await.map_err(SetupFailure::from)
     }
 
     /// Slash commands and `@` workspace files for the desktop composer menu.

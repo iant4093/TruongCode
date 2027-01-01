@@ -80,16 +80,17 @@ pub(super) fn public_name(name: &str) -> bool {
 // Only group a Go alias with its hosted parent. A local gateway can
 // reuse either ID without losing its own API-key setup path.
 fn hosted(spec: &ProviderSpec) -> bool {
-    reqwest::Url::parse(&spec.base_url).is_ok_and(|url| {
-        url.scheme() == "https"
-            && url.port().is_none()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url
-                .host_str()
-                .is_some_and(|host| host == "opencode.ai" || host.ends_with(".opencode.ai"))
-            && url.path().starts_with("/inference/")
-    })
+    spec.api.is_none()
+        && reqwest::Url::parse(&spec.base_url).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.port().is_none()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url
+                    .host_str()
+                    .is_some_and(|host| host == "opencode.ai" || host.ends_with(".opencode.ai"))
+                && url.path().starts_with("/inference/")
+        })
 }
 
 pub(in crate::cli) async fn pick(
@@ -274,4 +275,20 @@ pub(super) fn choose<'a>(
     let index = choose_account(AccountField::Integration, labels, &rows)?
         .ok_or_else(|| CliError::Message("Cancelled.".into()))?;
     Ok(entries[index].route)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hosted;
+    use opencode_core::model::ProviderApi;
+    use opencode_integrations::config::load_model_catalog;
+
+    #[test]
+    fn provider_api_override_keeps_a_gateway_out_of_the_hosted_alias_group() {
+        let catalog = load_model_catalog(None).unwrap();
+        let mut provider = catalog.provider("opencode").unwrap().clone();
+        assert!(hosted(&provider));
+        provider.api = Some(ProviderApi::Responses("teams/infer".into()));
+        assert!(!hosted(&provider));
+    }
 }

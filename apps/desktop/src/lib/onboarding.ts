@@ -6,7 +6,7 @@
 // source of truth for what is in the catalog, which keys exist and whether a
 // workspace exists; these helpers only choose what to show and what to send.
 
-import type { CustomProviderInput, SetupInfo, SetupModel, SetupProvider } from '../contract';
+import type { CustomProviderInput, GatewayReplacement, SetupInfo, SetupModel, SetupProvider } from '../contract';
 import { mediaSearchTerms } from './inputMedia';
 import { environmentHelp, environmentName, environmentOnly, missingEnvironment, validKeyPolicy } from './setupValidation';
 import { validAccessWorkspace } from './workspaceAccess';
@@ -55,6 +55,7 @@ export function resolveSetupDestination(info: SetupInfo, target: SetupDestinatio
   const matches = info.providers.filter((item) => item.id === action.id);
   const provider = matches[0];
   if (matches.length !== 1 || provider.custom !== action.custom ||
+      provider.route_revision !== action.route_revision ||
       !validKeyPolicy(provider) || !validKeyPolicy(action) || environmentOnly(provider) !== environmentOnly(action) ||
       provider.label !== action.label || provider.key_required !== action.key_required ||
       provider.key_source !== action.key_source || provider.env_var !== action.env_var) return null;
@@ -500,6 +501,7 @@ export function buildCompleteSetupRequest({
 // ---------------------------------------------------------------------------
 
 export interface CustomProviderDraft {
+  api?: CustomProviderInput['api'];
   id: string;
   baseUrl: string;
   apiKey: string;
@@ -516,6 +518,7 @@ export const EMPTY_CUSTOM_PROVIDER_DRAFT: CustomProviderDraft = {
 };
 
 export interface CustomProviderErrors {
+  api?: string;
   id?: string;
   baseUrl?: string;
   modelIds?: string;
@@ -550,11 +553,27 @@ export function reservedGateway(info: SetupInfo, raw: string): boolean {
   return !!id && info.providers.some((row) => row.id.toLowerCase() === id && environmentOnly(row));
 }
 
+/** Only an absent, new custom provider may use the creation marker.
+ * Never substitute a refreshed revision for the one that was reviewed.
+ * Earlier setup snapshots without revisions retain the old request shape.
+ * The native command independently requires its own current binding. */
+export function setupRouteRevision(info: SetupInfo, request: CompleteSetupRequest): string | null | undefined {
+  const matches = info.providers.filter((row) => request.customProvider
+    ? row.id.toLowerCase() === request.provider : row.id === request.provider);
+  if (request.customProvider && matches.length === 0) return 'new';
+  if (matches.length !== 1) return null;
+  const revision = matches[0].route_revision;
+  if (revision === undefined && info.providers.every((row) => row.route_revision === undefined)) return undefined;
+  return typeof revision === 'string' && /^[0-9a-f]{64}$/.test(revision) ? revision : null;
+}
+
 /** A final local read protects a staged key, custom replacement or
  * environment-only selection if the catalog changed during setup. */
 export function sameSetupRoute(before: SetupInfo, fresh: SetupInfo, request: CompleteSetupRequest): boolean {
   const workspace = setupWorkspaceKey(before);
   if (!workspace || setupWorkspaceKey(fresh) !== workspace || !Array.isArray(fresh.providers)) return false;
+  const reviewed = setupRouteRevision(before, request);
+  if (reviewed === null || reviewed !== setupRouteRevision(fresh, request)) return false;
   const { provider, customProvider } = request;
   const matches = (row: SetupProvider) => customProvider
     ? row.id.toLowerCase() === provider : row.id === provider;
@@ -565,8 +584,30 @@ export function sameSetupRoute(before: SetupInfo, fresh: SetupInfo, request: Com
       !resolveSetupDestination(fresh, { action: prior[0], workspace })) return false;
   const current = next[0];
   if (customProvider) return current.custom && !environmentOnly(current);
+  const selected = prior[0].models.filter((model) => model.id === request.model);
+  const available = current.models.filter((model) => model.id === request.model);
   return !missingEnvironment(current) && !(environmentOnly(current) && request.apiKey !== null) &&
-    current.models.filter((model) => model.id === request.model).length === 1;
+    selected.length === 1 && available.length === 1 && selected[0].label === available[0].label;
+}
+
+// The setup snapshot intentionally omits the saved URL and API path. When
+// updating an ID, only the host can resolve matching models and retained limits.
+export function customSetupSummary(input: CustomProviderInput, existing?: SetupProvider) {
+  const id = input.modelIds[0];
+  const report = input.modelSettings?.find((row) => row.id === id);
+  const context = report?.contextWindow ?? input.contextWindow ?? (existing ? undefined : 128_000);
+  const parts = [id, context ? context.toLocaleString() + ' context' : 'Saved or default context'];
+  if (report?.maxInput != null) {
+    const cap = Math.min(report.maxInput, context ?? report.maxInput);
+    parts.push((existing ? 'Up to ' : '') + cap.toLocaleString() + ' input');
+  }
+  if (report?.tools === false) parts.push('Chat only');
+  else if (existing && report?.tools === true) parts.push('Tools enabled');
+  else parts.push('Custom');
+  const key = input.apiKey ? 'Key ready to save' : !existing ? 'No key needed'
+    : existing.key_source === 'environment' ? 'Environment key'
+    : existing.key_source === 'stored' ? 'Saved key setting' : 'No key entered';
+  return { model: parts.join(' · '), key };
 }
 
 const utf8 = new TextEncoder();
@@ -597,6 +638,65 @@ export function parseModelIds(text: string): string[] {
     if (id.length > 0) ids.add(id);
   }
   return [...ids];
+}
+
+function validModelId(id: string): boolean {
+  return id.length > 0 && id.length <= 200 && utf8.encode(id).length <= 200 && !/[\s,\p{Cc}]/u.test(id);
+}
+
+/** Local chat IDs may be qualified to keep two gateways distinct. Only
+ * submit upstream names, and only add saved names after an explicit action. */
+export function missingGatewayModels(provider: SetupProvider | undefined, current: string[]) {
+  if (!provider?.custom || environmentOnly(provider)) return null;
+  const present = new Set(current);
+  const missing = provider.models.filter((model) => !present.has(model.remote_id ?? model.id));
+  if (!missing.length) return null;
+  const wires = new Set(provider.models.map((model) => model.remote_id ?? model.id));
+  const aliases = new Map(missing.map((model) => [model.id, model.remote_id ?? model.id]));
+  // If a user pasted local names from this app, offer to translate those
+  // names in place. Never reinterpret an actual upstream ID as an alias.
+  const merged = new Set(current.map((id) => wires.has(id) ? id : aliases.get(id) ?? id));
+  for (const wire of wires) merged.add(wire);
+  const issue = merged.size > CUSTOM_MODEL_LIMIT
+    ? 'Adding the saved models would exceed the 64-model limit. Remove other entries or use another provider ID.'
+    : [...merged].some((id) => !validModelId(id))
+      ? 'Some model names cannot be added here. Use a different provider ID to keep the saved list.'
+      : null;
+  return { missing, next: [...merged], issue };
+}
+
+/** Only name saved local IDs from the reviewed setup snapshot. An unrelated
+ * or malformed native rejection must never become confirmation UI. */
+export function gatewayReplacement(reason: unknown, provider: SetupProvider | undefined): GatewayReplacement | null {
+  if (!provider?.custom || environmentOnly(provider) || !provider.route_revision ||
+      !/^[0-9a-f]{64}$/.test(provider.route_revision) || !reason || typeof reason !== 'object') return null;
+  const value = reason as Partial<GatewayReplacement>;
+  if (value.type !== 'gateway_replacement' || value.provider !== provider.id ||
+      typeof value.endpointChanged !== 'boolean' || typeof value.review !== 'string' ||
+      !/^[0-9a-f]{64}$/.test(value.review) || value.review === provider.route_revision ||
+      !Array.isArray(value.removedIds) || !Array.isArray(value.remappedIds)) return null;
+  const ids = new Set(provider.models.map((model) => model.id));
+  const changes = [...value.removedIds, ...value.remappedIds];
+  if (ids.size !== provider.models.length || (!changes.length && !value.endpointChanged) ||
+      changes.some((id) => typeof id !== 'string' || !ids.delete(id))) return null;
+  return {
+    type: 'gateway_replacement', provider: provider.id, endpointChanged: value.endpointChanged,
+    removedIds: [...value.removedIds], remappedIds: [...value.remappedIds], review: value.review,
+  };
+}
+
+/** Match the catalog's relative path grammar before displaying the destination. */
+export function validGatewayPath(path: string): boolean {
+  return path.length > 0 && path.length <= 2048 && !/[^a-zA-Z0-9/:._~-]/.test(path) &&
+    !path.includes('//') && !path.split('/').some((part) => part === '.' || part === '..');
+}
+
+export function gatewayDestination({ baseUrl, api, apiKey }: Pick<CustomProviderInput, 'baseUrl' | 'api' | 'apiKey'>): string | null {
+  if (!api || !validGatewayPath(api.path) || !customBaseUrl(baseUrl)) return null;
+  const path = api.path.replace(/^\//, '');
+  const url = baseUrl.trim().replace(/\/+$/, '') + (path ? '/' + path : '');
+  const key = apiKey?.trim();
+  return key && url.includes(key) ? null : url;
 }
 
 /**
@@ -634,7 +734,7 @@ export function validateCustomProvider(
   } else if (modelIds.length > CUSTOM_MODEL_LIMIT) {
     errors.modelIds = `Add at most ${CUSTOM_MODEL_LIMIT} models per custom provider.`;
   } else {
-    if (modelIds.some((id) => id.length > 200 || utf8.encode(id).length > 200 || /[\s,\p{Cc}]/u.test(id))) {
+    if (modelIds.some((id) => !validModelId(id))) {
       errors.modelIds = 'Model IDs cannot contain spaces, commas or control characters. Each ID can use up to 200 UTF-8 bytes.';
     }
   }
@@ -654,11 +754,19 @@ export function validateCustomProvider(
     }
   }
 
+  if (draft.api && (!['chat_completions', 'responses'].includes(draft.api.protocol) ||
+      !validGatewayPath(draft.api.path))) {
+    errors.api = 'Enter a relative request path without spaces, query parameters, fragments or parent segments.';
+  } else if (draft.api && !errors.baseUrl && !gatewayDestination(draft)) {
+    errors.api = 'Keep the API key out of the request URL.';
+  }
+
   const valid = Object.keys(errors).length === 0;
   const input: CustomProviderInput | null = valid
     ? {
         id: normalizedId,
         baseUrl,
+        ...(draft.api ? { api: { ...draft.api } } : {}),
         apiKey: draft.apiKey.trim().length > 0 ? draft.apiKey.trim() : null,
         modelIds,
         contextWindow,

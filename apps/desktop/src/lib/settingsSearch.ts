@@ -44,7 +44,8 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['Web search', 'tavily exa api key default provider keyless'],
     ['Test search', 'query check latency fallback web'],
     ['Sources', 'web pages search results opened webfetch links citations agent reply transcript'],
-    ['Terminal shell', 'zsh bash executable path'],
+    ['Terminal shell', 'zsh bash git bash gitbash wsl linux distribution windows command prompt pwsh powershell executable path'],
+    ['Command marks', 'terminal windows shell integration powershell pwsh cmd git bash gitbash wsl linux prompt navigation jump status duration osc 133'],
     ['Terminal font size', 'text zoom'],
     ['Font family', 'terminal typography typeface'],
     ['Line height', 'terminal spacing'],
@@ -181,7 +182,7 @@ export function searchSettings(raw: string, showLanguageServers = false, display
     (hit.label !== 'Sidebar' || displayLayout !== 'top') &&
     (hit.label !== 'Language server navigation' || showLanguageServers) &&
     (hit.label !== 'Option as Meta' || detectMacPlatform()) &&
-    (hit.label !== 'Paste with Ctrl+V' || isWindowsPlatform()) &&
+    ((hit.label !== 'Paste with Ctrl+V' && hit.label !== 'Command marks') || isWindowsPlatform()) &&
     (hit.label !== 'Close to tray' || trayAvailable()) && words.every((word) => fields.includes(word)),
   );
   const rank = (name: string) => name === query ? 0 : name.startsWith(query) ? 1 : name.includes(query) ? 2 : 3;

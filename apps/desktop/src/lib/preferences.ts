@@ -164,6 +164,12 @@ export interface UiPreferences extends TimelineDetail {
   textRendering: TextRendering;
   /** T96: curated shell for new terminal tabs (`default` = `$SHELL`; open tabs keep theirs). */
   terminalShell: TerminalShellId;
+  /** Child-local Windows shell integration. Each switch merges independently. */
+  terminalPwshMarks: boolean;
+  terminalPowerShellMarks: boolean;
+  terminalCmdMarks: boolean;
+  terminalGitBashMarks: boolean;
+  terminalWslMarks: boolean;
   /** T96: xterm font size in px (11–20; applied live to open terminals). */
   terminalFontSize: number;
   /** T109: curated terminal font family id (`system` keeps the current mono stack). */
@@ -265,6 +271,11 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   codeFont: 'system',
   textRendering: 'default',
   terminalShell: DEFAULT_TERMINAL_SHELL,
+  terminalPwshMarks: false,
+  terminalPowerShellMarks: false,
+  terminalCmdMarks: false,
+  terminalGitBashMarks: false,
+  terminalWslMarks: false,
   terminalFontSize: TERMINAL_FONT_SIZE_DEFAULT,
   terminalFontFamily: DEFAULT_TERMINAL_FONT_FAMILY,
   terminalLineHeight: TERMINAL_LINE_HEIGHT_DEFAULT,
@@ -531,6 +542,11 @@ export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()
     textRendering: normalizeTextRendering(raw.textRendering),
     // T96: unknown shells fall back to Default ($SHELL); font sizes clamp to 11–20.
     terminalShell: normalizeTerminalShell(raw.terminalShell),
+    terminalPwshMarks: raw.terminalPwshMarks === true,
+    terminalPowerShellMarks: raw.terminalPowerShellMarks === true,
+    terminalCmdMarks: raw.terminalCmdMarks === true,
+    terminalGitBashMarks: raw.terminalGitBashMarks === true,
+    terminalWslMarks: raw.terminalWslMarks === true,
     terminalFontSize: normalizeTerminalFontSize(raw.terminalFontSize),
     // T109: curated font ids, clamped/quantized 1.0–1.6 line height, validated
     // cursor style and strict boolean blink; missing/corrupt → current defaults.

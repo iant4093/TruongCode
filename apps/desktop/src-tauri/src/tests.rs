@@ -11669,6 +11669,40 @@ async fn setup_ipc_commands_are_registered_with_the_documented_wire_shape() {
     assert_eq!(info["providers"][1]["env_var"], SETUP_OPENAI_ENV);
     assert_eq!(info["providers"][1]["key_source"], "missing");
 
+    let revision = info["providers"][0]["route_revision"].as_str().unwrap();
+    assert_eq!(revision.len(), 64);
+    let mut pending = json!({
+        "provider":"anthropic", "model":TEST_MODEL,
+        "apiKey":"private-staged", "workspace":fixture.workspace_arg()
+    });
+    for stale in [
+        None,
+        Some(""),
+        Some("new"),
+        info["providers"][1]["route_revision"].as_str(),
+    ] {
+        if let Some(token) = stale {
+            pending["routeRevision"] = json!(token);
+        }
+        let error = invoke_ipc(&webview, "complete_setup", pending.clone()).unwrap_err();
+        assert_eq!(error.as_str(), Some(crate::setup::SETUP_ROUTE_CHANGED));
+    }
+    // Only the inference path changed after the form opened. The reviewed
+    // provider ID, environment name and available models are all unchanged.
+    pending["routeRevision"] = json!(revision);
+    let path = fixture.paths.model_catalog.as_ref().unwrap();
+    let original = std::fs::read_to_string(path).unwrap();
+    let mut changed: opencode_core::ModelCatalog = toml::from_str(&original).unwrap();
+    changed.providers[0].api = Some(opencode_core::model::ProviderApi::Messages(
+        "private/changed".into(),
+    ));
+    std::fs::write(path, toml::to_string(&changed).unwrap()).unwrap();
+    let error = invoke_ipc(&webview, "complete_setup", pending).unwrap_err();
+    assert_eq!(error.as_str(), Some(crate::setup::SETUP_ROUTE_CHANGED));
+    assert!(!fixture.paths.auth_file.exists());
+    assert!(!fixture.paths.global_config.exists());
+    std::fs::write(path, original).unwrap();
+
     // A missing key (camelCase `apiKey` omitted/null) rejects with the inline
     // message and leaves auth + config untouched.
     let error = invoke_ipc(
@@ -11677,6 +11711,7 @@ async fn setup_ipc_commands_are_registered_with_the_documented_wire_shape() {
         json!({
             "provider": "anthropic",
             "model": TEST_MODEL,
+            "routeRevision": revision,
             "apiKey": null,
             "workspace": fixture.workspace_arg(),
         }),
@@ -11697,6 +11732,7 @@ async fn setup_ipc_commands_are_registered_with_the_documented_wire_shape() {
         json!({
             "provider": "anthropic",
             "model": CHEAP_MODEL,
+            "routeRevision": revision,
             "apiKey": "sk-ipc-setup-key",
             "workspace": fixture.workspace_arg(),
         }),
@@ -11734,6 +11770,7 @@ async fn setup_ipc_commands_are_registered_with_the_documented_wire_shape() {
     // Key detection and configured model update on the next setup-info call.
     let info = invoke_ipc(&webview, "get_setup_info", json!({})).expect("get_setup_info after");
     assert_eq!(info["providers"][0]["key_source"], "stored");
+    assert_eq!(info["providers"][0]["route_revision"], revision);
     assert_eq!(info["configured_model"], CHEAP_MODEL);
     assert_eq!(info["preferred_provider"], "anthropic");
 
@@ -17545,6 +17582,81 @@ async fn gateway_aliases_retain_the_local_session_and_send_exact_model_to_the_se
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gateway_setup_restarts_on_the_explicit_protocol_and_protects_its_credentials() {
+    use opencode_core::model::ProviderApi;
+    let server = MockProvider::start(vec![ScriptedTurn::new(openai_text_turn("Routed."))]).await;
+    let fixture = CustomSetupFixture::new();
+    let workspace = fixture.workspace_arg();
+    let runtime = AppRuntime::start(fixture.options(), Arc::new(RecordingSink::new())).await;
+    let base = format!("{}/prefix/v1", server.base_url);
+    let id = "fixture-routed";
+    let mut input = fixture.custom_input(&base, id, &["custom-chat"], None);
+    input.api = Some(ProviderApi::ChatCompletions("tenant/responses".into()));
+    runtime
+        .complete_setup_with_custom(
+            id,
+            "custom-chat",
+            Some("fixture-key"),
+            &workspace,
+            Some(input.clone()),
+        )
+        .await
+        .unwrap();
+    let files = [
+        fixture.paths.user_model_catalog(),
+        fixture.paths.auth_file.clone(),
+        fixture.paths.global_config.clone(),
+    ];
+    let capture = || files.each_ref().map(|path| std::fs::read(path).unwrap());
+    let before = capture();
+    for api in [
+        ProviderApi::ChatCompletions("tenant/other".into()),
+        ProviderApi::Responses("tenant/responses".into()),
+    ] {
+        input.api = Some(api);
+        for key in [None, Some("replacement-key")] {
+            let error = runtime
+                .complete_setup_with_custom(id, "custom-chat", key, &workspace, Some(input.clone()))
+                .await
+                .unwrap_err();
+            assert!(error.contains("new provider ID"));
+            assert!(
+                !error.contains("tenant")
+                    && !error.contains("fixture-key")
+                    && !error.contains("replacement-key")
+            );
+            assert_eq!(capture(), before);
+        }
+    }
+    assert_eq!(server.request_count(), 0);
+    runtime.shutdown().await;
+    let restarted = AppRuntime::start(fixture.options(), Arc::new(RecordingSink::new())).await;
+    assert_eq!(restarted.bootstrap().await.unwrap().model_id, "custom-chat");
+    restarted.new_session().await.unwrap();
+    restarted
+        .send_prompt("Use the checked route")
+        .await
+        .unwrap();
+    let finished = wait_until_idle(&restarted, EVENT_TIMEOUT).await;
+    let requests = non_title_requests(&server);
+    assert_eq!(requests.len(), 1);
+    let body: Value = serde_json::from_str(&requests[0]).unwrap();
+    assert!(body["messages"].is_array() && body.get("input").is_none());
+    assert!(server
+        .request_heads()
+        .iter()
+        .any(|head| head.starts_with("POST /prefix/v1/tenant/responses ")
+            && head.contains("Bearer fixture-key")));
+    assert!(finished
+        .messages
+        .iter()
+        .flat_map(|m| &m.parts)
+        .any(|part| matches!(part, MessagePart::Text { text } if text.contains("Routed."))));
+    restarted.shutdown().await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gateway_setup_ipc_previews_only_explicit_keys_and_never_commits_a_model_list() {
     let fixture = CustomSetupFixture::new();
     let app = crate::with_commands(mock_builder())
@@ -17712,6 +17824,7 @@ async fn complete_setup_ipc_accepts_the_camel_case_custom_provider_payload() {
         "complete_setup",
         json!({
             "provider": "ollama",
+            "routeRevision": "new",
             "model": "llama3.1:8b",
             "apiKey": null,
             "workspace": fixture.workspace_arg(),
@@ -17760,12 +17873,60 @@ async fn complete_setup_ipc_accepts_the_camel_case_custom_provider_payload() {
     assert_eq!(anthropic["models"][0]["id"], "claude-fable-5-2");
     assert_eq!(anthropic["models"][0]["reasoning"], true);
 
+    // A second form can no longer claim the ID is unoccupied. The stale
+    // request cannot replace the model or paste a key into the new entry.
+    let files = [
+        fixture.paths.user_model_catalog(),
+        fixture.paths.auth_file.clone(),
+        fixture.paths.global_config.clone(),
+    ];
+    let capture = || files.each_ref().map(|path| std::fs::read(path).unwrap());
+    let before = capture();
+    let mut pending = json!({
+        "provider":"ollama", "model":"reviewed", "routeRevision":"new",
+        "apiKey":"private-staged", "workspace":fixture.workspace_arg(),
+        "customProvider":{"id":"ollama", "baseUrl":base, "modelIds":["reviewed"]}
+    });
+    let error = invoke_ipc(&webview, "complete_setup", pending.clone()).unwrap_err();
+    assert_eq!(error.as_str(), Some(crate::setup::SETUP_ROUTE_CHANGED));
+    assert_eq!(capture(), before);
+    pending["routeRevision"] = custom["route_revision"].clone();
+    let review = invoke_ipc(&webview, "complete_setup", pending.clone()).unwrap_err();
+    assert_eq!(review["type"], "gateway_replacement");
+    assert_eq!(review["provider"], "ollama");
+    assert_eq!(
+        review["removedIds"],
+        json!(["llama3.1:8b", "qwen2.5-coder:32b"])
+    );
+    assert_eq!(review["remappedIds"], json!([]));
+    assert_eq!(review["endpointChanged"], false);
+    assert_eq!(review["review"].as_str().unwrap().len(), 64);
+    assert!(!review.to_string().contains(&base));
+    assert!(!review.to_string().contains("private-staged"));
+    assert_eq!(capture(), before);
+    assert_eq!(runtime.snapshot().await.unwrap().model_id, "llama3.1:8b");
+    pending["customProvider"]["confirmReplace"] = review["review"].clone();
+    for (field, value) in [
+        ("modelIds", json!(["reviewed", "changed"])),
+        ("contextWindow", json!(8192)),
+    ] {
+        let mut stale = pending.clone();
+        stale["customProvider"][field] = value;
+        let current = invoke_ipc(&webview, "complete_setup", stale).unwrap_err();
+        assert_eq!(current["type"], "gateway_replacement");
+        assert_ne!(current["review"], review["review"]);
+        assert_eq!(capture(), before);
+    }
+    let accepted = invoke_ipc(&webview, "complete_setup", pending).unwrap();
+    assert_eq!(accepted["model_id"], "reviewed");
+
     // A bad customProvider payload rejects cleanly over IPC with the host's message.
     let error = invoke_ipc(
         &webview,
         "complete_setup",
         json!({
             "provider": "google",
+            "routeRevision": providers.iter().find(|row| row["id"] == "google").unwrap()["route_revision"],
             "model": "gemini-4-neon",
             "apiKey": null,
             "workspace": fixture.workspace_arg(),

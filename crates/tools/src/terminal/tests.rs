@@ -76,10 +76,10 @@ fn discovery_skips_extensionless_files_and_spoofed_store_aliases() {
     std::fs::write(spoofed.join("pwsh.exe"), b"ordinary file").unwrap();
     std::fs::write(installed.join("pwsh"), b"shadow").unwrap();
     let search = std::env::join_paths([&spoofed, &installed]).unwrap();
-    assert!(find_shell_on_path("pwsh", Some(&search)).is_none());
+    assert!(find_shell_program("pwsh", Some(&search)).is_none());
     std::fs::write(installed.join("pwsh.exe"), b"candidate").unwrap();
     assert_eq!(
-        find_shell_on_path("pwsh", Some(&search)),
+        find_shell_program("pwsh", Some(&search)),
         Some(installed.join("pwsh.exe"))
     );
 }
@@ -285,5 +285,129 @@ fn same_name_directory_replacement_revokes_spawn_and_deferred_attach() {
         }
         assert!(!review.current());
         assert!(manager.list().is_empty());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn git_bash_uses_only_an_installed_console_shell_and_keeps_the_reviewed_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    for executable in ["bash.exe", "gitbash.exe", "git-bash.exe"] {
+        std::fs::write(temp.path().join(executable), b"untrusted").unwrap();
+    }
+    let env = ShellEnvironment::new(None, temp.path().to_str());
+    let known = crate::bash::installed_git_bash();
+    assert_eq!(find_shell_program("gitbash", env.path.as_deref()), known);
+    let row = discover_terminal_shells(&env)
+        .into_iter()
+        .find(|item| item.id == "gitbash")
+        .unwrap();
+    assert_eq!(row.label, "Git Bash");
+    assert_eq!(row.available, known.is_some());
+    let choice = resolve_shell_choice(Some("gitbash"), None, &env);
+    if let Some(path) = known {
+        assert!(path.ends_with(r"Git\bin\bash.exe"));
+        assert!(!path.starts_with(temp.path()));
+        let shell = choice.unwrap();
+        assert_eq!(shell.program, path);
+        assert_eq!(shell.args, ["--login", "-i"]);
+        let cmd = build_shell_command(&shell, temp.path());
+        assert_eq!(
+            cmd.get_cwd().map(OsString::as_os_str),
+            Some(temp.path().as_os_str())
+        );
+        assert_eq!(cmd.get_env("CHERE_INVOKING"), Some(OsStr::new("1")));
+    } else {
+        assert_eq!(choice.unwrap_err(), unavailable_shell_error("gitbash"));
+    }
+    for id in ["bash", "git-bash", "gitbash.exe", "gitbash -i"] {
+        assert_eq!(
+            resolve_shell_choice(Some(id), None, &env).unwrap_err(),
+            invalid_shell_error()
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn windows_git_shell_choice_cannot_resolve_to_a_path_entry_on_unix() {
+    let temp = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink("/bin/sh", temp.path().join("gitbash")).unwrap();
+    let env = ShellEnvironment::new(None, temp.path().to_str());
+    assert_eq!(find_shell_program("gitbash", env.path.as_deref()), None);
+    assert_eq!(
+        resolve_shell_choice(Some("gitbash"), None, &env).unwrap_err(),
+        invalid_shell_error()
+    );
+}
+
+#[test]
+fn wsl_arguments_preserve_the_entire_native_directory_as_one_value() {
+    for cwd in [
+        r"C:\",
+        r"C:\work\A & B (live)\project's folder",
+        r"D:\Dev\日本語\%name%",
+    ] {
+        let launch = ShellLaunch::new("wsl.exe", &["--cd"], "wsl");
+        let command = build_shell_command(&launch, Path::new(cwd));
+        assert_eq!(command.get_argv(), &["wsl.exe", "--cd", cwd]);
+        assert_eq!(
+            command.get_cwd().map(OsString::as_os_str),
+            Some(OsStr::new(cwd))
+        );
+    }
+}
+
+#[test]
+fn wsl_discovery_ignores_path_entries_and_does_not_change_the_default() {
+    let temp = tempfile::tempdir().unwrap();
+    for filename in ["wsl", "wsl.exe"] {
+        let path = temp.path().join(filename);
+        std::fs::write(&path, b"untrusted").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let env = ShellEnvironment::new(None, temp.path().to_str());
+    assert_ne!(
+        resolve_shell_choice(Some("default"), None, &env)
+            .unwrap()
+            .name,
+        "wsl"
+    );
+    let chosen = resolve_shell_choice(Some("wsl"), None, &env);
+    let row = discover_terminal_shells(&env)
+        .into_iter()
+        .find(|item| item.id == "wsl");
+    #[cfg(windows)]
+    {
+        let expected = crate::bash::installed_wsl_launcher();
+        assert_eq!(row.unwrap().available, expected.is_some());
+        if let Some(path) = expected {
+            assert!(!path.starts_with(temp.path()));
+            let chosen = chosen.unwrap();
+            assert_eq!(chosen.program, path);
+            assert_eq!(chosen.args, ["--cd"]);
+        } else {
+            assert_eq!(chosen.unwrap_err(), unavailable_shell_error("wsl"));
+        }
+    }
+    #[cfg(unix)]
+    {
+        assert!(row.is_none());
+        assert_eq!(chosen.unwrap_err(), invalid_shell_error());
+    }
+    for bad in [
+        "wsl.exe",
+        "wsl --install",
+        "wsl -d distro",
+        "wsl --user name",
+    ] {
+        assert_eq!(
+            resolve_shell_choice(Some(bad), None, &env).unwrap_err(),
+            invalid_shell_error()
+        );
     }
 }

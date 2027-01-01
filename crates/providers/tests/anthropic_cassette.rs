@@ -2309,3 +2309,25 @@ async fn switching_models_shortens_foreign_tool_ids_but_keeps_own_and_unknown_st
         assert_eq!(result["content"], long);
     }
 }
+
+#[tokio::test]
+async fn provider_api_messages_keeps_the_base_prefix_and_uses_the_configured_path() {
+    use opencode_core::model::ProviderApi;
+    let server = MockServer::start(load_cassette("text_stream.jsonl")).await;
+    let provider = AnthropicProvider::new(AnthropicConfig::new(
+        format!("{}/api/team/", server.base_url),
+        API_KEY,
+    ))
+    .with_api_override(Some(&ProviderApi::Messages("/stream/v2".into())));
+    let req = request(
+        "claude-sonnet-4-5",
+        vec![user_message(1, "Say hello.")],
+        1024,
+    );
+    let chunks = collect_ok(provider.stream(req).await.unwrap()).await;
+    assert!(matches!(chunks.last(), Some(StreamChunk::Done { .. })));
+    let requests = server.recorded_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/api/team/stream/v2");
+    assert_eq!(requests[0].headers["x-api-key"], API_KEY);
+}

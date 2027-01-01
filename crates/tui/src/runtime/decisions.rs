@@ -100,6 +100,7 @@ fn eligible(catalog: &ModelCatalog, active: &ModelSpec) -> bool {
     };
     if providers.next().is_some()
         || route.kind != ProviderKind::OpenAiCompat
+        || route.api.is_some()
         || route.model_aliases.contains_key(&active.id)
     {
         return false;

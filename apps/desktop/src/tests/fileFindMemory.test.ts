@@ -124,6 +124,57 @@ describe('temporary source tab Find', () => {
 });
 
 describe('temporary linked lines', () => {
+  it('returns from a definition with only the verified origin marker and its departing dimensions', async () => {
+    const state = memory();
+    const destination = { ...tabs, active: other };
+    const target = state.source({ ...read, path: other, name: 'b.rs' }, destination)!;
+    target.reference.remember(3);
+    target.remember('three', 0);
+    const origin = state.source(read, tabs)!;
+    origin.remember('two', 0);
+    origin.reference.remember(2, 3);
+    const query = origin.restore();
+    const staleTarget = target.reference.restore();
+    state.followDefinition(read, destination);
+    const layout = { width: 610, height: 360, scale: 1, wrap: true };
+    origin.reference.capture!(() => layout);
+    expect(await staleTarget).toBeNull();
+    expect(await query).toBeNull();
+    expect(await target.restore()).toBeNull();
+    expect(await target.reference.restore()).toBeNull();
+    const next = { ...read };
+    const returned = state.source(next, tabs)!;
+    expect(await returned.restore()).toBeNull();
+    expect(await returned.reference.restore()).toEqual({ line: 2, endLine: 3, layout });
+    state.followDefinition(next, destination);
+    expect(await state.source({ ...read }, tabs)!.reference.restore()).toEqual({ line: 2, endLine: 3, layout });
+  });
+
+  it('rejects pending or replaced definition origins, other owners and removed tabs', async () => {
+    const destination = { ...tabs, active: other };
+    for (const after of [
+      tabs, { ...destination, root: 'other' }, { ...destination, workspace: '/other' },
+      { ...destination, paths: [other] }, { ...destination, paths: [path] },
+      { ...destination, paths: [path, other, other] }, { ...destination, active: null },
+    ]) {
+      const state = memory();
+      const origin = state.source(read, tabs)!;
+      origin.reference.remember(2);
+      state.followDefinition(read, after);
+      expect(await origin.reference.restore()).toBeNull();
+    }
+    for (const pending of [false, true]) {
+      const state = memory();
+      const origin = state.source(read, tabs)!;
+      origin.reference.remember(2);
+      const next = { ...read };
+      const delayed = pending ? state.source(next, tabs)!.reference.restore() : null;
+      state.followDefinition(next, destination);
+      expect(await delayed).toBeNull();
+      expect(await origin.reference.restore()).toBeNull();
+    }
+  });
+
   it('lets the latest tab own a marker when two reads return before either fingerprint settles', async () => {
     const state = memory();
     state.source(read, tabs)!.reference.remember(2);

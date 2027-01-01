@@ -207,6 +207,7 @@ mod tests {
                 base_url: "http://127.0.0.1:1".into(),
                 api_key_env: "UNUSED_API_KEY".into(),
                 env_only: false,
+                api: None,
                 model_aliases: Default::default(),
             };
             assert!(preview_id(&ModelCatalog::default(), &provider, "model").is_none());

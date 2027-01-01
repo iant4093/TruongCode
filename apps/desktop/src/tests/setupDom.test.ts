@@ -51,3 +51,74 @@ it.each([
     vi.unstubAllGlobals();
   }
 });
+
+it.each(['revision', 'model', 'workspace', 'key source', 'transient', 'rotate stored'] as const)(
+  'requires the reviewed route when retrying a failed save after %s', async (change) => {
+    const rotating = change === 'rotate stored';
+    const provider: SetupProvider = {
+      id: 'openrouter', label: 'OpenRouter', models: [paid], recommended_model: paid.id,
+      description: 'A gateway', key_source: rotating ? 'stored' : 'missing', key_url: null, key_placeholder: '',
+      key_required: true, custom: false, env_var: 'OPENROUTER_API_KEY', route_revision: 'a'.repeat(64),
+    };
+    let current = provider;
+    let workspace = '/demo';
+    let failures = 0;
+    invoke.mockReset().mockImplementation(async (command: string) => {
+      if (command === 'get_setup_info') return {
+        workspace_path: workspace, preferred_provider: current.id, configured_model: null, providers: [current],
+      };
+      if (command !== 'complete_setup') throw Error('Unexpected command');
+      if (failures++ > 0) return {};
+      if (change === 'revision') current = { ...provider, route_revision: 'b'.repeat(64) };
+      if (change === 'model') current = { ...provider, models: [{ ...paid, label: 'Replaced' }] };
+      if (change === 'workspace') workspace = '/different';
+      if (change === 'key source') current = { ...provider, key_source: 'stored' };
+      throw Error('Temporary setup failure');
+    });
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    const onReady = vi.fn();
+    const saves = () => invoke.mock.calls.filter(([name]) => name === 'complete_setup').map(([, args]) => args);
+    const next = () => host.querySelector<HTMLButtonElement>('.onboarding-start')!;
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    try {
+      await act(async () => root.render(createElement(SetupView, {
+        startupError: '', onReady, onOpenSettings: vi.fn(),
+      })));
+      act(() => host.querySelector<HTMLButtonElement>('[data-provider="openrouter"]')!.click());
+      if (rotating) act(() => [...host.querySelectorAll('button')].find((el) => el.textContent === 'Change key')!.click());
+      const input = host.querySelector<HTMLInputElement>('#onboarding-api-key')!;
+      const staged = 'synthetic-retry-key';
+      act(() => {
+        input.focus();
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, staged);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      });
+      await act(async () => input.form!.requestSubmit());
+      expect(host.querySelector('#onboarding-workspace')).toBeNull();
+      expect(saves()).toEqual([]);
+      act(() => { input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+      await act(async () => next().click());
+      expect(host.querySelector('#onboarding-workspace')).not.toBeNull();
+      await act(async () => next().click());
+      expect(saves()).toMatchObject([{ apiKey: staged, routeRevision: provider.route_revision }]);
+      expect(host.textContent).not.toContain(staged);
+      expect(onReady).not.toHaveBeenCalled();
+      if (change === 'transient' || rotating) {
+        await act(async () => next().click());
+        expect(saves()).toHaveLength(2);
+        expect(saves()[1]).toEqual(saves()[0]);
+        expect(onReady).toHaveBeenCalledTimes(1);
+      } else {
+        expect(host.textContent).toContain('Review the provider again before saving');
+        expect(host.querySelector('#onboarding-api-key')).toBeNull();
+        expect(host.querySelector('#onboarding-workspace')).toBeNull();
+        expect(next()).toBeNull();
+      }
+    } finally {
+      act(() => root.unmount());
+      host.remove();
+      vi.unstubAllGlobals();
+    }
+  });

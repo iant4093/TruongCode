@@ -9096,3 +9096,45 @@ async fn incomplete_pdf_is_kept_locally_but_not_sent_or_replayed_to_the_model() 
     assert!(matches!(&messages[0].parts[2], MessagePart::Document{data, ..} if *data==good));
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provider_api_path_from_the_selected_catalog_reaches_the_desktop_and_cli_runtime() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "path", "Ready.")).await;
+    env.write_models(server.base_url());
+    let source = std::fs::read_to_string(&env.models_path).unwrap();
+    let custom = source.replacen(
+        "kind = \"anthropic\"",
+        "kind = \"anthropic\"\napi = { protocol = \"messages\", path = \"/tenant/respond\" }",
+        1,
+    );
+    assert_ne!(source, custom);
+    std::fs::write(&env.models_path, &custom).unwrap();
+    let result = env
+        .run_cli(
+            &["run", "--json", "Check the route."],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&result, 0, "gateway path");
+    let requests = server.recorded_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/tenant/respond");
+    assert_eq!(requests[0].json()["model"], TEST_MODEL);
+    let invalid = custom.replace("/tenant/respond", "../bad?key=PRIVATE_TOKEN");
+    std::fs::write(&env.models_path, &invalid).unwrap();
+    let rejected = env
+        .run_cli(
+            &["run", "--json", "Fail before sending."],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert!(!rejected.status.success());
+    assert!(!stderr_of(&rejected).contains("PRIVATE_TOKEN"));
+    assert!(!stdout_of(&rejected).contains("PRIVATE_TOKEN"));
+    assert_eq!(server.request_count(), 1);
+    server.shutdown().await;
+}

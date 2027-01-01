@@ -4157,6 +4157,15 @@ fn catalog_diagnostics_locate_nested_and_inline_fields_without_reprinting_a_row(
             "models=[{input_media={max_images='private-canary'}}]",
             "models.input_media.max_images",
         ),
+        (
+            "[[providers]]\nid='private-canary'\n[providers.api]\nprotocol='sibling-data'\npath='private-canary'",
+            "providers.api.protocol",
+        ),
+        (
+            "providers=[{id='private-canary',api={protocol='responses',path=false}}]",
+            "providers.api.path",
+        ),
+        ("[[providers]]\napi='private-canary'", "providers.api"),
         ("providers='private-canary'", "providers"),
     ] {
         let error = parse_model_catalog(source).unwrap_err();

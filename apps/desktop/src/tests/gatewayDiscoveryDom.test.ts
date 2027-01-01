@@ -444,7 +444,7 @@ it('reviews exact aliases including chat-only and PDF fees, then saves only chec
   await click('Start');
   expect(lookups()).toHaveLength(1);
   expect(calls('complete_setup')).toEqual([{
-    provider: 'my-gateway', model: '~Team/x:free', apiKey: placeholder, workspace: '/selected/project',
+    routeRevision: 'new', provider: 'my-gateway', model: '~Team/x:free', apiKey: placeholder, workspace: '/selected/project',
     customProvider: {
       id: 'my-gateway', baseUrl: url, apiKey: placeholder,
       modelIds: ['~Team/x:free', '@Team/other'], contextWindow: 4096,
@@ -613,7 +613,7 @@ it('adds selected aliases in pick order and saves only the exact edited list and
   await click('Start');
   expect(onReady).toHaveBeenCalledOnce();
   expect(calls('complete_setup')).toEqual([{
-    provider: 'my-gateway', model: 'manual', workspace: '/selected/project', apiKey: placeholder,
+    routeRevision: 'new', provider: 'my-gateway', model: 'manual', workspace: '/selected/project', apiKey: placeholder,
     customProvider: {
       id: 'my-gateway', baseUrl: url, apiKey: placeholder,
       modelIds: ['manual', 'Proxy/0', 'Proxy/3', 'Proxy/1', 'manual-later'], contextWindow: 65536,
@@ -776,4 +776,412 @@ it('invalidates a preview on every manual edit, keeps the first chosen alias as 
   await click('Continue to workspace');
   await click('Start');
   expect(calls('complete_setup')[0].model).toBe('Proxy/1');
+});
+
+it('retains a reviewed Responses path and keeps model discovery on the original base', async () => {
+  fill(field('key'), placeholder);
+  await click('Customize request path');
+  expect(field('path').value).toBe('/chat/completions');
+  expect(field('key').value).toBe('');
+  const first = button('Chat Completions');
+  first.focus();
+  act(() => first.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true })));
+  expect(document.activeElement).toBe(button('Responses'));
+  expect(first.getAttribute('aria-pressed')).toBe('true');
+  await click('Responses');
+  expect(field('path').value).toBe('/responses');
+  fill(field('path'), 'tenant/answer');
+  expect(host.querySelector('.gateway-destination')?.textContent).toBe(url + '/tenant/answer');
+  expect(lookups()).toEqual([]);
+  await click('Find models');
+  expect(JSON.stringify(lookups())).toContain(url);
+  expect(JSON.stringify(lookups())).not.toContain('tenant');
+  fill(field('models'), 'local-model');
+  await click('Continue to workspace');
+  expect(host.querySelector('.gateway-route-summary')?.textContent).toContain(url + '/tenant/answer');
+  await click('Start');
+  expect(calls('complete_setup')).toMatchObject([{ customProvider: {
+    baseUrl: url, api: { protocol: 'responses', path: 'tenant/answer' }, apiKey: null,
+  } }]);
+});
+
+it('rejects unsafe destinations before setup and clears keys and discovery data on edits', async () => {
+  await click('Customize request path');
+  fill(field('models'), 'local-model');
+  fill(field('key'), placeholder);
+  await click('Find models');
+  expect(option(0)).toBeTruthy();
+  fill(field('path'), '//other.example');
+  expect(option(0)).toBeUndefined();
+  expect(field('key').value).toBe('');
+  expect(host.querySelector('.gateway-destination')).toBeNull();
+  await click('Continue to workspace');
+  expect(document.activeElement).toBe(field('path'));
+  expect(field('path').getAttribute('aria-invalid')).toBe('true');
+  expect(calls('complete_setup')).toEqual([]);
+  fill(field('path'), '/relay');
+  fill(field('key'), placeholder);
+  await click('Responses');
+  expect(field('path').value).toBe('/relay');
+  expect(field('key').value).toBe('');
+  fill(field('key'), placeholder);
+  await click('Use default routing');
+  expect(field('key').value).toBe('');
+  await click('Continue to workspace');
+  await click('Start');
+  expect(calls('complete_setup')[0].customProvider).not.toHaveProperty('api');
+});
+
+it('uses the exact base for a full endpoint and hides a reflected credential', async () => {
+  fill(field('url'), url + '/responses/');
+  await click('Customize request path');
+  expect(button('Responses').getAttribute('aria-pressed')).toBe('true');
+  expect(field('path').value).toBe('/');
+  expect(host.querySelector('.gateway-destination')?.textContent).toBe(url + '/responses');
+  fill(field('models'), 'local-model');
+  fill(field('path'), '/relay/' + placeholder);
+  fill(field('key'), placeholder);
+  expect(host.querySelector('.gateway-destination')).toBeNull();
+  await click('Continue to workspace');
+  expect(host.textContent).not.toContain(placeholder);
+  expect(document.activeElement).toBe(field('path'));
+  expect(calls('complete_setup')).toEqual([]);
+});
+
+it('does not transfer a typed key to a gateway created during review', async () => {
+  await click('Customize request path');
+  fill(field('models'), 'demo');
+  fill(field('key'), placeholder);
+  await click('Continue to workspace');
+  invoke.mockImplementation(async (command: string) => {
+    if (command === 'get_setup_info') return { ...info, providers: [...info.providers,
+      { ...info.providers[0], custom: true, id: 'my-gateway', route_revision: 'a'.repeat(64) }] };
+    throw Error('Unexpected setup command');
+  });
+  await click('Start');
+  expect(calls('complete_setup')).toEqual([]);
+  expect(host.textContent).toContain('Could not verify the selected provider');
+  expect(host.textContent).not.toContain(placeholder);
+});
+
+it('keeps keys only across equivalent provider IDs and clears the reviewed settings on replacement', async () => {
+  fill(field('key'), placeholder);
+  fill(field('id'), '  My Gateway  ');
+  expect(field('key').value).toBe(placeholder);
+  await reviewPair();
+  act(() => setting(0).click());
+  expect(setting(0).checked).toBe(true);
+  const toggle = host.querySelector<HTMLButtonElement>('.onboarding-key-input-row button')!;
+  act(() => toggle.click());
+  expect(field('key').type).toBe('text');
+  fill(field('id'), 'other-gateway');
+  expect(field('key').type).toBe('password');
+  expect(field('key').value).toBe('');
+  expect(host.textContent).toContain('Key cleared');
+  expect(setting(0)).toBeUndefined();
+  fill(field('id'), 'my-gateway');
+  expect(field('key').value).toBe('');
+  await click('Continue to workspace');
+  await click('Start');
+  expect(calls('complete_setup')).toMatchObject([{ apiKey: null, customProvider: { id: 'my-gateway', apiKey: null } }]);
+  expect(calls('complete_setup')[0].customProvider).not.toHaveProperty('modelSettings');
+});
+
+it('distinguishes retained routes and unknown model limits when updating a saved ID', async () => {
+  const saved = { ...info.providers[0], id: 'my-gateway', custom: true, key_required: false,
+    models: [{ id: 'Proxy/0', label: 'Proxy', context_window: 8192, reasoning: false, supports_tools: false }],
+    recommended_model: 'Proxy/0', route_revision: 'd'.repeat(64) };
+  const result = preview();
+  Object.assign(result.models[0], { contextWindow: null, maxInput: 4096, tools: null });
+  invoke.mockImplementation(async (command: string) => {
+    if (command === 'get_setup_info') return { ...info, providers: [...info.providers, saved] };
+    if (command === 'discover_custom_models') return result;
+    if (command === 'complete_setup') return {};
+    throw Error('Unexpected command');
+  });
+  await render('/different');
+  open();
+  expect(host.textContent).toContain('This updates your existing custom provider');
+  expect(host.textContent).toContain('Leave blank to keep matching model limits');
+  expect(host.textContent).toContain('Leave blank to keep the key setting for an unchanged route');
+  expect(host.textContent).toContain('This replaces the saved model list. Include every model you want to keep.');
+  expect(field('context').placeholder).toBe('Saved or default context');
+  expect(field('key').placeholder).toBe('Optional replacement key');
+  await click('Customize request path');
+  expect(button('Use default routing')).toBeUndefined();
+  fill(field('path'), '/relay');
+  await click('Keep saved routing');
+  expect(host.textContent).toContain('Keeps any saved request path');
+  await click('Find models');
+  act(() => option(0).click());
+  await click('Add selected');
+  const review = host.querySelector('.gateway-review')!;
+  expect(review.textContent).toContain('Matching models keep omitted settings');
+  expect(review.textContent).toContain('No reported changes selected');
+  expect(review.textContent).not.toContain('default context');
+  act(() => setting(0).click());
+  await click('Continue to workspace');
+  expect(host.querySelector('.onboarding-summary-key')?.textContent).toContain('Saved key setting');
+  expect(host.textContent).toContain('Keeps any saved route for this address');
+  expect(host.textContent).toContain('Saved or default context');
+  expect(host.textContent).toContain('Saved input limits may be lower');
+  expect(host.textContent).not.toContain((128000).toLocaleString());
+  expect(host.textContent).not.toContain('No key needed');
+  await click('Start');
+  expect(calls('complete_setup')).toMatchObject([{ apiKey: null, routeRevision: saved.route_revision,
+    customProvider: { apiKey: null, modelSettings: [{ id: 'Proxy/0', maxInput: 4096 }] } }]);
+  expect(calls('complete_setup')[0].customProvider).not.toHaveProperty('api');
+});
+
+it('rechecks a path and clears only corrected validation errors after key edits', async () => {
+  fill(field('models'), 'demo');
+  await click('Customize request path');
+  fill(field('path'), '/tenant//infer');
+  await click('Continue to workspace');
+  fill(field('key'), 'tenant');
+  expect(field('path').getAttribute('aria-invalid')).toBe('true');
+  fill(field('path'), '/tenant/infer');
+  fill(field('key'), 'tenant');
+  await click('Continue to workspace');
+  expect(host.querySelector('#gateway-path-error')).not.toBeNull();
+  expect(host.querySelector('.gateway-destination')).toBeNull();
+  fill(field('key'), placeholder);
+  expect(host.querySelector('#gateway-path-error')).toBeNull();
+  expect(field('path').hasAttribute('aria-invalid')).toBe(false);
+  expect(field('path').getAttribute('aria-describedby')).toBe('gateway-path-hint');
+  expect(host.querySelector('.gateway-destination')?.textContent).toBe(url + '/tenant/infer');
+  await click('Continue to workspace');
+  expect(host.querySelector('#onboarding-workspace')).not.toBeNull();
+  expect(calls('complete_setup')).toEqual([]);
+});
+
+it('allows a deliberate submit only after composition ends in custom and workspace forms', async () => {
+  fill(field('models'), 'demo');
+  await click('Customize request path');
+  fill(field('path'), '/tenant/infer');
+  for (const id of ['onboarding-custom-path', 'onboarding-workspace']) {
+    const input = host.querySelector<HTMLInputElement>('#' + id)!;
+    act(() => input.focus());
+    for (const init of [{ isComposing: true }, { keyCode: 229 }]) {
+      const event = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...init });
+      act(() => { input.dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(true);
+    }
+    act(() => { input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+    await act(async () => input.form!.requestSubmit());
+    expect(calls('complete_setup')).toEqual([]);
+    expect(document.activeElement).toBe(input);
+    act(() => { input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+    const event = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+    act(() => { input.dispatchEvent(event); });
+    expect(event.defaultPrevented).toBe(false);
+    await act(async () => input.form!.requestSubmit());
+  }
+  expect(calls('complete_setup')).toHaveLength(1);
+});
+
+const receipt = {
+  type: 'gateway_replacement', provider: 'my-gateway', review: 'f'.repeat(64),
+  removedIds: ['my-gateway/shared'], remappedIds: [], endpointChanged: false,
+};
+const approval = () => host.querySelector<HTMLInputElement>('[aria-labelledby="gateway-change-heading"] input')!;
+
+async function openSavedGateway(save: (custom: Record<string, unknown>) => Promise<unknown>) {
+  const saved = {
+    ...info.providers[0], custom: true, id: 'my-gateway', key_required: false,
+    route_revision: 'd'.repeat(64), recommended_model: 'basic',
+    models: [
+      { ...info.providers[0].models[0], id: 'basic' },
+      { ...info.providers[0].models[0], id: 'my-gateway/shared', remote_id: 'shared' },
+    ],
+  };
+  invoke.mockImplementation(async (command: string, args) => {
+    if (command === 'get_setup_info') return structuredClone({ ...info, providers: [...info.providers, saved] });
+    if (command === 'complete_setup') return save(args.customProvider);
+    throw Error('Unexpected setup command');
+  });
+  await render('/replacement');
+  open();
+  fill(field('models'), 'basic');
+  fill(field('key'), placeholder);
+  return saved;
+}
+
+it('offers omitted names and restores gateway aliases only on explicit inclusion', async () => {
+  await openSavedGateway(async () => ({}));
+  fill(field('models'), 'my-gateway/shared\nbasic\nextra');
+  const details = host.querySelector<HTMLDetailsElement>('.gateway-summary details')!;
+  expect(details.open).toBe(false);
+  expect(details.textContent).toContain('Gateway name shared');
+  expect(field('models').value).toBe('my-gateway/shared\nbasic\nextra');
+  await click('Include saved models');
+  expect(field('models').value).toBe('shared\nbasic\nextra');
+  expect(document.activeElement).toBe(field('models'));
+  expect(field('key').value).toBe(placeholder);
+  expect(button('Include saved models')).toBeUndefined();
+  await click('Continue to workspace');
+  await click('Start');
+  expect(calls('complete_setup')).toMatchObject([{ model: 'shared', customProvider: {
+    modelIds: ['shared', 'basic', 'extra'], apiKey: placeholder,
+  } }]);
+  expect(calls('complete_setup')[0].customProvider).not.toHaveProperty('confirmReplace');
+  expect(onReady).toHaveBeenCalledTimes(1);
+});
+
+it('requires a separate checked action for a typed replacement and never exposes its token', async () => {
+  await openSavedGateway(async (custom) => {
+    if (custom.confirmReplace !== receipt.review) throw receipt;
+    return {};
+  });
+  await click('Continue to workspace');
+  await click('Start');
+  expect(document.activeElement?.id).toBe('gateway-change-heading');
+  expect(approval().checked).toBe(false);
+  expect(host.querySelector('[aria-label="Models affected"]')?.textContent).toContain('Removemy-gateway/shared');
+  expect(button('Replace and start').disabled).toBe(true);
+  expect(host.innerHTML).not.toContain(receipt.review);
+  expect(host.textContent).not.toContain(placeholder);
+  await act(async () => approval().form!.requestSubmit());
+  expect(calls('complete_setup')).toHaveLength(1);
+  expect(onReady).not.toHaveBeenCalled();
+  act(() => approval().click());
+  expect(button('Replace and start').disabled).toBe(false);
+  await click('Replace and start');
+  const [first, second] = calls('complete_setup');
+  expect(first.customProvider).not.toHaveProperty('confirmReplace');
+  expect(second).toEqual({ ...first, customProvider: { ...first.customProvider, confirmReplace: receipt.review } });
+  expect(onReady).toHaveBeenCalledOnce();
+});
+
+it('lets users restore omitted models from the review without approving a replacement', async () => {
+  await openSavedGateway(async (custom) => {
+    if (!(custom.modelIds as string[]).includes('shared')) throw receipt;
+    return {};
+  });
+  await click('Continue to workspace');
+  await click('Start');
+  act(() => approval().click());
+  await click('Include saved models');
+  expect(document.activeElement).toBe(field('models'));
+  expect(field('models').value).toBe('basic\nshared');
+  expect(approval()).toBeNull();
+  await click('Continue to workspace');
+  await click('Start');
+  expect(calls('complete_setup')).toHaveLength(2);
+  expect(calls('complete_setup').every(({ customProvider }) => !customProvider.confirmReplace)).toBe(true);
+  expect(onReady).toHaveBeenCalledOnce();
+});
+
+it('retires approval across form edits, a changed review and a competing route revision', async () => {
+  let changed = false;
+  const saved = await openSavedGateway(async () => {
+    throw changed ? { ...receipt, endpointChanged: true, review: 'c'.repeat(64) } : receipt;
+  });
+  await click('Continue to workspace');
+  await click('Start');
+  act(() => approval().click());
+  fill(host.querySelector('#onboarding-workspace')!, '/changed');
+  expect(approval()).toBeNull();
+  await click('Start');
+  expect(approval().checked).toBe(false);
+  act(() => approval().click());
+  await click('Custom provider');
+  fill(field('context'), '65536');
+  await click('Continue to workspace');
+  expect(approval()).toBeNull();
+  await click('Start');
+  expect(calls('complete_setup').every(({ customProvider }) => !customProvider.confirmReplace)).toBe(true);
+  act(() => approval().click());
+  changed = true;
+  await click('Replace and start');
+  expect(approval().checked).toBe(false);
+  expect(host.textContent).toContain('The destination for this provider will change');
+  expect(host.textContent).not.toContain('Keeps any saved route');
+  expect(document.activeElement?.id).toBe('gateway-change-heading');
+  act(() => approval().click());
+  saved.route_revision = 'a'.repeat(64);
+  const count = calls('complete_setup').length;
+  await click('Replace and start');
+  expect(calls('complete_setup')).toHaveLength(count);
+  expect(approval()).toBeNull();
+  expect(host.textContent).toContain('Review the provider again before saving');
+  expect(onReady).not.toHaveBeenCalled();
+});
+
+it('refuses a malformed replacement without rendering unreviewed details', async () => {
+  const hidden = 'https://not-this-gateway.invalid/private';
+  await openSavedGateway(async () => { throw { ...receipt, removedIds: [hidden] }; });
+  await click('Continue to workspace');
+  await click('Start');
+  expect(approval()).toBeNull();
+  expect(host.textContent).toContain('Review the provider again before saving');
+  expect(host.innerHTML).not.toContain(hidden);
+  expect(host.innerHTML).not.toContain(receipt.review);
+  expect(onReady).not.toHaveBeenCalled();
+});
+
+it('ignores a late review after the setup owner has been replaced', async () => {
+  let reject!: (error: unknown) => void;
+  const wait = new Promise((_, fail) => { reject = fail; });
+  await openSavedGateway(() => wait);
+  await click('Continue to workspace');
+  await click('Start');
+  expect(calls('complete_setup')).toHaveLength(1);
+  await render('/new-project');
+  await act(async () => reject(receipt));
+  expect(approval()).toBeNull();
+  expect(host.querySelector('.onboarding-custom-cta')).not.toBeNull();
+  expect(onReady).not.toHaveBeenCalled();
+});
+
+it('admits only one setup attempt per owner even with two immediate submits, and releases failures for retry', async () => {
+  let attempt = 0;
+  await openSavedGateway(async (custom) => {
+    if (++attempt === 1) throw Error('Transient setup failure');
+    if (!custom.confirmReplace) throw receipt;
+    return {};
+  });
+  await click('Continue to workspace');
+  const submitTwice = async () => act(async () => {
+    const form = host.querySelector<HTMLFormElement>('.onboarding-workspace-view form')!;
+    form.requestSubmit();
+    form.requestSubmit();
+  });
+  await submitTwice();
+  expect(attempt).toBe(1);
+  expect(host.textContent).toContain('Transient setup failure');
+  await submitTwice();
+  expect(attempt).toBe(2);
+  expect(approval().checked).toBe(false);
+  act(() => approval().click());
+  await submitTwice();
+  expect(attempt).toBe(3);
+  expect(onReady).toHaveBeenCalledOnce();
+});
+
+it('keeps a newer setup submission locked after the previous owner finishes', async () => {
+  let endOld!: (error: unknown) => void;
+  let endNew!: (error: unknown) => void;
+  const old = new Promise((_, reject) => { endOld = reject; });
+  const fresh = new Promise((_, reject) => { endNew = reject; });
+  let attempt = 0;
+  await openSavedGateway(() => ++attempt === 1 ? old : fresh);
+  await click('Continue to workspace');
+  await click('Start');
+  await render('/newer-project');
+  open();
+  fill(field('models'), 'basic');
+  await click('Continue to workspace');
+  await click('Start');
+  expect(attempt).toBe(2);
+  await act(async () => endOld(receipt));
+  const pending = host.querySelector<HTMLButtonElement>('.onboarding-start')!;
+  expect(pending.textContent).toBe('Starting…');
+  expect(pending.disabled).toBe(true);
+  expect(approval()).toBeNull();
+  await act(async () => pending.form!.requestSubmit());
+  expect(attempt).toBe(2);
+  await act(async () => endNew(receipt));
+  expect(approval().checked).toBe(false);
+  expect(onReady).not.toHaveBeenCalled();
 });

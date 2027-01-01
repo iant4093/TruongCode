@@ -15,8 +15,13 @@ import {
   buildCompleteSetupRequest,
   buildCustomSetupRequest,
   setupWorkspaceKey,
+  setupRouteRevision,
+  sameSetupRoute,
   canChangeStoredKey,
   canKeepStoredKey,
+  customSetupSummary,
+  gatewayReplacement,
+  missingGatewayModels,
   connectHeading,
   connectSubtitleFor,
   filterModels,
@@ -844,5 +849,111 @@ describe('setup project identity', () => {
       expect(setupWorkspaceKey(invalid)).toBeNull();
     }
     expect(setupWorkspaceKey(null)).toBeNull();
+  });
+});
+
+it('checks custom inference paths without changing the automatic provider payload', () => {
+  const draft = { ...EMPTY_CUSTOM_PROVIDER_DRAFT, id: 'sample', baseUrl: 'https://example.test/v1/', modelIdsText: 'model' };
+  expect(validateCustomProvider(draft, []).input).not.toHaveProperty('api');
+  for (const path of ['/', 'tenant/model:stream', '/private/v2', 'a'.repeat(2048)]) {
+    const api = { protocol: 'responses' as const, path };
+    expect(validateCustomProvider({ ...draft, api }, []).input?.api).toEqual(api);
+  }
+  for (const path of ['', '//other.test', '/.', 'a/../b', 'x/%2e%2e', 'a\\b', '/a?apikey=x',
+    'x#fragment', 'https://elsewhere', 'bad ', 'x\n', '/user@host', 'a'.repeat(2049)]) {
+    const result = validateCustomProvider({ ...draft, api: { protocol: 'chat_completions', path } }, []);
+    expect(result.input).toBeNull();
+    expect(result.errors.api).toBeTruthy();
+  }
+});
+
+it('checks the exact reviewed route even when the ID, credentials policy and model do not change', () => {
+  const revision = 'a'.repeat(64);
+  const row = anthropic({ route_revision: revision });
+  const before = setupInfo({ providers: [row] });
+  const request = { provider: row.id, model: row.models[0].id, workspace: before.workspace_path, apiKey: 'fixture' };
+  expect(setupRouteRevision(before, request)).toBe(revision);
+  expect(sameSetupRoute(before, structuredClone(before), request)).toBe(true);
+  for (const changed of ['b'.repeat(64), '', 'new', 'A'.repeat(64), undefined]) {
+    const after = setupInfo({ providers: [{ ...row, route_revision: changed }] });
+    expect(sameSetupRoute(before, after, request)).toBe(false);
+  }
+  const ambiguous = setupInfo({ providers: [row, row] });
+  expect(setupRouteRevision(ambiguous, request)).toBeNull();
+  expect(sameSetupRoute(ambiguous, before, request)).toBe(false);
+  const missing = setupInfo({ providers: [] });
+  expect(setupRouteRevision(missing, request)).toBeNull();
+  const create = buildCustomSetupRequest({ id: 'gateway', baseUrl: 'https://example.test', apiKey: null, modelIds: ['local'] }, '/local');
+  expect(setupRouteRevision(missing, create)).toBe('new');
+  const existing = { ...row, id: 'Gateway', custom: true };
+  expect(setupRouteRevision(setupInfo({ providers: [existing] }), create)).toBe(revision);
+  expect(setupRouteRevision(setupInfo({ providers: [existing, { ...existing, id: 'gateway' }] }), create)).toBeNull();
+});
+
+it('summarizes known limits, retained settings and unknown key state without guessing at a saved route', () => {
+  const existing = customOllama();
+  const id = existing.models[0].id;
+  const custom = { id: existing.id, baseUrl: 'https://proxy.test/v1', apiKey: null, modelIds: [id] };
+  expect(customSetupSummary(custom)).toEqual({
+    model: id + ' · ' + (128000).toLocaleString() + ' context · Custom',
+    key: 'No key needed',
+  });
+  expect(customSetupSummary(custom, existing)).toEqual({
+    model: id + ' · Saved or default context · Custom', key: 'Saved key setting',
+  });
+  expect(customSetupSummary(custom, { ...existing, key_source: 'missing' }).key).toBe('No key entered');
+  expect(customSetupSummary(custom, { ...existing, key_source: 'environment' }).key).toBe('Environment key');
+  const manual = { ...custom, contextWindow: 4096, apiKey: 'fixture',
+    modelSettings: [{ id, tools: false, maxInput: 8192 }] };
+  expect(customSetupSummary(manual, existing)).toEqual({
+    model: id + ' · ' + (4096).toLocaleString() + ' context · Up to ' + (4096).toLocaleString() + ' input · Chat only',
+    key: 'Key ready to save',
+  });
+  expect(customSetupSummary({ ...manual, modelSettings: [{ id, contextWindow: 8192, tools: true }] }, existing)
+    .model).toBe(id + ' · ' + (8192).toLocaleString() + ' context · Tools enabled');
+});
+
+describe('review of an existing gateway', () => {
+  const provider = customOllama({ route_revision: 'a'.repeat(64) });
+  const [first, second] = provider.models;
+  const aliased = { ...provider, models: [
+    { ...first, id: 'gateway/shared', remote_id: 'shared' }, { ...second, id: 'private-model' },
+  ] };
+
+  it('adds only missing wire names while preserving submitted order, explicit wire IDs and limits', () => {
+    const saved = missingGatewayModels(aliased, ['new', 'gateway/shared']);
+    expect(saved?.next).toEqual(['new', 'shared', 'private-model']);
+    expect(saved?.missing).toEqual(aliased.models);
+    expect(saved?.issue).toBeNull();
+    expect(missingGatewayModels(aliased, ['new', 'shared', 'private-model'])).toBeNull();
+    expect(missingGatewayModels({ ...aliased, env_only: true }, [])).toBeNull();
+    expect(missingGatewayModels({ ...aliased, custom: false }, [])).toBeNull();
+    const overlapping = { ...aliased, models: [aliased.models[0], { ...second, id: 'gateway/shared' + '/2',
+      remote_id: 'gateway/shared' }] };
+    expect(missingGatewayModels(overlapping, ['gateway/shared'])?.next).toEqual(['gateway/shared', 'shared']);
+    const full = Array.from({ length: 63 }, (_, index) => 'model-' + index);
+    expect(missingGatewayModels(aliased, full)?.issue).toContain('64-model limit');
+    for (const id of ['bad,name', 'bad\nname', '漢'.repeat(67)]) {
+      expect(missingGatewayModels({ ...provider, models: [{ ...first, id }] }, [])?.issue).toContain('cannot be added');
+    }
+  });
+
+  it('accepts only matching typed replacement decisions for unique saved local model IDs', () => {
+    const change = { type: 'gateway_replacement', provider: provider.id, endpointChanged: false,
+      removedIds: ['private-model'], remappedIds: ['gateway/shared'], review: 'f'.repeat(64) };
+    expect(gatewayReplacement(change, aliased)).toEqual(change);
+    expect(gatewayReplacement({ ...change, irrelevant: 'do not retain' }, aliased)).toEqual(change);
+    expect(gatewayReplacement(change, { ...aliased, models: [...aliased.models, aliased.models[0]] })).toBeNull();
+    expect(gatewayReplacement(change, { ...aliased, route_revision: undefined })).toBeNull();
+    expect(gatewayReplacement(change, { ...aliased, env_only: true })).toBeNull();
+    for (const bad of [
+      { type: 'unknown' }, { provider: 'foreign' }, { endpointChanged: 'true' },
+      { removedIds: ['shared'] }, { removedIds: ['gateway/shared'] }, { remappedIds: null },
+      { removedIds: [], remappedIds: [] }, { removedIds: ['private-model', 'private-model'] },
+      { review: 'bad' }, { review: provider.route_revision }, { review: 'A'.repeat(64) },
+    ]) {
+      expect(gatewayReplacement({ ...change, ...bad }, aliased)).toBeNull();
+    }
+    expect(gatewayReplacement(JSON.stringify(change), aliased)).toBeNull();
   });
 });

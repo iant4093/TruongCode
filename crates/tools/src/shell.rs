@@ -10,7 +10,17 @@ use std::path::{Path, PathBuf};
 #[path = "shell/windows.rs"]
 mod windows;
 #[cfg(windows)]
+pub(crate) use windows::installed_wsl_launcher;
+#[cfg(windows)]
 use windows::Interpreter;
+
+/// Locate the Git for Windows console shell in a trusted install root.
+/// Do not use the separate mintty launcher or a PATH-selected bash.exe.
+#[cfg(windows)]
+pub(crate) fn installed_git_bash() -> Option<PathBuf> {
+    let git = Interpreter::GitBash;
+    git.program().ok().filter(|path| git.installed(path))
+}
 
 /// The only Windows execution alias accepted for a reviewed terminal.
 /// The interpreter validates the exact known folder and reparse tag.

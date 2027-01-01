@@ -123,6 +123,13 @@ impl Interpreter {
     }
 }
 
+/// Select the Windows system launcher only. Discovery never runs a
+/// distribution, lists accounts or triggers first-run installation.
+pub(crate) fn installed_wsl_launcher() -> Option<PathBuf> {
+    let launcher = system_directory()?.join("wsl.exe");
+    regular(&launcher).then_some(launcher)
+}
+
 fn system_directory() -> Option<PathBuf> {
     let mut buffer = [0; MAX_PATH as usize];
     // SAFETY: buffer holds the declared number of writable wide characters.

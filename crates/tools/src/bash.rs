@@ -41,10 +41,10 @@ mod supervision;
 
 use supervision::{Capture, Foreground, Process};
 
-#[cfg(windows)]
-pub(crate) use shell::trusted_pwsh_alias;
 use shell::Shell;
 pub(crate) use shell::ShellCommand;
+#[cfg(windows)]
+pub(crate) use shell::{installed_git_bash, installed_wsl_launcher, trusted_pwsh_alias};
 use std::collections::BTreeMap;
 use std::io::Read;
 #[cfg(windows)]

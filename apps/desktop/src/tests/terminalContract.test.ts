@@ -52,3 +52,12 @@ it('allows short Unicode labels and reset while blocking controls, bidi spoofing
     expect(terminalLabel(label)).toBeNull();
   }
 });
+
+it('sends mark switches without guessing which shell the reviewed default will use', async () => {
+  vi.mocked(invoke).mockClear().mockResolvedValue(undefined);
+  const shell = { id: 'default', marks: { cmd: true, powershell: false, pwsh: true } } as const;
+  await openTerminal(80, 24, null, shell, '/project', true);
+  expect(vi.mocked(invoke).mock.calls).toEqual([
+    ['terminal_open', { cols: 80, rows: 24, cwd: null, shell, expectedWorkspace: '/project', deferOutput: true }],
+  ]);
+});

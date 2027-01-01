@@ -493,6 +493,97 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
     return { first, second, reads, resize, resolve: () => act(async () => release()) };
   }
 
+  it('repeats tree navigation without activating a stale, composing or held key', async () => {
+    const { first, second, reads, resize } = await previewTree();
+    expect(document.activeElement).toBe(first);
+    press(first, 'ArrowDown', { repeat: true });
+    expect(document.activeElement).toBe(second);
+    press(second, 'ArrowUp', { keyCode: 229 });
+    press(first, 'Enter');
+    press(second, ' ', { repeat: true });
+    expect(document.activeElement).toBe(second);
+    await resize(1359);
+    expect(document.activeElement).toBe(tabButton('files'));
+    press(second, 'Enter');
+    await resize(1360);
+    expect(document.activeElement).toBe(tabButton('files'));
+    expect(element('.file-viewer-layer')).toBeNull();
+    expect(reads).toEqual(['src/app.tsx']);
+    act(() => second.focus());
+    press(second, 'ArrowUp', { repeat: true });
+    expect(document.activeElement).toBe(first);
+    press(first, 'ArrowDown', { repeat: true });
+    press(second, 'Enter', { altKey: true });
+    await settle();
+    expect(reads).toEqual(['src/app.tsx', 'src/main.ts']);
+    expect(document.activeElement).toBe(second);
+  });
+
+  async function filterPreviewTree() {
+    const normal = native.invoke.getMockImplementation()!;
+    let acknowledge!: () => void;
+    const searched = new Promise<void>(resolve => { acknowledge = resolve; });
+    native.invoke.mockImplementation(async (name, args) => {
+      if (name !== 'search_workspace_files') return normal(name, args);
+      acknowledge();
+      return FILES.files.slice(0, 2);
+    });
+    const field = element('.files-filter input') as HTMLInputElement;
+    act(() => {
+      field.focus();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, 'src');
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => { await searched; });
+    return field;
+  }
+
+  it('steps through filtered sources with one temporary tab and keeps the live field focused', async () => {
+    const { reads } = await previewTree();
+    const field = await filterPreviewTree();
+    press(field, 'ArrowDown');
+    press(field, 'Enter', { altKey: true });
+    await settle();
+    const current = () => element('[data-filter-path][aria-current="true"]')?.dataset.filterPath;
+    expect(current()).toBe('src/main.ts');
+    expect(document.activeElement).toBe(field);
+    const first = element('[data-filter-path="src/app.tsx"] [data-files-preview]');
+    click(first);
+    await settle();
+    expect(current()).toBe('src/app.tsx');
+    expect(element('.source-snapshot-title strong').textContent).toBe(current());
+    expect(document.activeElement).toBe(field);
+    expect(container.querySelectorAll('.dock-file-tab[data-temporary]')).toHaveLength(1);
+    expect(element('.file-viewer-layer')).toBeNull();
+    expect(reads).toEqual(['src/app.tsx', 'src/main.ts', 'src/app.tsx']);
+  });
+
+  it('retains a filtered preview and its exact active path when an older tree read finishes', async () => {
+    const { reads, resolve } = await previewTree(MIN_TREE_PREVIEW_WIDTH, true);
+    const field = await filterPreviewTree();
+    press(field, 'ArrowDown');
+    const option = element('[data-filter-path="src/main.ts"]');
+    expect(option.getAttribute('aria-selected')).toBe('true');
+    press(field, 'F10', { shiftKey: true });
+    click(document.querySelector('[data-menu-item="file-preview-source"]')!);
+    await settle();
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await resolve();
+    expect(element('#dock-files-tree').hidden).toBe(false);
+    expect(element('.files-filter input')).toBe(field);
+    expect(field.value).toBe('src');
+    expect(option.getAttribute('aria-current')).toBe('true');
+    expect(element('.source-snapshot .file-viewer-code').textContent).toContain('preview src/main.ts');
+    expect(reads).toEqual(['src/app.tsx', 'src/main.ts']);
+    expect(container.querySelectorAll('.dock-file-tab[data-temporary]')).toHaveLength(1);
+    await activate('.source-snapshot [aria-label="Show file tree"]');
+    expect(element('[data-filter-path="src/main.ts"]')).toBe(option);
+    expect(option.getAttribute('aria-selected')).toBe('true');
+    expect(option.hasAttribute('aria-current')).toBe(false);
+    expect(document.activeElement).toBe(tabButton('files'));
+    expect(listWorkspaceTree).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps one tree and file strip at the wide boundary, parks without reading and returns to the newer row', async () => {
     const { first, second, reads, resize } = await previewTree();
     expect(visiblePanels()).toEqual([panel('files')]);

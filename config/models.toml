@@ -36,6 +36,12 @@
 # each provider's first model is its default. Custom providers live in the
 # user overlay `models.toml` next to the global config, never in this file.
 
+# For a custom gateway, set this optional field on its provider entry.
+# api = { protocol = "responses", path = "/tenant/infer" }
+# The path is appended to base_url, preserving its prefix. Use "responses"
+# or "chat_completions" for openai_compat, or "messages" for anthropic.
+# Keep credentials in the configured key source, never in the path.
+
 [[providers]]
 id = "anthropic"
 kind = "anthropic"

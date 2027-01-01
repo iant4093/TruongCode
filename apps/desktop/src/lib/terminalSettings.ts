@@ -2,7 +2,7 @@
 // Settings → Preferences, the terminal panel and the preference parser.
 //
 // The shell choice is a *curated* allowlist only (`default` = `$SHELL`, plus
-// `zsh`/`bash`/`sh` on Unix and `pwsh`/`powershell`/`cmd` on Windows). The
+// `zsh`/`bash`/`sh` on Unix and `pwsh`/`powershell`/`cmd`/`gitbash`/`wsl` on Windows). The
 // backend validates the same allowlist independently — nothing here can ever
 // make the host run an arbitrary command string. Open terminals keep the shell
 // they were started with; new tabs use the current preference.
@@ -20,7 +20,31 @@ export type TerminalShellId =
   | 'sh'
   | 'pwsh'
   | 'powershell'
-  | 'cmd';
+  | 'cmd'
+  | 'gitbash'
+  | 'wsl';
+
+export type WindowsPromptMarks = Readonly<
+  Record<'pwsh' | 'powershell' | 'cmd', boolean> & Partial<Record<'gitbash' | 'wsl', boolean>>
+>;
+export type TerminalLaunchChoice = TerminalShellId | { id: TerminalShellId; marks: WindowsPromptMarks };
+
+/** Default can resolve to any curated Windows shell. Only the host knows
+ * which executable was reviewed, so never infer it from display labels. */
+export function terminalLaunchChoice(id: TerminalShellId, requested?: WindowsPromptMarks): TerminalLaunchChoice {
+  const marks = {
+    pwsh: requested?.pwsh === true,
+    powershell: requested?.powershell === true,
+    cmd: requested?.cmd === true,
+  };
+  // WSL and Git Bash require an explicit selection. A default launch never uses them.
+  if (id === 'gitbash' || id === 'wsl') {
+    return requested?.[id] === true ? { id, marks: { ...marks, [id]: true } } : id;
+  }
+  if (id === 'default') return Object.values(marks).some(Boolean) ? { id, marks } : id;
+  if (id === 'pwsh' || id === 'powershell' || id === 'cmd') return marks[id] ? { id, marks } : id;
+  return id;
+}
 
 /** Every shell id a preference may contain, in canonical display order. */
 export const TERMINAL_SHELL_IDS: readonly TerminalShellId[] = [
@@ -31,6 +55,8 @@ export const TERMINAL_SHELL_IDS: readonly TerminalShellId[] = [
   'pwsh',
   'powershell',
   'cmd',
+  'gitbash',
+  'wsl',
 ];
 
 /** `default` resolves `$SHELL` (Unix) or pwsh → powershell → cmd (Windows). */
@@ -180,7 +206,7 @@ export function terminalShellFallbackNote(
   shells: readonly TerminalShellInfo[] | null | undefined,
 ): string | null {
   if (!terminalShellUnavailable(preferred, shells)) return null;
-  return `${preferred} isn't available here — new terminals use Default.`;
+  return `${preferred === 'gitbash' ? 'Git Bash' : preferred === 'wsl' ? 'WSL' : preferred} isn't available here — new terminals use Default.`;
 }
 
 /** `default` row summary shown under the shell select. */
@@ -200,7 +226,9 @@ export function defaultShellSummary(
 export function terminalShellOptionLabel(
   shell: Pick<TerminalShellInfo, 'id' | 'label' | 'available'>,
 ): string {
-  const base = shell.id === 'default' ? shell.label || 'Default' : shell.label || shell.id;
+  const base = shell.id === 'default' ? shell.label || 'Default' :
+    shell.id === 'gitbash' ? 'Git Bash' :
+    shell.id === 'wsl' ? (shell.available ? 'WSL (default distribution)' : 'WSL') : shell.label || shell.id;
   if (shell.available || shell.id === 'default') return base;
   return `${base} (not available)`;
 }

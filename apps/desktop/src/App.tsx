@@ -19334,7 +19334,8 @@ export function App() {
 
   async function loadFileViewer(
     path: string, line?: number, changedTabs?: FileTabs,
-    { heading, endLine, column, preview, diagnosticWorkspace, search, comment, snapshotSelection }: {
+    { heading, endLine, column, preview, diagnosticWorkspace, search, comment, snapshotSelection, fromDefinition }: {
+      fromDefinition?: boolean;
       snapshotSelection?: SnapshotSelection;
       search?: string;
       heading?: string; endLine?: number; column?: number; preview?: WorkspaceFileContent; diagnosticWorkspace?: string;
@@ -19350,7 +19351,11 @@ export function App() {
     }
     const tabs = changedTabs ?? changeFileTabs(filesForBoard(cur.fileTabs, cur.board), { type: 'open', path });
     // Only a deliberate switch inside this live file strip may resume a search.
-    if (!changedTabs) fileFindMemory?.clear();
+    if (!changedTabs) {
+      if (fromDefinition && preview?.path === path && cur.fileViewerFile) {
+        fileFindMemory?.followDefinition(cur.fileViewerFile, tabs);
+      } else fileFindMemory?.clear();
+    }
     const jump = heading && !line ? {
       heading, tabs, tab: cur.preferences.activeTabId, owner: cur.composerOwner, watch: cur.fileViewerWatch.seq, file: null,
     } : undefined;
@@ -30984,6 +30989,13 @@ export function App() {
               newTabAria={shortcutAriaMap?.newTerminal}
               leader={terminalLeader}
               terminalShell={state.preferences.terminalShell}
+              terminalPromptMarks={{
+                pwsh: state.preferences.terminalPwshMarks,
+                powershell: state.preferences.terminalPowerShellMarks,
+                cmd: state.preferences.terminalCmdMarks,
+                gitbash: state.preferences.terminalGitBashMarks,
+                wsl: state.preferences.terminalWslMarks,
+              }}
               terminalFontSize={state.preferences.terminalFontSize}
               terminalFontFamily={state.preferences.terminalFontFamily}
               terminalLineHeight={state.preferences.terminalLineHeight}
@@ -31013,7 +31025,7 @@ export function App() {
               findLocations={workspaceFileLocations}
               onOpenDefinition={({ file, line, column }) => {
                 if (!currentFileLink() || editingSourceComment()) return;
-                void loadFileViewer(file.path, line, undefined, { preview: file, column });
+                void loadFileViewer(file.path, line, undefined, { preview: file, column, fromDefinition: true });
               }}
               outlineSession={board.activeSession?.parent_id === null && board.activeSession.id === board.activeSessionId
                 ? board.activeSession.id : undefined}

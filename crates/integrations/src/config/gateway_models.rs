@@ -52,6 +52,7 @@ impl Gateway {
             .filter(|p| p.id.eq_ignore_ascii_case(provider));
         let route = routes.next()?;
         if routes.next().is_some()
+            || route.api.is_some()
             || route.id != provider
             || route.kind != ProviderKind::OpenAiCompat
         {

@@ -512,6 +512,11 @@ function TerminalPreferencesCard({
             {summary}
           </p>
         )}
+        {shell === 'wsl' && loaded && !error && !fallbackNote && isWindowsPlatform() && (
+          <p className="muted settings-terminal-detail-copy">
+            Opens your default WSL distribution in this folder. Requires an installed distribution and a local drive.
+          </p>
+        )}
         {error === null && fallbackNote !== null && (
           <p
             className="muted settings-terminal-detail-copy terminal-shell-fallback"
@@ -539,6 +544,31 @@ function TerminalPreferencesCard({
             onChange={terminalCtrlVPaste => onChangePreferences({ terminalCtrlVPaste })}
             label="Paste with Ctrl+V"
           />
+        </Row>
+      )}
+      {isWindowsPlatform() && (
+        <Row title="Command marks" className="terminal-command-marks-row"
+          descriptionId="terminal-command-marks-note"
+          description="Jump between prompts in new tabs. PowerShell and Bash can also show status and duration. Leave off for shells that already send marks. Your profiles stay unchanged.">
+          <div className="terminal-command-marks" role="group" aria-label="Command marks">
+            {([
+              ['terminalPwshMarks', 'PowerShell 7'],
+              ['terminalPowerShellMarks', 'Windows PowerShell'],
+              ['terminalCmdMarks', 'Command Prompt'],
+              ['terminalGitBashMarks', 'Git Bash'],
+              ['terminalWslMarks', 'WSL (Bash)'],
+            ] as const).map(([key, label]) => (
+              <label key={key}>
+                <span>{label}</span>
+                <ToggleSwitch
+                  label={label + ' command marks'}
+                  descriptionId="terminal-command-marks-note"
+                  checked={preferences[key] === true}
+                  onChange={enabled => onChangePreferences({ [key]: enabled })}
+                />
+              </label>
+            ))}
+          </div>
         </Row>
       )}
       <Row title="Terminal font size" description={TERMINAL_FONT_SIZE_NOTE}>

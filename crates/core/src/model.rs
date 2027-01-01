@@ -19,12 +19,64 @@ pub enum ProviderKind {
     OpenAiCompat,
 }
 
+/// A custom gateway format and the path to append to its configured base.
+/// The format determines the request and response codecs independently of
+/// the URL suffix. Absent overrides preserve the adapter's native routing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "protocol",
+    content = "path",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum ProviderApi {
+    Messages(String),
+    ChatCompletions(String),
+    Responses(String),
+}
+
+impl ProviderApi {
+    /// Join a gateway path without replacing the host or discarding a base
+    /// prefix. Only path segments are configurable here. The HTTP caller
+    /// must also validate the base as an HTTP(S) URL before sending.
+    pub fn endpoint(&self, base: &str) -> Option<String> {
+        let path = match self {
+            Self::Messages(path) | Self::ChatCompletions(path) | Self::Responses(path) => path,
+        };
+        let relative = path.strip_prefix('/').unwrap_or(path);
+        if path.is_empty()
+            || path.len() > 2048
+            || base.is_empty()
+            || base.contains(['?', '#', '\\'])
+            || base.chars().any(|c| c.is_control() || c.is_whitespace())
+            || relative.starts_with('/')
+            || relative.contains("//")
+            || relative
+                .split('/')
+                .any(|segment| matches!(segment, "." | ".."))
+            || !relative.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'_' | b'~' | b':')
+            })
+        {
+            return None;
+        }
+        let base = base.trim_end_matches('/');
+        if relative.is_empty() {
+            return Some(base.to_owned());
+        }
+        Some(format!("{base}/{relative}"))
+    }
+}
+
 /// One `[[providers]]` entry from `config/models.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderSpec {
     pub id: String,
     pub kind: ProviderKind,
     pub base_url: String,
+    /// Optional custom inference route. This never changes the discovery URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<ProviderApi>,
     pub api_key_env: String,
     /// Only use this route's environment binding and its known aliases.
     /// Never fall back to saved profiles or the keychain when absent.

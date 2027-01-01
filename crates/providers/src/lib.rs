@@ -7,6 +7,7 @@
 //! * `openai_compat` — T1.A2, `OpenAiCompatProvider`
 
 pub mod anthropic;
+mod api_path;
 mod context_window;
 mod fast;
 pub mod openai_compat;

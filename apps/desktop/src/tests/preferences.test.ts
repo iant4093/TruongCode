@@ -264,6 +264,11 @@ describe('UI preference defaults', () => {
   uiFont: 'system',
   codeFont: 'system',
   terminalShell: 'default',
+  terminalPwshMarks: false,
+  terminalPowerShellMarks: false,
+  terminalCmdMarks: false,
+  terminalGitBashMarks: false,
+  terminalWslMarks: false,
   terminalFontSize: 13,
   terminalFontFamily: 'system',
   terminalLineHeight: 1.2,
@@ -404,7 +409,7 @@ describe('preference validation', () => {
     expect(parsePreferences({}).terminalFontSize).toBe(13);
     // Every curated id round-trips (Unix + Windows names stored cross-platform;
     // the host/list fallback decides whether it is usable on this machine).
-    for (const shell of ['default', 'zsh', 'bash', 'sh', 'pwsh', 'powershell', 'cmd'] as const) {
+    for (const shell of ['default', 'zsh', 'bash', 'sh', 'pwsh', 'powershell', 'cmd', 'gitbash', 'wsl'] as const) {
       expect(parsePreferences({ terminalShell: shell }).terminalShell).toBe(shell);
     }
     // Unknown / non-string shells fall back to Default, never arbitrary input.

@@ -23,10 +23,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use opencode_core::mode::AgentMode;
-use opencode_core::model::{ModelCatalog, ModelSpec, ProviderKind, ProviderSpec};
+use opencode_core::model::{ModelCatalog, ModelSpec, ProviderApi, ProviderKind, ProviderSpec};
 use opencode_core::provider::ReasoningEffort;
 use opencode_integrations::config::{
-    catalog_for, load_config, load_model_catalog, merge_model_catalogs, provider_auth_env_aliases,
+    catalog_for, catalog_from_source, load_config, load_model_catalog, provider_auth_env_aliases,
     AuthStore, ConfigError, ConfigPaths,
 };
 use opencode_tui::{runtime::canonicalize_workspace, tui::commit_preference_change};
@@ -87,6 +87,9 @@ pub enum KeySource {
 /// One model of a provider, as offered by the onboarding model picker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetupModel {
+    /// Actual wire name for a custom alias. Omitted for literal and bundled models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_id: Option<String>,
     /// Stable catalog model id sent back to `complete_setup`.
     pub id: String,
     /// Friendly label derived from the catalog id (`claude-sonnet-4-5` →
@@ -116,6 +119,8 @@ pub struct SetupModel {
 /// One provider choice shown on the onboarding screen.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetupProvider {
+    /// Opaque binding to the destination and model declarations shown.
+    pub route_revision: String,
     /// Stable catalog provider id (`anthropic`, `openai`, ...).
     pub id: String,
     /// Friendly name (`Anthropic (Claude)`, `OpenAI (GPT)`).
@@ -522,6 +527,71 @@ pub(crate) fn setup_config_error(error: ConfigError) -> String {
     format!("Could not read your current configuration: {detail}. Correct the file and try again.")
 }
 
+pub(crate) const SETUP_ROUTE_CHANGED: &str =
+    "The provider or model changed. Refresh setup and try again.";
+
+fn setup_models(catalog: &ModelCatalog) -> HashMap<&str, Vec<&ModelSpec>> {
+    // A model selection persists its exact ID. Resolve duplicates before
+    // grouping by provider or suppressing retired rows. A later declaration
+    // must not offer a choice the host will resolve to a different endpoint.
+    let mut ids = HashSet::new();
+    let mut grouped: HashMap<&str, Vec<&ModelSpec>> = HashMap::new();
+    for model in &catalog.models {
+        if ids.insert(model.id.as_str()) {
+            grouped
+                .entry(model.provider.as_str())
+                .or_default()
+                .push(model);
+        }
+    }
+    grouped
+}
+
+// Bind only catalog declarations, never a key, profile or environment
+// value. A per-process nonce keeps private paths out of portable digests.
+fn setup_route_revision(provider: &ProviderSpec, models: &[&ModelSpec]) -> Result<String, String> {
+    setup_binding(&(provider, models))
+}
+
+fn setup_binding(value: &impl Serialize) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::sync::OnceLock;
+    static NONCE: OnceLock<uuid::Uuid> = OnceLock::new();
+    let mut digest = Sha256::new();
+    digest.update(NONCE.get_or_init(uuid::Uuid::new_v4).as_bytes());
+    digest.update(serde_json::to_vec(value).map_err(|_| SETUP_ROUTE_CHANGED)?);
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+pub(crate) fn verify_setup_route(
+    catalog: &ModelCatalog,
+    id: &str,
+    custom: bool,
+    revision: &str,
+) -> Result<(), String> {
+    let mut matches = catalog
+        .providers
+        .iter()
+        .filter(|p| p.id.eq_ignore_ascii_case(id));
+    let Some(provider) = matches.next() else {
+        // The custom form can create a provider only while the reviewed
+        // absence is still true. Missing revisions never imply a new ID.
+        return if custom && revision == "new" {
+            Ok(())
+        } else {
+            Err(SETUP_ROUTE_CHANGED.to_owned())
+        };
+    };
+    if provider.id != id || matches.next().is_some() {
+        return Err(SETUP_ROUTE_CHANGED.to_owned());
+    }
+    let models = setup_models(catalog).remove(id).unwrap_or_default();
+    if setup_route_revision(provider, &models)? != revision {
+        return Err(SETUP_ROUTE_CHANGED.to_owned());
+    }
+    Ok(())
+}
+
 /// Build the complete onboarding description for `paths` and `workspace_path`.
 ///
 /// Provider/model lists come from the loaded catalog; the configured model and
@@ -546,19 +616,7 @@ where
 
     let bundled = load_model_catalog(None)
         .map_err(|error| format!("Could not load the bundled model catalog: {error}"))?;
-    // A model selection persists its exact ID. Resolve duplicates before
-    // grouping by provider or suppressing retired rows. A later declaration
-    // must not offer a choice the host will resolve to a different endpoint.
-    let mut ids = HashSet::new();
-    let mut grouped: HashMap<&str, Vec<&ModelSpec>> = HashMap::new();
-    for model in &catalog.models {
-        if ids.insert(model.id.as_str()) {
-            grouped
-                .entry(model.provider.as_str())
-                .or_default()
-                .push(model);
-        }
-    }
+    let mut grouped = setup_models(&catalog);
     let mut provider_ids = HashSet::new();
     let mut bindings = HashMap::new();
     let mut ambiguous = HashSet::new();
@@ -597,9 +655,9 @@ where
         } else {
             provider_presentation(&provider.id)
         };
-        let models: Vec<SetupModel> = grouped
-            .remove(provider.id.as_str())
-            .unwrap_or_default()
+        let declarations = grouped.remove(provider.id.as_str()).unwrap_or_default();
+        let route_revision = setup_route_revision(provider, &declarations)?;
+        let models: Vec<SetupModel> = declarations
             .into_iter()
             .map(|model| {
                 // Unknown and plan-based routes may also have zero placeholders.
@@ -607,6 +665,11 @@ where
                     && model.output_cost_per_mtok == 0.0
                     && opencode_integrations::config::model_pricing_known(&catalog, model);
                 SetupModel {
+                    remote_id: provider
+                        .model_aliases
+                        .get(&model.id)
+                        .filter(|wire| custom && !provider.env_only && *wire != &model.id)
+                        .cloned(),
                     id: model.id.clone(),
                     label: setup_model_label(model, &bundled, free),
                     retired_replacement: model.retired_replacement.clone(),
@@ -632,6 +695,7 @@ where
             .map(|model| model.id.clone())
             .unwrap_or_default();
         providers.push(SetupProvider {
+            route_revision,
             id: provider.id.clone(),
             label: presentation.label,
             description: presentation.description,
@@ -979,6 +1043,10 @@ pub struct CustomProviderInput {
     pub id: String,
     /// OpenAI-compatible base URL (`http://` / `https://`, localhost allowed).
     pub base_url: String,
+    /// Explicit OpenAI-compatible inference route. Omit to keep an existing
+    /// route, or use the adapter default for a new provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<ProviderApi>,
     /// Optional API key; when blank a local placeholder is stored so keyless
     /// local servers (Ollama/LM Studio) work through the normal auth path.
     #[serde(default)]
@@ -992,6 +1060,9 @@ pub struct CustomProviderInput {
     /// validated independently from the provider's discovery response.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub model_settings: Vec<CustomModelSettings>,
+    /// Consent from the exact reviewed replacement. Never persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_replace: Option<String>,
 }
 
 /// Validated custom provider ready to write into the user catalog.
@@ -1009,6 +1080,121 @@ pub struct PreparedCustomProvider {
     pub serialized: String,
     /// Bundled catalog + the updated user overlay (includes the new provider).
     pub catalog: ModelCatalog,
+}
+
+/// A normal setup error stays a string over IPC. A gateway replacement is
+/// a read-only request for explicit review, with no saved address or key.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum SetupFailure {
+    Message(String),
+    Replacement(Box<GatewayReplacement>),
+}
+
+impl From<String> for SetupFailure {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+
+impl From<&str> for SetupFailure {
+    fn from(message: &str) -> Self {
+        Self::Message(message.to_owned())
+    }
+}
+
+impl SetupFailure {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::Message(message) => message,
+            Self::Replacement(_) => "Review the saved provider before replacing it.".to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayReplacement {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    provider: String,
+    endpoint_changed: bool,
+    removed_ids: Vec<String>,
+    remapped_ids: Vec<String>,
+    review: String,
+}
+
+fn wire_name<'a>(provider: &'a ProviderSpec, local: &'a str) -> &'a str {
+    provider
+        .model_aliases
+        .get(local)
+        .map_or(local, String::as_str)
+}
+
+impl PreparedCustomProvider {
+    /// Compare local chat identities and their actual upstream names. An
+    /// alias with the same local spelling can still reach a different model.
+    pub(crate) fn review_replacement(
+        &self,
+        prior: &ModelCatalog,
+        revision: &str,
+        selected_model: &str,
+        confirmation: Option<&str>,
+    ) -> Result<(), SetupFailure> {
+        verify_setup_route(prior, &self.id, true, revision)?;
+        let unchanged = || {
+            if confirmation.is_some() {
+                Err(SetupFailure::from(SETUP_ROUTE_CHANGED))
+            } else {
+                Ok(())
+            }
+        };
+        let Some(before) = prior.provider(&self.id) else {
+            return unchanged();
+        };
+        let after = self.catalog.provider(&self.id).ok_or(SETUP_ROUTE_CHANGED)?;
+        let declarations = setup_models(&self.catalog)
+            .remove(self.id.as_str())
+            .unwrap_or_default();
+        let ids: HashSet<_> = declarations.iter().map(|model| model.id.as_str()).collect();
+        let mut removed_ids = Vec::new();
+        let mut remapped_ids = Vec::new();
+        for model in setup_models(prior)
+            .remove(self.id.as_str())
+            .unwrap_or_default()
+        {
+            if !ids.contains(model.id.as_str()) {
+                removed_ids.push(model.id.clone());
+            } else if wire_name(before, &model.id) != wire_name(after, &model.id) {
+                remapped_ids.push(model.id.clone());
+            }
+        }
+        if !self.new_endpoint && removed_ids.is_empty() && remapped_ids.is_empty() {
+            return unchanged();
+        }
+
+        // Bind consent to the exact before/after declarations, selected
+        // model and submitted wire order. Never hash a credential or profile.
+        let review = setup_binding(&(
+            "gateway_replacement",
+            revision,
+            after,
+            &declarations,
+            &self.model_ids,
+            selected_model,
+        ))?;
+        if confirmation == Some(review.as_str()) {
+            return Ok(());
+        }
+        Err(SetupFailure::Replacement(Box::new(GatewayReplacement {
+            kind: "gateway_replacement",
+            provider: self.id.clone(),
+            endpoint_changed: self.new_endpoint,
+            removed_ids,
+            remapped_ids,
+            review,
+        })))
+    }
 }
 
 fn validate_custom_id(raw: &str, bundled: &ModelCatalog) -> Result<String, String> {
@@ -1045,6 +1231,20 @@ fn validate_custom_base_url(raw: &str) -> Result<String, String> {
     opencode_integrations::config::discovery::parse_gateway_base(base)
         .map_err(|_| "Enter an http:// or https:// base URL with a valid host. Leave out credentials, query parameters and fragments.".to_owned())?;
     Ok(base.trim_end_matches('/').to_owned())
+}
+
+fn validate_custom_api(api: &ProviderApi, base_url: &str) -> Result<(), String> {
+    if !matches!(
+        api,
+        ProviderApi::Responses(_) | ProviderApi::ChatCompletions(_)
+    ) || api.endpoint(base_url).is_none()
+    {
+        return Err(
+            "Choose Chat Completions or Responses and a valid request path on this provider."
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
 fn validate_custom_model_ids(raw: &[String]) -> Result<Vec<String>, String> {
@@ -1095,12 +1295,35 @@ pub fn prepare_custom_provider(
     bundled: &ModelCatalog,
     input: &CustomProviderInput,
 ) -> Result<PreparedCustomProvider, String> {
+    let source = read_custom_catalog(paths)?;
+    prepare_custom_provider_from_source(paths, bundled, input, source.as_deref())
+}
+
+pub(crate) fn read_custom_catalog(paths: &ConfigPaths) -> Result<Option<String>, String> {
     if paths.model_catalog.is_some() {
         return Err(
             "Custom providers cannot be saved while OPENCODE_RS_MODELS overrides the model catalog. Unset it and retry."
                 .to_owned(),
         );
     }
+    let path = paths.user_model_catalog();
+    match fs::read_to_string(&path) {
+        Ok(source) => Ok(Some(source)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!(
+            "Could not read your user model catalog at `{}`. {error}",
+            path.display()
+        )),
+    }
+}
+
+// Parse and edit the very bytes used for review and the compare-and-save.
+pub(crate) fn prepare_custom_provider_from_source(
+    paths: &ConfigPaths,
+    bundled: &ModelCatalog,
+    input: &CustomProviderInput,
+    source: Option<&str>,
+) -> Result<PreparedCustomProvider, String> {
     let id = validate_custom_id(&input.id, bundled)?;
     let base_url = validate_custom_base_url(&input.base_url)?;
     let model_ids = validate_custom_model_ids(&input.model_ids)?;
@@ -1109,23 +1332,14 @@ pub fn prepare_custom_provider(
         "{}_API_KEY",
         id.to_ascii_uppercase().replace(['-', '.'], "_")
     );
-    // Read the existing user overlay (if any) without creating it; preserve
-    // every unrelated custom provider/model and replace only this provider id.
-    let user_path = paths.user_model_catalog();
-    let mut user = match fs::read_to_string(&user_path) {
-        Ok(source) => toml::from_str::<ModelCatalog>(&source).map_err(|_| {
+    let mut user = match source {
+        Some(text) => toml::from_str::<ModelCatalog>(text).map_err(|_| {
             format!(
                 "Your existing user model catalog at `{}` could not be read. Check the TOML and field types, then retry.",
-                user_path.display()
+                paths.user_model_catalog().display()
             )
         })?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => ModelCatalog::default(),
-        Err(error) => {
-            return Err(format!(
-                "Could not read your user model catalog at `{}`: {error}",
-                user_path.display()
-            ))
-        }
+        None => ModelCatalog::default(),
     };
     // The setup form creates a route with local credentials. Rebuilding an
     // environment-only route here would silently re-enable saved profiles.
@@ -1139,9 +1353,38 @@ pub fn prepare_custom_provider(
                 .to_owned(),
         );
     }
+    // The effective overlay uses the last declaration for an ID. Never
+    // take an API path or credential binding from an ambiguous earlier row.
+    let mut matching = user
+        .providers
+        .iter()
+        .filter(|p| p.id.eq_ignore_ascii_case(&id));
+    let previous = matching.next();
+    if matching.next().is_some() || previous.is_some_and(|p| p.id != id) {
+        return Err(
+            "This provider ID is ambiguous in your model catalog. Choose a different provider ID."
+                .to_owned(),
+        );
+    }
+    let same_binding = previous.is_some_and(|p| {
+        p.kind == ProviderKind::OpenAiCompat
+            && p.api_key_env == api_key_env
+            && p.base_url.trim_end_matches('/') == base_url
+    });
+    // A model-only edit must not switch a custom path back to an adapter
+    // default, or silently carry it across a change of destination.
+    let saved_api = previous.and_then(|p| p.api.as_ref());
+    if saved_api.is_some() && input.api.is_none() && !same_binding {
+        return Err("This provider has a custom API route. Choose a different provider ID for a new address or key setting.".to_owned());
+    }
+    let api = input.api.as_ref().or(saved_api);
+    if let Some(api) = api {
+        validate_custom_api(api, &base_url)?;
+    }
     let (model_aliases, catalog_ids) =
         gateway::resolve_ids(bundled, &user, &id, &api_key_env, &model_ids)?;
     let spec = ProviderSpec {
+        api: api.cloned(),
         model_aliases,
         env_only: false,
         id: id.clone(),
@@ -1149,42 +1392,25 @@ pub fn prepare_custom_provider(
         base_url: base_url.clone(),
         api_key_env: api_key_env.clone(),
     };
-    let mut specs = model_settings::build_specs(
-        &id,
+    // Path and codec are both part of the endpoint. Even a path that
+    // resembles a built-in default requires a fresh credential binding.
+    let new_endpoint = !same_binding || saved_api != api;
+    let specs = model_settings::build_specs(
+        &spec,
         &model_ids,
         catalog_ids,
-        context_window,
+        input.context_window,
         &input.model_settings,
+        previous.filter(|_| !new_endpoint).map(|p| (p, &user)),
     )?;
-
-    let new_endpoint = user.provider(&id).is_none_or(|previous| {
-        previous.kind != spec.kind
-            || previous.api_key_env != spec.api_key_env
-            || previous.base_url.trim_end_matches('/') != base_url
-    });
-    // Discovery can narrow an existing prompt cap, but must never
-    // silently raise it. Match the endpoint, local ID and wire name so
-    // that unrelated routes never inherit one another's declarations.
-    if let Some(previous) = user.provider(&id).filter(|_| !new_endpoint) {
-        for model in &mut specs {
-            if previous.model_aliases.get(&model.id) == spec.model_aliases.get(&model.id) {
-                if let Some(limit) = user
-                    .model(&model.id)
-                    .filter(|old| old.provider == id)
-                    .and_then(|old| old.max_input)
-                {
-                    model.max_input = Some(model.max_input.map_or(limit, |new| limit.min(new)));
-                }
-            }
-        }
-    }
     user.providers.retain(|provider| provider.id != id);
     user.providers.push(spec);
     user.models.retain(|model| model.provider != id);
     user.models.extend(specs);
     let serialized = toml::to_string_pretty(&user)
         .map_err(|error| format!("Could not serialize your user model catalog: {error}"))?;
-    let catalog = merge_model_catalogs(bundled, &user);
+    // Use the same effective media and reasoning policy as the reload.
+    let catalog = catalog_from_source(paths, Some(&serialized)).map_err(setup_config_error)?;
     Ok(PreparedCustomProvider {
         new_endpoint,
         id,
@@ -1443,6 +1669,11 @@ max_output = 1024
                 .find(|m| m.id == id)
                 .unwrap();
             assert!(!entry.free);
+            assert_eq!(
+                entry.remote_id.as_deref(),
+                id.starts_with("proxy/")
+                    .then_some("google/gemma-4-31b-it:free")
+            );
             assert_eq!(entry.label, title);
         }
     }
@@ -2219,11 +2450,158 @@ max_output = 2048
         CustomProviderInput {
             id: id.to_owned(),
             base_url: base_url.to_owned(),
+            api: None,
             api_key: None,
             model_ids: model_ids.iter().map(|id| (*id).to_owned()).collect(),
             context_window: None,
             model_settings: Vec::new(),
+            confirm_replace: None,
         }
+    }
+
+    #[test]
+    fn gateway_replacement_requires_the_exact_prior_and_proposed_routes_before_removal() {
+        let (_root, _workspace, paths) = workspace_fixture();
+        let bundled = load_model_catalog(None).unwrap();
+        let base = "https://private.example.invalid/private-route";
+        let mut draft = custom_input("lab", base, &["one", "two", "old"]);
+        draft.api = Some(ProviderApi::Responses("hidden/infer".into()));
+        let first = prepare_custom_provider(&paths, &bundled, &draft).unwrap();
+        first
+            .review_replacement(&bundled, "new", "one", None)
+            .unwrap();
+        let old = &first.catalog;
+        let revision = setup_route_revision(
+            old.provider("lab").unwrap(),
+            &setup_models(old).remove("lab").unwrap(),
+        )
+        .unwrap();
+        let propose = |input: &CustomProviderInput| {
+            prepare_custom_provider_from_source(&paths, &bundled, input, Some(&first.serialized))
+                .unwrap()
+        };
+        draft.api = None;
+        let complete = propose(&draft);
+        complete
+            .review_replacement(old, &revision, "one", None)
+            .unwrap();
+        draft.model_ids.pop();
+        draft.api_key = Some("staged-value".to_owned());
+        let less = propose(&draft);
+        let rejected = less
+            .review_replacement(old, &revision, "one", None)
+            .unwrap_err();
+        let text = serde_json::to_string(&rejected).unwrap();
+        assert!(!text.contains("private"));
+        assert!(!text.contains("hidden"));
+        assert!(!text.contains("staged-value"));
+        let SetupFailure::Replacement(details) = rejected else {
+            panic!("expected a typed replacement review");
+        };
+        assert_eq!(details.removed_ids, ["old"]);
+        assert!(details.remapped_ids.is_empty());
+        assert!(!details.endpoint_changed);
+        let accepted = Some(details.review.as_str());
+        less.review_replacement(old, &revision, "one", accepted)
+            .unwrap();
+        assert!(less
+            .review_replacement(old, &revision, "two", accepted)
+            .is_err());
+        assert!(less
+            .review_replacement(old, "new", "one", accepted)
+            .is_err());
+        assert!(complete
+            .review_replacement(old, &revision, "one", accepted)
+            .is_err());
+        let mut prior_changed = old.clone();
+        prior_changed
+            .models
+            .iter_mut()
+            .find(|m| m.id == "old")
+            .unwrap()
+            .max_output = 123;
+        let changed_revision = setup_route_revision(
+            prior_changed.provider("lab").unwrap(),
+            &setup_models(&prior_changed).remove("lab").unwrap(),
+        )
+        .unwrap();
+        assert!(less
+            .review_replacement(&prior_changed, &changed_revision, "one", accepted)
+            .is_err());
+        for change in ["model", "order", "limit", "api", "base"] {
+            let mut edited = draft.clone();
+            match change {
+                "model" => edited.model_ids[1] = "another".to_owned(),
+                "order" => edited.model_ids.reverse(),
+                "limit" => edited.context_window = Some(4096),
+                "api" => edited.api = Some(ProviderApi::Responses("hidden/moved".into())),
+                _ => {
+                    edited.base_url = "https://second.example.invalid/v1".to_owned();
+                    edited.api = Some(ProviderApi::Responses("hidden/infer".into()));
+                }
+            }
+            assert!(
+                propose(&edited)
+                    .review_replacement(old, &revision, "one", accepted)
+                    .is_err(),
+                "{change}"
+            );
+        }
+        assert!(!paths.user_model_catalog().exists());
+    }
+
+    #[test]
+    fn gateway_replacement_detects_destination_and_wire_changes_even_with_all_local_ids() {
+        let (_root, _workspace, paths) = workspace_fixture();
+        let bundled = load_model_catalog(None).unwrap();
+        let mut input = custom_input("lab", "https://first.example.invalid/v1", &["custom-first"]);
+        let first = prepare_custom_provider(&paths, &bundled, &input).unwrap();
+        let old = &first.catalog;
+        let revision = setup_route_revision(
+            old.provider("lab").unwrap(),
+            &setup_models(old).remove("lab").unwrap(),
+        )
+        .unwrap();
+        input.api = Some(ProviderApi::ChatCompletions("new/path".into()));
+        let moved =
+            prepare_custom_provider_from_source(&paths, &bundled, &input, Some(&first.serialized))
+                .unwrap();
+        let Err(SetupFailure::Replacement(change)) =
+            moved.review_replacement(old, &revision, "custom-first", None)
+        else {
+            panic!("a new route requires review");
+        };
+        assert!(change.endpoint_changed);
+        assert!(change.removed_ids.is_empty() && change.remapped_ids.is_empty());
+        moved
+            .review_replacement(old, &revision, "custom-first", Some(&change.review))
+            .unwrap();
+
+        let mut previous_alias = old.clone();
+        previous_alias
+            .providers
+            .iter_mut()
+            .find(|p| p.id == "lab")
+            .unwrap()
+            .model_aliases
+            .insert("custom-first".into(), "former-wire".into());
+        let alias_revision = setup_route_revision(
+            previous_alias.provider("lab").unwrap(),
+            &setup_models(&previous_alias).remove("lab").unwrap(),
+        )
+        .unwrap();
+        input.api = None;
+        let literal =
+            prepare_custom_provider_from_source(&paths, &bundled, &input, Some(&first.serialized))
+                .unwrap();
+        let Err(SetupFailure::Replacement(alias)) =
+            literal.review_replacement(&previous_alias, &alias_revision, "custom-first", None)
+        else {
+            panic!("a new upstream for the same local ID requires review");
+        };
+        assert_eq!(alias.remapped_ids, ["custom-first"]);
+        assert!(alias.removed_ids.is_empty() && !alias.endpoint_changed);
+        assert_ne!(alias.review, change.review);
     }
 
     #[test]
@@ -2256,6 +2634,262 @@ max_output = 2048
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn setup_route_revisions_bind_exact_catalog_declarations_and_absence() {
+        let (_root, _workspace, paths) = workspace_fixture();
+        let bundled = load_model_catalog(None).unwrap();
+        let mut input = custom_input("lab", "https://gateway.example.invalid/v1", &["m"]);
+        input.api = Some(ProviderApi::Responses("private/infer".into()));
+        let prepared = prepare_custom_provider(&paths, &bundled, &input).unwrap();
+        let catalog = &prepared.catalog;
+        let provider = catalog.provider("lab").unwrap();
+        let models = setup_models(catalog).remove("lab").unwrap();
+        let revision = setup_route_revision(provider, &models).unwrap();
+        assert_eq!(revision.len(), 64);
+        assert!(revision
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert_eq!(setup_route_revision(provider, &models).unwrap(), revision);
+        for custom in [false, true] {
+            verify_setup_route(catalog, "lab", custom, &revision).unwrap();
+            for stale in ["", "new", "other", &revision[..63]] {
+                assert!(verify_setup_route(catalog, "lab", custom, stale).is_err());
+            }
+            assert!(verify_setup_route(&bundled, "lab", custom, &revision).is_err());
+            assert!(verify_setup_route(catalog, "LAB", custom, &revision).is_err());
+        }
+        verify_setup_route(&bundled, "lab", true, "new").unwrap();
+        assert!(verify_setup_route(&bundled, "lab", false, "new").is_err());
+        assert!(verify_setup_route(catalog, "LAB", true, "new").is_err());
+        for change in [
+            "base",
+            "path",
+            "protocol",
+            "env",
+            "policy",
+            "alias",
+            "model",
+            "duplicate",
+        ] {
+            let mut next = catalog.clone();
+            let row = next.providers.iter_mut().find(|p| p.id == "lab").unwrap();
+            match change {
+                "base" => row.base_url.push_str("/private"),
+                "path" => row.api = Some(ProviderApi::Responses("private/moved".into())),
+                "protocol" => row.api = Some(ProviderApi::ChatCompletions("private/infer".into())),
+                "env" => row.api_key_env = "PRIVATE_KEY".into(),
+                "policy" => row.env_only = true,
+                "alias" => {
+                    row.model_aliases.insert("m".into(), "private".into());
+                }
+                "model" => {
+                    next.models
+                        .iter_mut()
+                        .find(|m| m.id == "m")
+                        .unwrap()
+                        .supports_tools = Some(false);
+                }
+                _ => next.providers.push(provider.clone()),
+            }
+            assert_eq!(
+                verify_setup_route(&next, "lab", true, &revision).unwrap_err(),
+                SETUP_ROUTE_CHANGED,
+                "{change}"
+            );
+        }
+        let mut other = catalog.clone();
+        other.providers[0].base_url.push_str("/different");
+        verify_setup_route(&other, "lab", false, &revision).unwrap();
+    }
+
+    #[test]
+    fn custom_setup_prepares_only_from_the_reviewed_catalog_bytes() {
+        let (_root, _workspace, paths) = workspace_fixture();
+        let bundled = load_model_catalog(None).unwrap();
+        let mut input = custom_input("lab", "https://gateway.example.invalid/v1", &["m"]);
+        let before = read_custom_catalog(&paths).unwrap();
+        assert_eq!(before, None);
+        input.api = Some(ProviderApi::Responses("private/infer".into()));
+        let concurrent = prepare_custom_provider(&paths, &bundled, &input).unwrap();
+        fs::create_dir_all(&paths.global_config_dir).unwrap();
+        fs::write(paths.user_model_catalog(), &concurrent.serialized).unwrap();
+        input.api = None;
+        let prepared =
+            prepare_custom_provider_from_source(&paths, &bundled, &input, before.as_deref())
+                .unwrap();
+        assert_eq!(prepared.catalog.provider("lab").unwrap().api, None);
+        assert!(prepared.new_endpoint);
+        assert!(verify_setup_route(&catalog_for(&paths).unwrap(), "lab", true, "new").is_err());
+        assert_eq!(
+            read_custom_catalog(&paths).unwrap(),
+            Some(concurrent.serialized)
+        );
+    }
+
+    #[test]
+    fn model_only_gateway_edits_round_trip_saved_api_and_aliases() {
+        let (_root, _workspace, paths) = workspace_fixture();
+        fs::create_dir_all(&paths.global_config_dir).unwrap();
+        let bundled = load_model_catalog(None).unwrap();
+        let base = "https://gateway.example.invalid/v1/";
+        let remote = "gpt-5.4-mini";
+        let mut input = custom_input("lab", base, &[remote]);
+        let first = prepare_custom_provider(&paths, &bundled, &input).unwrap();
+        let mut overlay: ModelCatalog = toml::from_str(&first.serialized).unwrap();
+        let alias = first.selected_model(remote);
+        assert_eq!(alias, "lab/gpt-5.4-mini");
+        overlay.models[0].max_input = std::num::NonZeroU32::new(8192);
+        input.model_ids.insert(0, "another".to_owned());
+        for api in [
+            ProviderApi::Responses("tenant/infer".into()),
+            ProviderApi::ChatCompletions("/custom/chat/".into()),
+            ProviderApi::Responses("/".into()),
+        ] {
+            overlay.providers[0].api = Some(api.clone());
+            let original = toml::to_string(&overlay).unwrap();
+            fs::write(paths.user_model_catalog(), &original).unwrap();
+            let edit = prepare_custom_provider(&paths, &bundled, &input).unwrap();
+            assert!(!edit.new_endpoint);
+            assert_eq!(edit.selected_model(remote), alias);
+            assert_eq!(
+                edit.catalog.provider("lab").unwrap().api.as_ref(),
+                Some(&api)
+            );
+            assert_eq!(
+                fs::read_to_string(paths.user_model_catalog()).unwrap(),
+                original
+            );
+            fs::write(paths.user_model_catalog(), &edit.serialized).unwrap();
+            let reload = catalog_for(&paths).unwrap();
+            assert_eq!(reload.provider("lab"), edit.catalog.provider("lab"));
+            assert_eq!(reload.model(alias).unwrap().input_window(), 8192);
+            assert_eq!(reload.model(remote), bundled.model(remote));
+        }
+    }
+
+    #[test]
+    fn unreviewed_api_replacement_fails_before_any_write() {
+        let (_root, _workspace, paths) = workspace_fixture();
+        fs::create_dir_all(&paths.global_config_dir).unwrap();
+        let bundled = load_model_catalog(None).unwrap();
+        let input = custom_input("lab", "https://gateway.example.invalid/v1", &["m"]);
+        let first = prepare_custom_provider(&paths, &bundled, &input).unwrap();
+        let mut overlay: ModelCatalog = toml::from_str(&first.serialized).unwrap();
+        overlay.providers[0].api = Some(ProviderApi::Responses("private-route".into()));
+        for change in [
+            "base",
+            "env",
+            "kind",
+            "protocol",
+            "path",
+            "duplicate",
+            "case",
+        ] {
+            let mut current = overlay.clone();
+            let row = &mut current.providers[0];
+            match change {
+                "base" => row.base_url.push_str("/other"),
+                "env" => row.api_key_env = "PRIVATE_BINDING".into(),
+                "kind" => {
+                    row.kind = ProviderKind::Anthropic;
+                    row.api = Some(ProviderApi::Messages("private-route".into()));
+                }
+                "protocol" => row.api = Some(ProviderApi::Messages("private-route".into())),
+                "path" => row.api = Some(ProviderApi::Responses("../private-route".into())),
+                "case" => row.id = "LAB".into(),
+                _ => current.providers.push(overlay.providers[0].clone()),
+            }
+            let original = toml::to_string(&current).unwrap();
+            fs::write(paths.user_model_catalog(), &original).unwrap();
+            let error = prepare_custom_provider(&paths, &bundled, &input).unwrap_err();
+            for hidden in ["private-route", "PRIVATE_BINDING", "gateway.example"] {
+                assert!(!error.contains(hidden), "{change}");
+            }
+            assert_eq!(
+                fs::read_to_string(paths.user_model_catalog()).unwrap(),
+                original
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_gateway_api_validates_the_protocol_and_relative_request_path() {
+        use serde_json::json;
+        let (_root, _workspace, paths) = workspace_fixture();
+        let bundled = load_model_catalog(None).unwrap();
+        let payload = |api| {
+            json!({
+                "id":"lab", "baseUrl":"https://gateway.example.invalid/root",
+                "modelIds":["m"], "api":api
+            })
+        };
+        for api in [
+            json!({"protocol":"unknown","path":"private"}),
+            json!({"protocol":"responses"}),
+            json!({"protocol":"responses","path":"private","url":"private"}),
+            json!({"protocol":"chat_completions","path":42}),
+        ] {
+            assert!(serde_json::from_value::<CustomProviderInput>(payload(api)).is_err());
+        }
+        for (protocol, path) in [
+            ("messages", "private"),
+            ("responses", ""),
+            ("responses", "/../private"),
+            ("chat_completions", "https://private.example"),
+            ("chat_completions", "query?private"),
+        ] {
+            let input: CustomProviderInput =
+                serde_json::from_value(payload(json!({"protocol":protocol, "path":path}))).unwrap();
+            let error = prepare_custom_provider(&paths, &bundled, &input).unwrap_err();
+            assert!(!error.contains("private"));
+        }
+        assert!(!paths.user_model_catalog().exists());
+    }
+
+    #[test]
+    fn explicit_gateway_api_changes_rebind_and_do_not_reuse_prompt_caps() {
+        use serde_json::json;
+        let (_root, _workspace, paths) = workspace_fixture();
+        fs::create_dir_all(&paths.global_config_dir).unwrap();
+        let bundled = load_model_catalog(None).unwrap();
+        let mut input: CustomProviderInput = serde_json::from_value(json!({
+            "id":"lab", "baseUrl":"https://gateway.example.invalid/root", "modelIds":["m"],
+            "api":{"protocol":"responses","path":"tenant/infer"},
+            "modelSettings":[{"id":"m","maxInput":4096}]
+        }))
+        .unwrap();
+        let first = prepare_custom_provider(&paths, &bundled, &input).unwrap();
+        assert!(first.new_endpoint);
+        fs::write(paths.user_model_catalog(), &first.serialized).unwrap();
+        let saved = catalog_for(&paths).unwrap();
+        assert_eq!(saved.provider("lab").unwrap().api, input.api);
+        input.model_settings.clear();
+        let same = prepare_custom_provider(&paths, &bundled, &input).unwrap();
+        assert!(!same.new_endpoint);
+        assert_eq!(same.catalog.model("m").unwrap().input_window(), 4096);
+
+        for api in [
+            ProviderApi::Responses("tenant/other".into()),
+            ProviderApi::ChatCompletions("tenant/infer".into()),
+        ] {
+            input.api = Some(api);
+            let changed = prepare_custom_provider(&paths, &bundled, &input).unwrap();
+            assert!(changed.new_endpoint);
+            assert_eq!(changed.catalog.model("m").unwrap().max_input, None);
+            assert_eq!(changed.catalog.provider("lab").unwrap().api, input.api);
+        }
+        let mut legacy: ModelCatalog = toml::from_str(&first.serialized).unwrap();
+        legacy.providers[0].api = None;
+        fs::write(
+            paths.user_model_catalog(),
+            toml::to_string(&legacy).unwrap(),
+        )
+        .unwrap();
+        let explicit = prepare_custom_provider(&paths, &bundled, &input).unwrap();
+        assert!(explicit.new_endpoint);
+        assert_eq!(explicit.catalog.model("m").unwrap().max_input, None);
     }
 
     #[test]
@@ -2632,6 +3266,129 @@ max_output = 2048
             fs::read_to_string(paths.user_model_catalog()).unwrap(),
             first.serialized
         );
+    }
+
+    #[test]
+    fn same_gateway_partial_edits_keep_unmentioned_limits_and_restrictions() {
+        use opencode_core::{EditTools, PdfInput, ReasoningEffort, RecordingInput};
+        use serde_json::json;
+        let (_root, _workspace, paths) = workspace_fixture();
+        fs::create_dir_all(&paths.global_config_dir).unwrap();
+        let bundled = load_model_catalog(None).unwrap();
+        let remote = "gpt-5.4-mini";
+        let mut input = custom_input("lab", "https://gateway.example.invalid/v1", &[remote]);
+        input.api = Some(ProviderApi::Responses("tenant/infer".into()));
+        input.model_settings = serde_json::from_value(json!([{
+            "id":remote, "contextWindow":49152, "maxInput":20000, "maxOutput":15360,
+            "tools":false, "vision":false, "pdf":false, "efforts":["medium"]
+        }]))
+        .unwrap();
+        let first = prepare_custom_provider(&paths, &bundled, &input).unwrap();
+        let alias = first.selected_model(remote);
+        let mut rows: ModelCatalog = toml::from_str(&first.serialized).unwrap();
+        let old = &mut rows.models[0];
+        old.reasoning_efforts
+            .as_mut()
+            .unwrap()
+            .push(ReasoningEffort::Persistent);
+        old.edit_tools = Some(EditTools::Patch);
+        old.input_cost_per_mtok = 3.5;
+        let media = old.input_media.as_mut().unwrap();
+        media.max_images = std::num::NonZeroUsize::new(2);
+        media.recordings = Some(RecordingInput::Audio);
+        let path = paths.user_model_catalog();
+        fs::write(&path, toml::to_string(&rows).unwrap()).unwrap();
+        let loaded = catalog_for(&paths).unwrap();
+
+        input.model_ids.insert(0, "other".into());
+        input.model_settings.clear();
+        let same = prepare_custom_provider(&paths, &bundled, &input).unwrap();
+        let model = same.catalog.model(alias).unwrap();
+        assert_eq!(Some(model), loaded.model(alias));
+        assert_eq!(model.supports_tools, Some(false));
+        assert!(model
+            .reasoning_efforts()
+            .contains(&ReasoningEffort::Persistent));
+        assert_eq!(model.input_media.as_ref().unwrap().recordings, None);
+        assert_eq!(same.catalog.model("other").unwrap().supports_tools, None);
+
+        input.context_window = Some(12288);
+        input.model_settings = serde_json::from_value(json!([{
+            "id":remote, "pdf":true, "tools":true, "reasoning":false
+        }]))
+        .unwrap();
+        let edit = prepare_custom_provider(&paths, &bundled, &input).unwrap();
+        let updated = edit.catalog.model(alias).unwrap();
+        assert_eq!(updated.context_window, 12288);
+        assert_eq!(updated.max_output, 12288);
+        assert_eq!(updated.max_input.unwrap().get(), 20000);
+        assert_eq!(updated.input_window(), 12288);
+        assert_eq!(updated.supports_tools, Some(true));
+        assert!(!updated.supports_thinking);
+        assert!(updated.reasoning_efforts().is_empty());
+        let media = updated.input_media.as_ref().unwrap();
+        assert_eq!(media.pdf, Some(PdfInput::Gateway));
+        assert!(media.images.as_ref().unwrap().is_empty());
+        assert_eq!(media.max_images.unwrap().get(), 2);
+
+        fs::write(&path, &edit.serialized).unwrap();
+        input.context_window = None;
+        input.model_settings = serde_json::from_value(json!([{
+            "id":remote, "contextWindow":8192, "maxOutput":2048, "vision":true
+        }]))
+        .unwrap();
+        let next = prepare_custom_provider(&paths, &bundled, &input).unwrap();
+        let model = next.catalog.model(alias).unwrap();
+        assert_eq!((model.context_window, model.max_output), (8192, 2048));
+        assert!(model.reasoning_efforts().is_empty());
+        let media = model.input_media.as_ref().unwrap();
+        assert!(media.permits_image("image/png"));
+        assert_eq!(media.pdf, Some(PdfInput::Gateway));
+        fs::write(&path, &next.serialized).unwrap();
+        assert_eq!(catalog_for(&paths).unwrap().model(alias), Some(model));
+    }
+
+    #[test]
+    fn gateway_edits_do_not_transfer_or_revive_removed_capabilities() {
+        use serde_json::json;
+        let (_root, _workspace, paths) = workspace_fixture();
+        fs::create_dir_all(&paths.global_config_dir).unwrap();
+        let bundled = load_model_catalog(None).unwrap();
+        let mut input = custom_input("lab", "https://gateway.example.invalid/v1", &["before"]);
+        input.api = Some(ProviderApi::Responses("tenant/infer".into()));
+        input.model_settings = serde_json::from_value(json!([{
+            "id":"before", "contextWindow":8192, "maxOutput":2048,
+            "tools":false, "vision":true, "pdf":true, "efforts":["medium"]
+        }]))
+        .unwrap();
+        let first = prepare_custom_provider(&paths, &bundled, &input).unwrap();
+        let path = paths.user_model_catalog();
+        fs::write(&path, &first.serialized).unwrap();
+        input.model_settings.clear();
+        for change in ["base", "path", "protocol", "id"] {
+            let mut edit = input.clone();
+            match change {
+                "base" => edit.base_url.push_str("/other"),
+                "path" => edit.api = Some(ProviderApi::Responses("other".into())),
+                "protocol" => edit.api = Some(ProviderApi::ChatCompletions("tenant/infer".into())),
+                _ => edit.model_ids[0] = "after".into(),
+            }
+            let next = prepare_custom_provider(&paths, &bundled, &edit).unwrap();
+            let model = next.catalog.model(&edit.model_ids[0]).unwrap();
+            assert_eq!(model.context_window, 128000, "{change}");
+            assert_eq!(model.max_output, 32000, "{change}");
+            assert_eq!(model.supports_tools, None, "{change}");
+            assert_eq!(model.input_media, None, "{change}");
+            assert_eq!(model.reasoning_efforts, None, "{change}");
+            if change == "id" {
+                fs::write(&path, &next.serialized).unwrap();
+                let restored = prepare_custom_provider(&paths, &bundled, &input).unwrap();
+                let fresh = restored.catalog.model("before").unwrap();
+                assert_eq!(fresh.input_media, None);
+                assert_eq!(fresh.supports_tools, None);
+                assert_eq!(fresh.reasoning_efforts, None);
+            }
+        }
     }
 
     #[test]

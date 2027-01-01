@@ -61,7 +61,8 @@ fn route(provider: &str, base: &str, model: &str) -> Option<&'static str> {
 /// Catalog eligibility only. The provider verifies the active credential
 /// and exact route again before issuing a request or restoring a window.
 pub fn supports_native_compaction(provider: &ProviderSpec, model: &str) -> bool {
-    provider.kind == ProviderKind::OpenAiCompat
+    provider.api.is_none()
+        && provider.kind == ProviderKind::OpenAiCompat
         && !provider.model_aliases.contains_key(model)
         && route(&provider.id, &provider.base_url, model).is_some()
 }
@@ -217,7 +218,8 @@ fn native_input_limit(status: u16, body: &str) -> Option<ProviderError> {
 
 impl OpenAiCompatProvider {
     fn compaction_route(&self, model: &str) -> Option<&'static str> {
-        if self.model_aliases.contains_key(model)
+        if self.api.is_some()
+            || self.model_aliases.contains_key(model)
             || matches!(self.config.api_key.trim(), "" | "public")
         {
             return None;

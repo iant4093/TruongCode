@@ -3,11 +3,12 @@
 // workspace by FilesPanel, including the results shown during a refresh.
 import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent, MouseEvent, RefObject } from 'react';
-import { FileText, Loader2, RefreshCw, Search, X } from 'lucide-react';
+import { Eye, FileText, Loader2, RefreshCw, Search, X } from 'lucide-react';
 import { fileActionKeys, fileActionsKey, type FileGitBadge } from '../lib/fileTreeGit';
 import type { PrepareFileMention } from '../lib/fileMention';
 import type { ContextMenuItem } from './ContextMenu';
 import { useFileMention } from './FileMention';
+import { canPreviewSource } from '../lib/fileSnapshot';
 import { focusFilterField } from '../lib/filterField';
 import { useWorkspaceFileSearch } from '../lib/workspaceFileSearch';
 import { useFileFilterNavigation, validFileResults } from '../lib/fileFilterNavigation';
@@ -36,6 +37,7 @@ export function FileTreeFilter({
   refreshTick,
   onRefresh,
   onOpenFile,
+  onPreview,
   workspace,
   prepareMention,
   current,
@@ -52,6 +54,7 @@ export function FileTreeFilter({
   refreshTick: number;
   onRefresh: () => void;
   onOpenFile: (path: string) => void;
+  onPreview?: (path: string) => void;
   workspace?: string;
   prepareMention?: PrepareFileMention;
   current?: () => boolean;
@@ -63,7 +66,7 @@ export function FileTreeFilter({
   const [composing, setComposing] = useState(false);
   const [response, setResponse] = useState<FilterResponse | null>(null);
   const owner = useMemo(() => ({}), [workspace, query]);
-  const press = useRef<{ request: object | null; path: string } | null>(null);
+  const press = useRef<{ request: object | null; path: string; preview: boolean } | null>(null);
   // Identity, including the refresh generation, invalidates the previous
   // answer even while debouncing, and even for A → B → A in the same root.
   const request = useMemo(
@@ -99,6 +102,12 @@ export function FileTreeFilter({
   const activeId = visible && !loading && files[index] ? optionId(index) : undefined;
   const reviewable = !!(activeId && onReview && gitFiles?.has(files[index].path));
 
+  const previewable = useMemo(() => ready && onPreview && workspace
+    ? new Set(files.filter(file => canPreviewSource(workspace, file.path)).map(file => file.path))
+    : null, [ready, onPreview, workspace, files]);
+  const previewChoice = !!activeId && previewable?.has(files[index].path);
+  const keys = fileActionKeys(!!activeId && !!prepareMention, reviewable, !!activeId);
+
   function live() {
     const field = inputRef.current;
     return ready && field?.isConnected && field.value === value && !document.hidden &&
@@ -117,8 +126,10 @@ export function FileTreeFilter({
       event.stopPropagation();
       return;
     }
-    if (event.defaultPrevented || !visible || event.altKey || event.ctrlKey || event.metaKey) return;
     const { key } = event;
+    const preview = key === 'Enter' && event.altKey && !event.shiftKey && previewChoice;
+    if (event.defaultPrevented || !visible || (event.altKey && !preview) || event.ctrlKey || event.metaKey ||
+        event.getModifierState('AltGraph')) return;
     if (!event.shiftKey && ['ArrowDown', 'ArrowUp', 'PageUp', 'PageDown'].includes(key)) {
       event.preventDefault();
       event.stopPropagation();
@@ -134,6 +145,7 @@ export function FileTreeFilter({
     event.stopPropagation();
     if (!option) return;
     if (actions) onMenu(event, files[index], mentions.item(option, files[index].path), option);
+    else if (preview) onPreview?.(files[index].path);
     else pick(index);
   }
 
@@ -156,7 +168,8 @@ export function FileTreeFilter({
           aria-expanded={visible}
           aria-controls={visible ? listId : undefined}
           aria-activedescendant={activeId}
-          {...fileActionKeys(!!activeId && !!prepareMention, reviewable, !!activeId)}
+          aria-keyshortcuts={previewChoice ? keys['aria-keyshortcuts'] + ' Alt+Enter' : keys['aria-keyshortcuts']}
+          aria-description={previewChoice ? keys['aria-description'] + ' Alt+Enter previews beside chat.' : keys['aria-description']}
           value={value}
           onChange={(event) => onChange(event.currentTarget.value)}
           onCompositionStart={() => setComposing(true)}
@@ -208,6 +221,7 @@ export function FileTreeFilter({
             {files.map((file, i) => {
               const selected = !loading && i === index;
               const isOpen = file.path === activePath;
+              const preview = previewable?.has(file.path);
               const status = loading ? undefined : gitFiles?.get(file.path);
               return (
                 <div
@@ -222,8 +236,9 @@ export function FileTreeFilter({
                   title={file.path}
                   className={'files-row is-file' + (selected ? ' is-active' : '') + (isOpen ? ' is-open' : '')}
                   onPointerDown={(event) => {
-                    press.current = { request: live() ? request : null, path: file.path };
-                    if (press.current.request && !(event.target as Element).closest('[data-files-review]')) {
+                    const eye = !!(event.target as Element).closest('[data-files-preview]');
+                    press.current = { request: live() ? request : null, path: file.path, preview: eye };
+                    if (press.current.request && !eye && !(event.target as Element).closest('[data-files-review]')) {
                       mentions.start(event, file.path);
                     }
                   }}
@@ -232,8 +247,16 @@ export function FileTreeFilter({
                   onClick={(event) => {
                     const down = press.current;
                     press.current = null;
-                    if (!live() || (event.detail && down && (down.request !== request || down.path !== file.path))) return;
-                    if (status && onReview && (event.target as Element).closest('[data-files-review]')) {
+                    const eye = !!(event.target as Element).closest('[data-files-preview]');
+                    if (!live() || (event.detail && down &&
+                        (down.request !== request || down.path !== file.path || down.preview !== eye))) return;
+                    if (eye) {
+                      if (!preview || event.defaultPrevented || event.button !== 0 || event.altKey ||
+                          event.ctrlKey || event.metaKey || event.shiftKey) return;
+                      navigation.select(i);
+                      inputRef.current?.focus({ preventScroll: true });
+                      onPreview?.(file.path);
+                    } else if (status && onReview && (event.target as Element).closest('[data-files-review]')) {
                       if (inputRef.current) onReview(file.path, inputRef.current);
                     } else pick(i);
                   }}
@@ -250,6 +273,8 @@ export function FileTreeFilter({
                   </span>
                   <span className="files-row-name">{file.name}</span>
                   {file.dir && <span className="files-filter-dir">{file.dir}</span>}
+                  {preview && <span className="files-row-preview" aria-hidden="true" data-files-preview=""
+                    title="Preview beside chat · Alt+Enter"><Eye size={13} /></span>}
                   {status && <span className="files-git-mark" aria-hidden="true" data-git={status.tone}
                     data-files-review={onReview ? '' : undefined}
                     title={onReview ? status.label + ' · Review uncommitted change' : status.label}>{status.mark}</span>}

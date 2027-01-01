@@ -64,6 +64,7 @@ fn custom_prompt(body: &str, section: &str, model: &ModelSpec) -> String {
 
 pub(super) struct CatalogModels {
     catalog: ModelCatalog,
+    custom_endpoints: BTreeMap<String, String>,
     auth: AuthStore,
     paths: ConfigPaths,
     permissions: Vec<PermissionRule>,
@@ -160,6 +161,18 @@ impl CatalogModels {
         Self {
             routes: routes(&runtime.loaded.catalog),
             catalog: runtime.loaded.catalog.clone(),
+            custom_endpoints: runtime
+                .loaded
+                .catalog
+                .providers
+                .iter()
+                .filter_map(|spec| {
+                    Some((
+                        spec.id.clone(),
+                        spec.api.as_ref()?.endpoint(&spec.base_url)?,
+                    ))
+                })
+                .collect(),
             auth: runtime.loaded.auth_store(),
             paths: runtime.loaded.paths.clone(),
             permissions: runtime.loaded.config.permission_rules().to_vec(),
@@ -281,9 +294,8 @@ impl ChildModelResolver for CatalogModels {
         details: &str,
         prompt: &str,
     ) -> Option<String> {
-        let spec = self.catalog.provider(&route.provider)?;
         let (kind, endpoint) = route.endpoint.as_ref()?;
-        if *kind != spec.kind || endpoint != &spec.base_url {
+        if self.endpoint(&route.provider)? != (*kind, endpoint.as_str()) {
             return None;
         }
         let url = reqwest::Url::parse(endpoint).ok()?;
@@ -301,7 +313,12 @@ impl ChildModelResolver for CatalogModels {
 
     fn endpoint(&self, provider: &str) -> Option<(opencode_core::ProviderKind, &str)> {
         let spec = self.catalog.provider(provider)?;
-        Some((spec.kind, spec.base_url.as_str()))
+        let endpoint = if spec.api.is_some() {
+            self.custom_endpoints.get(provider)?
+        } else {
+            &spec.base_url
+        };
+        Some((spec.kind, endpoint.as_str()))
     }
 
     fn models(&self) -> Vec<String> {

@@ -42,6 +42,7 @@ export type SourceFind = {
 export class FileFindMemory {
   private readonly searches = new Map<string, Entry<Query>>();
   private readonly references = new Map<string, Entry<LinkedLines>>();
+  private readonly verified = new WeakMap<WorkspaceFileContent, Entry<LinkedLines>>();
 
   constructor(private readonly workspace: string, private readonly root: string) {}
 
@@ -58,6 +59,18 @@ export class FileFindMemory {
   owns(tabs: FileTabs) {
     return !!this.root && tabs.workspace === this.workspace && tabs.root === this.root &&
       tabs.paths.length <= FILE_TAB_LIMIT && new Set(tabs.paths).size === tabs.paths.length;
+  }
+
+  /** A confirmed symbol jump can return to the exact read that owned the
+   * origin line. Never carry Find, a pending read or earlier destinations. */
+  followDefinition(file: WorkspaceFileContent, tabs: FileTabs) {
+    const origin = this.references.get(file.path);
+    this.clear();
+    if (origin && this.verified.get(file) === origin && this.owns(tabs) &&
+        tabs.active && tabs.active !== file.path && tabs.paths.includes(tabs.active) && tabs.paths.includes(file.path)) {
+      // Keep the same entry until unmount measures the departing viewport.
+      this.references.set(file.path, origin);
+    }
   }
 
   retain(tabs: FileTabs) {
@@ -130,6 +143,7 @@ export class FileFindMemory {
           const saved = await reference.restore();
           if (!saved || this.references.get(path) !== visit) return null;
           owned = visit;
+          this.verified.set(file, visit);
           return saved.layout ? { ...saved, layout: { ...saved.layout } } : saved;
         },
         capture: measure => {
@@ -151,6 +165,7 @@ export class FileFindMemory {
           }
           reference.remember({ line, endLine });
           owned = this.references.get(path);
+          if (owned) this.verified.set(file, owned);
         },
       },
     };

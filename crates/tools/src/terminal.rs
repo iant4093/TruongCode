@@ -28,6 +28,8 @@ use uuid::Uuid;
 mod descendants;
 mod launch;
 pub use launch::ReviewedLaunch;
+mod prompts;
+pub use prompts::WindowsPromptMarks;
 mod scope;
 #[cfg(test)]
 mod tests;
@@ -81,13 +83,13 @@ pub const DEFAULT_SHELL_ID: &str = "default";
 pub const CURATED_SHELL_IDS: &[&str] = &["zsh", "bash", "sh"];
 /// Curated shell ids accepted by `terminal_open` in addition to `default`.
 #[cfg(windows)]
-pub const CURATED_SHELL_IDS: &[&str] = &["pwsh", "powershell", "cmd"];
+pub const CURATED_SHELL_IDS: &[&str] = &["pwsh", "powershell", "cmd", "gitbash", "wsl"];
 /// Every shell id accepted by `terminal_open` (`default` + curated names).
 #[cfg(unix)]
 pub const ALLOWED_SHELL_IDS: &[&str] = &["default", "zsh", "bash", "sh"];
 /// Every shell id accepted by `terminal_open` (`default` + curated names).
 #[cfg(windows)]
-pub const ALLOWED_SHELL_IDS: &[&str] = &["default", "pwsh", "powershell", "cmd"];
+pub const ALLOWED_SHELL_IDS: &[&str] = &["default", "pwsh", "powershell", "cmd", "gitbash", "wsl"];
 
 /// Longest path/label fragment echoed in shell discovery payloads.
 const SHELL_DISPLAY_MAX_CHARS: usize = 200;
@@ -377,7 +379,7 @@ impl TerminalManager {
 
     /// Open a new PTY-backed shell in `cwd`, optionally choosing a curated
     /// shell id (`default`, `zsh`, `bash`, `sh`; Windows: `pwsh`, `powershell`,
-    /// `cmd`).
+    /// `cmd`, `gitbash`, `wsl`).
     ///
     /// `None` and `"default"` preserve the T28 `$SHELL` resolution. Unknown
     /// ids are rejected with `invalid shell` before any PTY is opened; curated
@@ -520,6 +522,14 @@ impl TerminalManager {
         #[cfg(windows)]
         let cwd = if launch.name == "cmd" {
             crate::bash::windows_shell_directory(&cwd).map_err(|error| error.to_string())?
+        } else if matches!(launch.name.as_str(), "gitbash" | "wsl") {
+            let name = if launch.name == "wsl" {
+                "WSL"
+            } else {
+                "Git Bash"
+            };
+            crate::bash::windows_shell_directory(&cwd)
+                .map_err(|_| format!("{name} requires a local drive working directory."))?
         } else {
             cwd
         };
@@ -550,7 +560,10 @@ impl TerminalManager {
         let title = format!("Terminal {}", state.next_title);
         let id = Uuid::new_v4().to_string();
 
-        let cmd = build_shell_command(launch, &cwd);
+        let mut cmd = build_shell_command(launch, &cwd);
+        if cfg!(windows) {
+            review.prompt_marks().configure(launch, &mut cmd);
+        }
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(size)
@@ -1025,9 +1038,15 @@ fn is_executable_file(path: &Path) -> bool {
 /// spaces), and only absolute `PATH` directories are searched so a
 /// workspace-relative `PATH=.` entry can never inject a shell binary. Returns
 /// the first executable regular file.
-fn find_shell_on_path(name: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
+fn find_shell_program(name: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
     if !CURATED_SHELL_IDS.contains(&name) {
         return None;
+    }
+    #[cfg(windows)]
+    match name {
+        "gitbash" => return crate::bash::installed_git_bash(),
+        "wsl" => return crate::bash::installed_wsl_launcher(),
+        _ => {}
     }
     let path_env = path_env?;
     for directory in std::env::split_paths(path_env) {
@@ -1093,14 +1112,14 @@ fn resolve_unix_shell_with(env: &ShellEnvironment) -> ShellLaunch {
 
 #[cfg(windows)]
 fn resolve_windows_shell_with(env: &ShellEnvironment) -> ShellLaunch {
-    if let Some(program) = find_shell_on_path("pwsh", env.path.as_deref()) {
+    if let Some(program) = find_shell_program("pwsh", env.path.as_deref()) {
         return ShellLaunch {
             program,
             args: vec!["-NoLogo".to_owned()],
             name: "pwsh".to_owned(),
         };
     }
-    if let Some(program) = find_shell_on_path("powershell", env.path.as_deref()) {
+    if let Some(program) = find_shell_program("powershell", env.path.as_deref()) {
         return ShellLaunch {
             program,
             args: vec!["-NoLogo".to_owned()],
@@ -1112,7 +1131,7 @@ fn resolve_windows_shell_with(env: &ShellEnvironment) -> ShellLaunch {
         .clone()
         .filter(|value| Path::new(value).is_absolute())
         .map(PathBuf::from)
-        .or_else(|| find_shell_on_path("cmd", env.path.as_deref()))
+        .or_else(|| find_shell_program("cmd", env.path.as_deref()))
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
     ShellLaunch {
         program,
@@ -1124,7 +1143,7 @@ fn resolve_windows_shell_with(env: &ShellEnvironment) -> ShellLaunch {
 /// Resolve a curated shell id (`zsh`, `bash`, `sh`, …) on `PATH`.
 #[cfg(unix)]
 fn curated_shell_launch(name: &str, env: &ShellEnvironment) -> Result<ShellLaunch, String> {
-    let program = find_shell_on_path(name, env.path.as_deref())
+    let program = find_shell_program(name, env.path.as_deref())
         .ok_or_else(|| unavailable_shell_error(name))?;
     Ok(ShellLaunch {
         program,
@@ -1134,14 +1153,16 @@ fn curated_shell_launch(name: &str, env: &ShellEnvironment) -> Result<ShellLaunc
     })
 }
 
-/// Resolve a curated Windows shell id (`pwsh`, `powershell`, `cmd`) on `PATH`.
+/// Resolve a curated Windows shell by trusted install root or PATH.
 #[cfg(windows)]
 fn curated_shell_launch(name: &str, env: &ShellEnvironment) -> Result<ShellLaunch, String> {
-    let program = find_shell_on_path(name, env.path.as_deref())
+    let program = find_shell_program(name, env.path.as_deref())
         .ok_or_else(|| unavailable_shell_error(name))?;
     let args = match name {
         "pwsh" | "powershell" => vec!["-NoLogo".to_owned()],
         "cmd" => vec!["/D".to_owned()],
+        "gitbash" => vec!["--login".to_owned(), "-i".to_owned()],
+        "wsl" => vec!["--cd".to_owned()],
         _ => return Err(invalid_shell_error()),
     };
     Ok(ShellLaunch {
@@ -1202,7 +1223,7 @@ fn default_shell_info(
             .program
             .file_name()
             .and_then(|name| name.to_str())
-            .and_then(|name| find_shell_on_path(name, env.path.as_deref()))
+            .and_then(|name| find_shell_program(name, env.path.as_deref()))
     };
     let Some(resolved_path) = resolved else {
         return ("Default (not found)".to_owned(), false, None);
@@ -1247,11 +1268,16 @@ pub fn discover_terminal_shells(env: &ShellEnvironment) -> Vec<TerminalShellInfo
         path: default_path,
     });
     for id in CURATED_SHELL_IDS {
-        let resolved = find_shell_on_path(id, env.path.as_deref());
+        let resolved = find_shell_program(id, env.path.as_deref());
         let available = resolved.is_some();
         shells.push(TerminalShellInfo {
             id: (*id).to_owned(),
-            label: (*id).to_owned(),
+            label: match *id {
+                "gitbash" => "Git Bash",
+                "wsl" => "WSL (default distribution)",
+                other => other,
+            }
+            .to_owned(),
             available,
             path: resolved.as_deref().filter(|_| available).map(display_path),
         });
@@ -1265,8 +1291,17 @@ fn build_shell_command(launch: &ShellLaunch, cwd: &Path) -> CommandBuilder {
     for arg in &launch.args {
         builder.arg(arg);
     }
+    if launch.name == "wsl" && launch.args == ["--cd"] {
+        // Pass the verified physical drive path as a single OS argument.
+        // No command, distribution name or shell override is supplied.
+        builder.arg(cwd);
+    }
     builder.cwd(cwd);
     configure_terminal_env(&mut builder);
+    if cfg!(windows) && launch.name == "gitbash" {
+        // Preserve the reviewed working directory through the login profile.
+        builder.env("CHERE_INVOKING", "1");
+    }
     builder
 }
 

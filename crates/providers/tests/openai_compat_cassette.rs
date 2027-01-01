@@ -4186,3 +4186,70 @@ async fn pdf_preflight_omits_incomplete_file_before_serializing_chat_completions
     assert!(body.contains("PDF omitted:"));
     assert!(!body.contains(&data) && !body.contains("sensitive.pdf"));
 }
+
+#[tokio::test]
+async fn provider_api_protocol_is_independent_of_the_custom_path_suffix() {
+    use opencode_core::model::ProviderApi;
+    let mut turns = load_cassette("basic_text.jsonl");
+    turns.truncate(1);
+    turns.push(responses_turn(vec![json!({
+        "type":"response.completed","response":{"id":"resp_gateway","status":"completed","output":[
+            {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Gateway response."}]}
+        ]}
+    })]));
+    let server = MockServer::start(turns).await;
+    for api in [
+        ProviderApi::ChatCompletions("/custom/responses".into()),
+        ProviderApi::Responses("tenant/chat/completions".into()),
+    ] {
+        let client = provider(&format!("{}/base/", server.base_url))
+            .with_provider_id("relay")
+            .with_api_override(Some(&api))
+            .with_model_aliases(
+                &[("relay/test".to_owned(), "test".to_owned())]
+                    .into_iter()
+                    .collect(),
+            );
+        let mut req = base_request();
+        req.model_id = "relay/test".to_owned();
+        let chunks = collect_chunks(&client, req).await;
+        assert!(matches!(
+            ok_chunks(&chunks).last(),
+            Some(StreamChunk::Done { .. })
+        ));
+    }
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].path, "/base/custom/responses");
+    assert_eq!(requests[1].path, "/base/tenant/chat/completions");
+    assert!(requests[0].body["messages"].is_array() && requests[0].body.get("input").is_none());
+    assert!(requests[1].body["input"].is_array() && requests[1].body.get("messages").is_none());
+    assert!(requests
+        .iter()
+        .all(|r| r.body["model"] == "test" && r.body.get("service_tier").is_none()));
+}
+
+#[tokio::test]
+async fn provider_api_bad_override_and_fast_mode_fail_before_transport() {
+    use opencode_core::model::ProviderApi;
+    let server = MockServer::from_cassette("basic_text.jsonl").await;
+    for api in [
+        ProviderApi::ChatCompletions("//example.test".into()),
+        ProviderApi::Responses("../alternate".into()),
+        ProviderApi::Messages("/wrong".into()),
+    ] {
+        let client = provider(&server.base_url).with_api_override(Some(&api));
+        assert!(matches!(
+            client.stream(base_request()).await,
+            Err(ProviderError::Unsupported { .. })
+        ));
+    }
+    let custom = ProviderApi::Responses("tenant/infer".into());
+    let client = provider("https://api.openai.com/v1/responses")
+        .with_provider_id("openai")
+        .with_api_override(Some(&custom));
+    assert!(!client.uses_direct_pricing("openai"));
+    assert!(!client.supports_fast_mode("gpt-6.1-terra"));
+    assert!(client.native_compactor("gpt-6.1-terra").is_none());
+    assert!(server.requests().is_empty());
+}

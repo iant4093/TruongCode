@@ -360,6 +360,7 @@ mod tests {
                     base_url: format!("https://{id}.invalid/v1"),
                     api_key_env: "TEST_PROVIDER_API_KEY".to_owned(),
                     env_only: false,
+                    api: None,
                     model_aliases: Default::default(),
                 })
                 .collect(),

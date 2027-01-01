@@ -55,6 +55,7 @@ pub fn model_pricing_known(catalog: &ModelCatalog, model: &ModelSpec) -> bool {
     bundled.provider(&model.provider).is_some_and(|original| {
         provider.kind == original.kind
             && provider.base_url.trim_end_matches('/') == original.base_url.trim_end_matches('/')
+            && provider.api == original.api
             && !provider.model_aliases.contains_key(&model.id)
     }) && bundled.model(&model.id).is_some_and(|row| {
         row.provider == model.provider
@@ -75,9 +76,45 @@ pub fn parse_model_catalog(source: &str) -> Result<ModelCatalog, ConfigError> {
 // Standalone catalogs feed setup previews as well as the runtime. Derive
 // capabilities on every complete catalog, including after merging overlays.
 // An untrusted TOML declaration cannot grant a relay recording access.
+fn validate_api_routes(catalog: &ModelCatalog, path: &Path) -> Result<(), ConfigError> {
+    use opencode_core::{model::ProviderApi, ProviderKind};
+    for provider in &catalog.providers {
+        let Some(api) = &provider.api else { continue };
+        let invalid = || {
+            ConfigError::Parse {
+            path: path.to_owned(),
+            message: "Invalid provider API. Choose messages for Anthropic or chat_completions or responses for an OpenAI-compatible provider. Use an HTTP(S) base URL and a path without credentials, queries or parent segments.".into(),
+        }
+        };
+        if !matches!(
+            (provider.kind, api),
+            (ProviderKind::Anthropic, ProviderApi::Messages(_))
+                | (
+                    ProviderKind::OpenAiCompat,
+                    ProviderApi::ChatCompletions(_) | ProviderApi::Responses(_)
+                )
+        ) {
+            return Err(invalid());
+        }
+        let base = reqwest::Url::parse(&provider.base_url).map_err(|_| invalid())?;
+        let joined = api.endpoint(&provider.base_url).ok_or_else(invalid)?;
+        let destination = reqwest::Url::parse(&joined).map_err(|_| invalid())?;
+        if !matches!(base.scheme(), "http" | "https")
+            || base.host_str().is_none()
+            || !base.username().is_empty()
+            || base.password().is_some()
+            || base.origin() != destination.origin()
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
 fn parse_catalog_at(source: &str, path: &Path) -> Result<ModelCatalog, ConfigError> {
     let mut catalog = toml::from_str(source)
         .map_err(|error| ConfigError::malformed_toml(path, source, &error, Schema::Catalog))?;
+    validate_api_routes(&catalog, path)?;
     recording_routes(&mut catalog);
     Ok(catalog)
 }
@@ -157,6 +194,7 @@ pub fn merge_model_catalogs(base: &ModelCatalog, overlay: &ModelCatalog) -> Mode
             effective.get(model.provider.as_str()),
         ) {
             if new.kind != old.kind
+                || new.api != old.api
                 || new.base_url.trim_end_matches('/') != old.base_url.trim_end_matches('/')
                 || new.model_aliases.get(&model.id) != old.model_aliases.get(&model.id)
             {
@@ -223,6 +261,7 @@ pub fn catalog_from_source(
                     Schema::Catalog,
                 )
             })?;
+            validate_api_routes(&overlay, &paths.user_model_catalog())?;
             merge_model_catalogs(&bundled, &overlay)
         } else {
             bundled
@@ -261,10 +300,14 @@ pub fn catalog_from_source(
             .get(model.provider.as_str())
             .is_some_and(|provider| {
                 provider.kind == opencode_core::ProviderKind::OpenAiCompat
-                    && provider
-                        .base_url
-                        .trim_end_matches('/')
-                        .ends_with("/responses")
+                    && match &provider.api {
+                        Some(opencode_core::model::ProviderApi::Responses(_)) => true,
+                        Some(_) => false,
+                        None => provider
+                            .base_url
+                            .trim_end_matches('/')
+                            .ends_with("/responses"),
+                    }
             });
         if !responses {
             levels.retain(|level| *level != opencode_core::ReasoningEffort::Persistent);
@@ -282,6 +325,7 @@ fn recording_routes(catalog: &mut ModelCatalog) {
     for model in &mut catalog.models {
         let verified = providers.get(model.provider.as_str()).and_then(|provider| {
             if provider.kind != opencode_core::ProviderKind::OpenAiCompat
+                || provider.api.is_some()
                 || provider.model_aliases.contains_key(&model.id)
             {
                 return None;
@@ -308,6 +352,7 @@ fn google_documents(catalog: &mut ModelCatalog) {
         return;
     };
     if provider.kind != opencode_core::ProviderKind::OpenAiCompat
+        || provider.api.is_some()
         || !matches!(
             provider.base_url.trim_end_matches('/'),
             "https://generativelanguage.googleapis.com/v1beta/openai"
@@ -350,7 +395,12 @@ fn gateway_pdf_notice(catalog: &mut ModelCatalog) {
         if provider.kind != opencode_core::ProviderKind::OpenAiCompat {
             continue;
         }
-        let Ok(url) = reqwest::Url::parse(&provider.base_url) else {
+        let configured = provider
+            .api
+            .as_ref()
+            .and_then(|api| api.endpoint(&provider.base_url));
+        let Ok(url) = reqwest::Url::parse(configured.as_deref().unwrap_or(&provider.base_url))
+        else {
             continue;
         };
         if url.scheme() != "https"
@@ -649,6 +699,7 @@ input_media={recordings="audio_video"}
                 base_url: endpoint.into(),
                 api_key_env: "TEST_ONLY".into(),
                 env_only: false,
+                api: None,
                 model_aliases: Default::default(),
             };
             let mut model: ModelSpec = serde_json::from_value(serde_json::json!({
@@ -774,5 +825,107 @@ mod price_tests {
         catalog.providers[index].model_aliases.clear();
         catalog.providers[index].base_url = "https://example.test".into();
         assert!(!model_pricing_known(&catalog, &free));
+    }
+}
+
+#[cfg(test)]
+mod provider_api_tests {
+    use super::*;
+    use opencode_core::model::ProviderApi;
+
+    const GATEWAY: &str = r#"[[providers]]
+id="relay"
+kind="openai_compat"
+base_url="https://example.test/team/"
+api_key_env="RELAY_KEY"
+"#;
+
+    #[test]
+    fn provider_api_paths_round_trip_without_changing_older_catalogs() {
+        let legacy = parse_model_catalog(GATEWAY).unwrap();
+        assert!(legacy.providers[0].api.is_none());
+        assert!(!toml::to_string(&legacy).unwrap().contains("protocol"));
+        for (protocol, path, suffix) in [
+            ("chat_completions", "custom/chat", "team/custom/chat"),
+            ("responses", "/models/v1:stream", "team/models/v1:stream"),
+            ("responses", "/", "team"),
+        ] {
+            let source = format!("{GATEWAY}api={{protocol={protocol:?},path={path:?}}}\n");
+            let catalog = parse_model_catalog(&source).unwrap();
+            let provider = &catalog.providers[0];
+            let api = provider.api.as_ref().unwrap();
+            assert_eq!(
+                api.endpoint(&provider.base_url),
+                Some(format!("https://example.test/{suffix}"))
+            );
+            assert_eq!(
+                parse_model_catalog(&toml::to_string(&catalog).unwrap()).unwrap(),
+                catalog
+            );
+        }
+    }
+
+    #[test]
+    fn provider_api_paths_reject_invalid_targets_and_never_print_the_bad_path() {
+        for path in [
+            "",
+            "..",
+            "a/./b",
+            "/a/../b",
+            "//host.test",
+            "https://host.test/call",
+            "a\\b",
+            "%2e%2e/private",
+            "a?key=private-token",
+            "a#private-token",
+            "a\tb",
+            "a\nb",
+            "a b",
+            "a/@host",
+        ] {
+            let source = format!("{GATEWAY}api={{protocol=\"responses\",path={path:?}}}\n");
+            let error = parse_model_catalog(&source).unwrap_err().to_string();
+            assert!(!error.contains("private-token"));
+        }
+        for base in [
+            "https://x:y@example.test",
+            "data:opaque",
+            "https://example.test?next=1",
+            "https://example.test#next",
+        ] {
+            let source = GATEWAY.replace("https://example.test/team/", base);
+            assert!(parse_model_catalog(&format!(
+                "{source}api={{protocol=\"chat_completions\",path=\"/call\"}}\n"
+            ))
+            .is_err());
+        }
+        for api in [
+            r#"{protocol="messages",path="/call"}"#,
+            r#"{protocol="completions",path="/call"}"#,
+            r#"{protocol="chat_completions",path="/call",other=1}"#,
+        ] {
+            assert!(parse_model_catalog(&format!("{GATEWAY}api={api}\n")).is_err());
+        }
+    }
+
+    #[test]
+    fn provider_api_switch_invalidates_inherited_pricing_and_native_media() {
+        let base = load_model_catalog(None).unwrap();
+        let mut route = base.provider("openai").unwrap().clone();
+        route.api = Some(ProviderApi::Responses("tenant/infer".into()));
+        let mut changed = merge_model_catalogs(
+            &base,
+            &ModelCatalog {
+                providers: vec![route],
+                models: Vec::new(),
+            },
+        );
+        recording_routes(&mut changed);
+        let model = changed.model("gpt-6.3-astra").unwrap();
+        assert!(!model_pricing_known(&changed, model));
+        assert!(!model
+            .input_media
+            .as_ref()
+            .is_some_and(|media| media.permits_recording("audio/wav")));
     }
 }

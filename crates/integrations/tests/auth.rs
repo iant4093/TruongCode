@@ -48,6 +48,7 @@ fn provider(id: &str, env_var: &str) -> ProviderSpec {
         base_url: "https://example.invalid".to_owned(),
         api_key_env: env_var.to_owned(),
         env_only: false,
+        api: None,
         model_aliases: Default::default(),
     }
 }

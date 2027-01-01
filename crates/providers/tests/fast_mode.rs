@@ -31,6 +31,7 @@ fn spec(kind: ProviderKind, id: &str, base_url: &str) -> ProviderSpec {
         base_url: base_url.into(),
         api_key_env: String::new(),
         env_only: false,
+        api: None,
         model_aliases: Default::default(),
     }
 }

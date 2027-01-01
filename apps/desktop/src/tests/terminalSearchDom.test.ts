@@ -60,6 +60,11 @@ const xterm = vi.hoisted(() => {
       this.buffer.active.type = type;
       for (const sync of this.bufferChanged) sync();
     }
+    selectionChanged?: () => void;
+    onSelectionChange(callback: () => void) {
+      this.selectionChanged = callback;
+      return { dispose: () => { this.selectionChanged = undefined; } };
+    }
     bells = new Set<() => void>();
     onBell(callback: () => void) {
       this.bells.add(callback);
@@ -481,6 +486,136 @@ function adjustableSelection(index = 0) {
   return select;
 }
 
+describe('prompt navigation at shell boundaries', () => {
+  const previous = { key: 'ArrowUp', code: 'ArrowUp', ctrlKey: true };
+  const next = { key: 'ArrowDown', code: 'ArrowDown', ctrlKey: true };
+
+  async function tracker() {
+    const prompts = {
+      start: vi.fn(), stop: vi.fn(), dispose: vi.fn(), canJump: () => false,
+      jump: vi.fn(() => false), hasPrompt: vi.fn(() => true),
+    };
+    vi.spyOn(await import('../lib/terminalPrompts'), 'terminalPrompts').mockReturnValue(prompts);
+    return prompts;
+  }
+
+  it('consumes a jump and both marked boundaries, leaving unmarked keys with the shell', async () => {
+    const prompts = await tracker();
+    render();
+    await flush();
+    const field = attachFindInput();
+    prompts.jump.mockReturnValueOnce(true);
+    expect(field.press(previous).defaultPrevented).toBe(true);
+    expect(field.press({ ...previous, repeat: true }).defaultPrevented).toBe(true);
+    expect(field.press(next).defaultPrevented).toBe(true);
+    expect(prompts.jump.mock.calls).toEqual([[-1], [-1], [1]]);
+    expect(field.sent).not.toHaveBeenCalled();
+    prompts.hasPrompt.mockReturnValue(false);
+    expect(field.press({ ...next, repeat: true, ctrlKey: false }).defaultPrevented).toBe(true);
+    expect(field.press(next).defaultPrevented).toBe(false);
+    expect(field.sent).toHaveBeenCalledExactlyOnceWith('ArrowDown');
+  });
+
+  it('keeps a held jump out of a replacement pane even if the modifier was released', async () => {
+    const prompts = await tracker();
+    render();
+    await flush();
+    const left = attachFindInput();
+    expect(left.press(previous).defaultPrevented).toBe(true);
+    clickTestId('terminal-split-button');
+    clickTestId('terminal-split-new');
+    await flush();
+    const right = attachFindInput(1);
+    expect(right.press({ ...previous, repeat: true }).defaultPrevented).toBe(true);
+    expect(right.press({ ...previous, repeat: true, ctrlKey: false }).defaultPrevented).toBe(true);
+    expect(prompts.jump).toHaveBeenCalledOnce();
+    expect(right.sent).not.toHaveBeenCalled();
+    expect(right.press({ ...previous, ctrlKey: false }).defaultPrevented).toBe(false);
+    expect(right.sent).toHaveBeenCalledExactlyOnceWith('ArrowUp');
+  });
+
+  it('respects IME, a direct Find binding and a Windows leader', async () => {
+    const prompts = await tracker();
+    render();
+    await flush();
+    const field = attachFindInput();
+    expect(field.press({ ...previous, isComposing: true }).defaultPrevented).toBe(false);
+    render({ keymap: effectiveKeymap({ terminalLeader: ['F2'] }, false) });
+    await flush();
+    expect(field.press(previous).defaultPrevented).toBe(false);
+    render({ keymap: effectiveKeymap({ findInSession: ['Mod+ArrowUp'] }, false) });
+    await flush();
+    expect(field.press(previous).defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(searchInput());
+    expect(prompts.jump).not.toHaveBeenCalled();
+  });
+});
+
+describe('unselected terminal scrollback', () => {
+  const key = (name: string) => ({ key: name, code: name, shiftKey: true });
+  function scroller(index = 0) {
+    const field = attachFindInput(index);
+    const moves = { scrollToTop: vi.fn(), scrollToBottom: vi.fn(), scrollLines: vi.fn() };
+    Object.assign(terminal(index), moves);
+    return { ...field, ...moves };
+  }
+
+  it.each([1, 24])('moves to boundaries and keeps two context rows where possible at %i rows', async rows => {
+    render();
+    await flush();
+    terminal().rows = rows;
+    const field = scroller();
+    for (const name of ['Home', 'PageDown', 'PageUp', 'End']) {
+      expect(field.press(key(name)).defaultPrevented).toBe(true);
+    }
+    const step = Math.max(1, rows - 2);
+    expect(field.scrollToTop).toHaveBeenCalledOnce();
+    expect(field.scrollLines.mock.calls).toEqual([[step], [-step]]);
+    expect(field.scrollToBottom).toHaveBeenCalledOnce();
+    expect(field.sent).not.toHaveBeenCalled();
+  });
+
+  it('preserves ordinary keys, IME, custom Find and alternate buffer input', async () => {
+    render({ keymap: effectiveKeymap({ findInSession: ['Mod+Shift+Home'] }, false) });
+    await flush();
+    const field = scroller();
+    expect(field.press({ ...key('Home'), shiftKey: false }).defaultPrevented).toBe(false);
+    expect(field.press({ ...key('Home'), isComposing: true }).defaultPrevented).toBe(false);
+    expect(field.press({ ...key('End'), keyCode: 229 }).defaultPrevented).toBe(false);
+    expect(field.press({ ...key('PageUp'), altKey: true }).defaultPrevented).toBe(false);
+    act(() => terminal().switchBuffer('alternate'));
+    for (const name of ['Home', 'End', 'PageUp', 'PageDown']) {
+      expect(field.press(key(name)).defaultPrevented).toBe(false);
+    }
+    expect(field.sent).toHaveBeenCalledTimes(8);
+    expect(field.press({ ...key('Home'), ctrlKey: true }).defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(searchInput());
+    expect(field.scrollToTop).not.toHaveBeenCalled();
+    expect(field.scrollLines).not.toHaveBeenCalled();
+    expect(field.scrollToBottom).not.toHaveBeenCalled();
+  });
+
+  it('keeps held scrolling on its original surface and releases a fresh keystroke', async () => {
+    render();
+    await flush();
+    const left = scroller();
+    const page = key('PageUp');
+    left.press(page);
+    left.press({ ...page, repeat: true });
+    expect(left.scrollLines.mock.calls).toEqual([[-22], [-22]]);
+    clickTestId('terminal-split-button');
+    clickTestId('terminal-split-new');
+    await flush();
+    const right = scroller(1);
+    expect(right.press({ ...page, repeat: true }).defaultPrevented).toBe(true);
+    expect(right.press({ ...page, shiftKey: false, repeat: true }).defaultPrevented).toBe(true);
+    expect(right.sent).not.toHaveBeenCalled();
+    expect(right.scrollLines).not.toHaveBeenCalled();
+    expect(right.press({ ...page, shiftKey: false }).defaultPrevented).toBe(false);
+    expect(right.sent).toHaveBeenCalledExactlyOnceWith('PageUp');
+  });
+});
+
 describe('keyboard selection inside xterm', () => {
   const right = { key: 'ArrowRight', code: 'ArrowRight', shiftKey: true };
   it.each(['normal', 'alternate'] as const)('keeps Shift+Arrow out of a selected %s shell', async (type) => {
@@ -522,6 +657,94 @@ describe('keyboard selection inside xterm', () => {
     expect(document.activeElement).toBe(searchInput());
     expect(select).not.toHaveBeenCalled();
     expect(field.sent).toHaveBeenCalledTimes(4);
+  });
+});
+
+describe('Find placement in the terminal strip', () => {
+  function widthFixture(initial: number) {
+    let width = initial;
+    vi.stubGlobal('ResizeObserver', undefined);
+    Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, get: () => width });
+    return (value: number) => {
+      width = value;
+      act(() => window.dispatchEvent(new Event('resize')));
+    };
+  }
+
+  it('keeps the field, buttons and focus through compact, split and wide layouts', async () => {
+    const resize = widthFixture(900);
+    render();
+    await flush();
+    clickTestId('terminal-split-button');
+    clickTestId('terminal-split-new');
+    await flush();
+    await openSearchViaButton();
+    typeQuery('hit');
+    const bar = byTestId('terminal-search')!;
+    const field = searchInput();
+    const next = byTestId('terminal-search-next');
+    const group = bar.querySelector<HTMLElement>('.terminal-search-query')!;
+    expect(bar.closest('.terminal-tabstrip')).not.toBeNull();
+    expect(bar.hasAttribute('data-compact')).toBe(false);
+    expect(bar.getAttribute('data-active-side')).toBe('right');
+    resize(540);
+    expect(bar.hasAttribute('data-compact')).toBe(true);
+    expect(group.hasAttribute('data-narrow')).toBe(true);
+    expect(group.style.maxWidth).toBe('242px');
+    resize(460);
+    expect(bar.hasAttribute('data-active-side')).toBe(false);
+    expect(group.style.maxWidth).toBe('');
+    resize(900);
+    expect(bar.hasAttribute('data-compact')).toBe(false);
+    expect(searchInput()).toBe(field);
+    expect(document.activeElement).toBe(field);
+    expect(byTestId('terminal-search-next')).toBe(next);
+    expect(field?.value).toBe('hit');
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+  });
+
+  it('avoids an obscured match without repositioning on a passive result or moving the viewport', async () => {
+    widthFixture(520);
+    render();
+    await flush();
+    await openSearchViaButton();
+    const group = byTestId('terminal-search')!.querySelector<HTMLElement>('.terminal-search-query')!;
+    const shell = terminal();
+    const pane = container.querySelector<HTMLElement>('.terminal-panes')!;
+    const screen = document.createElement('div');
+    screen.className = 'xterm-screen';
+    pane.appendChild(screen);
+    const rect = (x: number, y: number, w: number, h: number) => new DOMRect(x, y, w, h);
+    vi.spyOn(pane, 'getBoundingClientRect').mockImplementation(() => rect(0, 32, 520, 496));
+    vi.spyOn(screen, 'getBoundingClientRect').mockImplementation(() => rect(0, 40, 520, 480));
+    vi.spyOn(group, 'getBoundingClientRect').mockImplementation(() => rect(
+      group.hasAttribute('data-left') ? 12 : 156, group.hasAttribute('data-bottom') ? 486 : 40, 352, 34,
+    ));
+    let x = 72;
+    let y = 18;
+    shell.buffer.active.viewportY = y;
+    Object.assign(shell, {
+      element: pane,
+      getSelectionPosition: () => ({ start: { x, y }, end: { x: x + 3, y } }),
+    });
+    typeQuery('hit');
+    expect(group.hasAttribute('data-left')).toBe(true);
+    expect(group.hasAttribute('data-bottom')).toBe(false);
+    y++;
+    clickTestId('terminal-search-next');
+    expect(group.hasAttribute('data-left')).toBe(true);
+    x = 35;
+    pressInput({ key: 'Enter' });
+    expect(group.hasAttribute('data-bottom')).toBe(true);
+    y = 41;
+    act(() => searchAddon().emit(0, 3));
+    expect(group.hasAttribute('data-bottom')).toBe(true);
+    pressInput({ key: 'ArrowUp' });
+    expect(group.hasAttribute('data-bottom')).toBe(false);
+    expect(shell.buffer.active.viewportY).toBe(18);
+    expect(xterm.scrollCalls).toHaveLength(0);
+    expect(document.activeElement).toBe(searchInput());
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
   });
 });
 
@@ -572,6 +795,261 @@ describe('Find while a terminal streams output', () => {
     expect(active.findPreviousCalls).toHaveLength(3);
     expect(searchAddon(0).findPreviousCalls).toHaveLength(0);
     expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+  });
+
+  // The addon defers a findPrevious after output or resize. Its result event
+  // would be too late to prevent replacing or clearing a manual selection.
+  function idleRefresh(index: number, query: string) {
+    const addon = searchAddon(index);
+    setTimeout(() => addon.findPrevious(query), 200);
+  }
+
+  it.each([0, 3])('preserves a manual range during an idle refresh with %i hits and permits explicit steps', async count => {
+    render();
+    await flush();
+    await openSearchViaButton();
+    const addon = searchAddon();
+    addon.autoResult = { resultIndex: count ? 0 : -1, resultCount: count };
+    typeQuery('hit');
+    if (count) {
+      visibleSelection('hit');
+      act(() => addon.emit(0, count));
+    }
+    idleRefresh(0, 'hit');
+    act(() => vi.advanceTimersByTime(200));
+    expect(addon.findPreviousCalls).toHaveLength(1);
+
+    expect(statusText()).toBe(count ? '1 / 3' : 'No matches');
+    idleRefresh(0, 'hit');
+    visibleSelection('reader choice');
+    const focus = document.activeElement;
+    const clear = terminal().clearSelectionCalls;
+    act(() => vi.advanceTimersByTime(200));
+    expect(addon.findPreviousCalls).toHaveLength(1);
+    expect(terminal().selection).toBe('reader choice');
+    expect(terminal().clearSelectionCalls).toBe(clear);
+    expect(document.activeElement).toBe(focus);
+    expect(statusText()).toBe('Find paused');
+    expect(statusTone()).toBe('idle');
+    expect(searchInput()?.getAttribute('aria-description')).toContain('Press Enter in the Find field');
+    expect(byTestId<HTMLButtonElement>('terminal-search-previous')?.disabled).toBe(false);
+    expect(byTestId<HTMLButtonElement>('terminal-search-next')?.disabled).toBe(false);
+
+    if (count) {
+      pressInput({ key: 'Enter', shiftKey: true });
+      expect(addon.findPreviousCalls).toHaveLength(2);
+      visibleSelection('another range');
+      pressInput({ key: 'Enter' });
+      expect(addon.findNextCalls).toHaveLength(2);
+    }
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+  });
+
+  it.each(['close', 'switch', 'query', 'restart'])(
+    'drops the deferred search after %s without disturbing a new selection', async change => {
+      render();
+      await flush();
+      clickTestId('terminal-split-button');
+      clickTestId('terminal-split-new');
+      await flush();
+      await openSearchViaButton();
+      typeQuery('hit');
+      const outgoing = searchAddon(1);
+      idleRefresh(1, 'hit');
+      switch (change) {
+        case 'close':
+          visibleSelection('keep this when closing', 1);
+          pressInput({ key: 'Escape' });
+          expect(terminal(1).selection).toBe('keep this when closing');
+          idleRefresh(1, '');
+          break;
+        case 'switch':
+          visibleSelection('keep this on the right', 1);
+          act(() => tabButtons()[0].click());
+          expect(terminal(1).selection).toBe('keep this on the right');
+          break;
+        case 'query': typeQuery('updated'); break;
+        case 'restart':
+          act(() => listeners.exit?.({ id: 'term-2', code: 0, signal: null }));
+          clickTestId('terminal-restart-button');
+          await flush();
+          expect(outgoing.disposed).toBe(true);
+          break;
+      }
+      const index = change === 'switch' ? 0 : 1;
+      visibleSelection('new selection', index);
+      const focus = document.activeElement;
+      const calls = terminal(index).clearSelectionCalls;
+      act(() => vi.advanceTimersByTime(200));
+      expect(outgoing.findPreviousCalls).toHaveLength(0);
+      expect(searchAddon(0).findPreviousCalls).toHaveLength(0);
+      expect(terminal(index).selection).toBe('new selection');
+      expect(terminal(index).clearSelectionCalls).toBe(calls);
+      expect(document.activeElement).toBe(focus);
+      expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([false, true])('cleans a trimmed row-zero hit only if it was never reselected (%s)', async reselected => {
+    render();
+    await flush();
+    await openSearchViaButton();
+    const shell = terminal();
+    const addon = searchAddon();
+    const marker = { line: 8, isDisposed: false, dispose: vi.fn() };
+    let row = 8;
+    Object.assign(shell, {
+      getSelectionPosition: () => shell.hasSelection()
+        ? { start: { x: 0, y: row }, end: { x: 3, y: row } } : undefined,
+      registerMarker: () => marker,
+    });
+    shell.selection = 'hit';
+    addon.autoResult = { resultIndex: 1, resultCount: 2 };
+    typeQuery('hit');
+    // Programmatic selection changes are followed by a Find result event.
+    shell.selectionChanged?.();
+    act(() => addon.emit(1, 2));
+    marker.isDisposed = true;
+    marker.line = -1;
+    row = 0;
+    shell.selection = 'own';
+    if (reselected) shell.selectionChanged?.();
+    idleRefresh(0, 'hit');
+    act(() => vi.advanceTimersByTime(200));
+    expect(addon.findPreviousCalls).toHaveLength(reselected ? 0 : 1);
+    expect(shell.selection).toBe(reselected ? 'own' : null);
+    expect(addon.clearActiveDecoration).toHaveBeenCalledTimes(reselected ? 0 : 1);
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+  });
+
+  it.each(['enter', 'previous', 'next', 'query', 'close', 'switch'])(
+    'reports a deferred refresh once and resumes on %s', async action => {
+      render();
+      await flush();
+      clickTestId('terminal-split-button');
+      clickTestId('terminal-split-new');
+      await flush();
+      await openSearchViaButton();
+      const addon = searchAddon(1);
+      addon.autoResult = { resultIndex: -1, resultCount: 0 };
+      typeQuery('arriving');
+      expect(statusText()).toBe('No matches');
+      visibleSelection('selected output', 1);
+      const field = attachFindInput(1);
+      act(() => field.field.focus());
+      const status = byTestId('terminal-search-status')!;
+      const observer = new MutationObserver(() => {});
+      observer.observe(status, { childList: true, characterData: true, subtree: true });
+      try {
+        stream(1, 10);
+        expect(statusText()).toBe('Find paused');
+        expect(status.getAttribute('aria-live')).toBe('polite');
+        expect(status.title).toContain('keep your terminal selection');
+        expect(document.activeElement).toBe(field.field);
+        expect(terminal(1).selection).toBe('selected output');
+        expect(observer.takeRecords().length).toBeGreaterThan(0);
+        addon.autoResult = { resultIndex: 0, resultCount: 2 };
+        stream(1, 20);
+        idleRefresh(1, 'arriving');
+        act(() => vi.advanceTimersByTime(250));
+        expect(observer.takeRecords()).toHaveLength(0);
+        expect(addon.findPreviousCalls).toHaveLength(0);
+        expect(terminal(1).selection).toBe('selected output');
+        expect(statusText()).toBe('Find paused');
+        expect(field.sent).not.toHaveBeenCalled();
+      } finally {
+        observer.disconnect();
+      }
+      if (action === 'close') {
+        clickTestId('terminal-search-close');
+        expect(searchInput()).toBeNull();
+        expect(terminal(1).selection).toBe('selected output');
+      } else if (action === 'switch') {
+        searchAddon(0).autoResult = { resultIndex: 0, resultCount: 4 };
+        act(() => tabButtons()[0].click());
+        expect(statusText()).toBe('1 / 4');
+        expect(terminal(1).selection).toBe('selected output');
+      } else {
+        act(() => searchInput()?.focus());
+        if (action === 'enter') pressInput({ key: 'Enter' });
+        else if (action === 'query') typeQuery('new');
+        else clickTestId('terminal-search-' + action);
+        expect(statusText()).toBe('1 / 2');
+        expect(searchInput()?.getAttribute('aria-description')).toBeNull();
+        expect(status.getAttribute('title')).toBeNull();
+      }
+      expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { name: 'last row', count: 3, retry: true },
+    { name: 'wrapped final line', count: 1000, retry: true },
+    { name: 'earlier line', count: 3, retry: false },
+    { name: 'no matches', count: 0, retry: false },
+    { name: 'no selection', count: 3, retry: false },
+    { name: 'replacement selection', count: 3, retry: false },
+    { name: 'passive refresh', count: 3, retry: false },
+    { name: 'successful first step', count: 3, retry: false },
+  ])('wraps a failed explicit Previous only from the final logical line ($name)', async ({ name, count, retry }) => {
+    render();
+    await flush();
+    await openSearchViaButton();
+    const addon = searchAddon();
+    const shell = terminal();
+    const last = shell.buffer.active.baseY + shell.rows - 1;
+    const row = name === 'wrapped final line' || name === 'earlier line' ? last - 2 : last;
+    Object.assign(shell.buffer.active, {
+      getLine: (index: number) => ({ isWrapped: index > row && name === 'wrapped final line' }),
+    });
+    Object.assign(shell, {
+      getSelectionPosition: () => shell.hasSelection()
+        ? { start: { x: 0, y: row }, end: { x: 3, y: row } } : undefined,
+    });
+    if (name !== 'no selection') shell.selection = 'hit';
+    addon.autoResult = { resultIndex: 0, resultCount: 3 };
+    typeQuery('hit');
+    addon.autoResult = { resultIndex: count - 1, resultCount: count };
+    const previous = vi.spyOn(xterm.MockSearchAddon.prototype, 'findPrevious');
+    try {
+      if (name !== 'successful first step') previous.mockImplementationOnce(() => {
+        shell.selection = name === 'replacement selection' ? 'own' : null;
+        addon.emit(-1, count);
+        return false;
+      });
+      if (name === 'passive refresh') {
+        idleRefresh(0, 'hit');
+        act(() => vi.advanceTimersByTime(200));
+      } else if (name === 'wrapped final line') clickTestId('terminal-search-previous');
+      else pressInput({ key: 'Enter', shiftKey: true });
+      expect(previous).toHaveBeenCalledTimes(retry ? 2 : 1);
+      if (retry) expect(previous.mock.calls[1]).toEqual(previous.mock.calls[0]);
+      if (name === 'replacement selection') expect(shell.selection).toBe('own');
+      if (name === 'no matches') expect(statusText()).toBe('No matches');
+      if (name === 'last row' || name === 'successful first step') expect(statusText()).toBe('3 / 3');
+      if (name === 'wrapped final line') expect(statusText()).toBe('1000 / 1000+');
+      expect(document.activeElement).toBe(searchInput());
+      expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+    } finally {
+      previous.mockRestore();
+    }
+  });
+
+  it('protects the beginning of a drag before xterm has a selection to report', async () => {
+    render();
+    await flush();
+    await openSearchViaButton();
+    typeQuery('hit');
+    const host = byTestId('terminal-xterm')!;
+    const matches = host.matches.bind(host);
+    const press = vi.spyOn(host, 'matches').mockImplementation(selector => selector === ':active' || matches(selector));
+    expect(terminal().hasSelection()).toBe(false);
+    idleRefresh(0, 'hit');
+    act(() => vi.advanceTimersByTime(200));
+    expect(searchAddon().findPreviousCalls).toHaveLength(0);
+    press.mockRestore();
+    pressInput({ key: 'Enter', shiftKey: true });
+    expect(searchAddon().findPreviousCalls).toHaveLength(1);
   });
 
   it('tracks a surviving match through trim and leaves an evicted match unselected until user navigation', async () => {
@@ -1200,6 +1678,7 @@ describe('temporary terminal selection search', () => {
     await remember();
     const value = ' private 🪴[ ';
     visibleSelection(value);
+    const clears = terminal().clearSelectionCalls;
     switch (source) {
       case 'keyboard':
         act(() => { terminal().keyHandler?.(new KeyboardEvent('keydown', { key: 'f', ctrlKey: true })); });
@@ -1218,6 +1697,7 @@ describe('temporary terminal selection search', () => {
     expect(document.activeElement).toBe(input);
     expect([input.selectionStart, input.selectionEnd]).toEqual([0, value.length]);
     expect(input.getAttribute('aria-description')).toContain('Temporary selection search');
+    expect(terminal().clearSelectionCalls).toBe(clears);
     expect(searchAddon().findNextCalls.at(-1)).toMatchObject({ term: value, options: { regex: false, wholeWord: false } });
     expect(byTestId<HTMLButtonElement>('terminal-search-regex')?.disabled).toBe(true);
     typeQuery('edited private[');
@@ -1237,6 +1717,51 @@ describe('temporary terminal selection search', () => {
     expect(clipboard).not.toHaveBeenCalled();
     expect(contractMock.writeTerminal).not.toHaveBeenCalled();
   });
+
+  it.each(['live', 'text', 'moved', 'trimmed', 'concealed', 'reselected'])(
+    'starts only the first literal lookup at the original visible selection when %s', async (change) => {
+      await remember();
+      visibleSelection('repeat');
+      const shell = terminal();
+      const addon = searchAddon();
+      const next = addon.findNext.bind(addon);
+      const starts: Array<string | null> = [];
+      vi.spyOn(addon, 'findNext').mockImplementation((...args) => {
+        starts.push(shell.selection);
+        return next(...args);
+      });
+      // Output or a selection change can arrive between opening the field
+      // and the first lookup. Even identical text can now be a different hit.
+      document.addEventListener('focusin', () => {
+        switch (change) {
+          case 'text': shell.selection = 'edited'; break;
+          case 'moved': Object.assign(shell, {
+            getSelectionPosition: () => shell.hasSelection()
+              ? { start: { x: 0, y: 1 }, end: { x: 6, y: 1 } } : undefined,
+          }); break;
+          case 'trimmed': shell.parsed(); break;
+          case 'concealed': Object.assign(shell.buffer.active, {
+            getLine: () => ({ getCell: () => ({ isInvisible: () => 1 }) }),
+          }); break;
+          case 'reselected': shell.selectionChanged?.(); break;
+        }
+      }, { once: true });
+      await openSearchViaButton();
+      expect(searchInput()?.value).toBe('repeat');
+      expect(starts).toEqual([change === 'live' ? 'repeat' : null]);
+      expect(addon.findNextCalls.at(-1)?.term).toBe('repeat');
+      visibleSelection('repeat');
+      clickTestId('terminal-search-case');
+      expect(starts).toHaveLength(2);
+      expect(starts[1]).toBeNull();
+      pressInput({ key: 'Escape' });
+      await openSearchViaButton();
+      expect(searchInput()?.value).toBe('prior');
+      expect(starts).toHaveLength(3);
+      expect(starts[2]).toBeNull();
+      expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+    },
+  );
 
   it.each(['tab', 'chat', 'alternate', 'hidden', 'restart', 'workspace'])(
     'restores the previous query on %s without passing the selection to another owner', async (change) => {

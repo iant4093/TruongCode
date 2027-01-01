@@ -1,7 +1,7 @@
-import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type Ref } from 'react';
 import { Search } from 'lucide-react';
 import { discoverCustomModels, type DiscoveryRequest } from '../contract';
-import { CUSTOM_MODEL_LIMIT, parseModelIds, type CustomProviderDraft } from '../lib/onboarding';
+import { CUSTOM_MODEL_LIMIT, gatewayDestination, parseModelIds, type CustomProviderDraft } from '../lib/onboarding';
 import {
   addGatewayModels,
   filterGatewayModels,
@@ -32,6 +32,62 @@ function navigateFormats(event: KeyboardEvent<HTMLDivElement>) {
   const next = event.key === 'Home' ? 0 : event.key === 'End' ? controls.length - 1
     : (index + (forward ? 1 : -1) + controls.length) % controls.length;
   controls[next]?.focus();
+}
+
+type GatewayApi = NonNullable<CustomProviderDraft['api']>;
+const routes = {
+  chat_completions: { label: 'Chat Completions', path: '/chat/completions' },
+  responses: { label: 'Responses', path: '/responses' },
+};
+
+export function GatewayRoute({ draft, disabled, error, onEdit, pathRef, existing }: {
+  existing: boolean;
+  draft: CustomProviderDraft; disabled: boolean; error?: string;
+  onEdit: (api?: GatewayApi) => void; pathRef: Ref<HTMLInputElement>;
+}) {
+  const { api } = draft;
+  const preview = gatewayDestination(draft);
+  function enable() {
+    const base = draft.baseUrl.trim().replace(/\/+$/, '');
+    const protocol = base.endsWith('/responses') ? 'responses' : 'chat_completions';
+    const path = routes[protocol].path;
+    onEdit({ protocol, path: base.endsWith(path) ? '/' : path });
+  }
+  return <div className="gateway-route">
+    <button type="button" className="button button-quiet onboarding-link" disabled={disabled}
+      aria-expanded={!!api} aria-controls="gateway-route-options" onClick={() => api ? onEdit() : enable()}>
+      {api ? existing ? 'Keep saved routing' : 'Use default routing' : 'Customize request path'}
+    </button>
+    {existing && !api && (
+      <p className="muted onboarding-hint">Keeps any saved request path for this address. Otherwise uses the default route.</p>
+    )}
+    <div id="gateway-route-options" hidden={!api} className="gateway-route-options">
+      {api && <>
+        <div className="segmented-control" role="group" aria-label="Request format" onKeyDown={navigateFormats}>
+          {(['chat_completions', 'responses'] as const).map((protocol) => (
+            <button key={protocol} type="button" className="button" disabled={disabled}
+              aria-pressed={api.protocol === protocol} onClick={() => {
+                if (api.protocol !== protocol) onEdit({ protocol,
+                  path: api.path === routes[api.protocol].path ? routes[protocol].path : api.path });
+              }}>
+              {routes[protocol].label}
+            </button>
+          ))}
+        </div>
+        <label className="onboarding-label" htmlFor="onboarding-custom-path">Request path</label>
+        <input className="text-input" ref={pathRef} id="onboarding-custom-path" type="text" dir="ltr"
+          value={api.path} disabled={disabled} spellCheck={false} autoComplete="off" autoCapitalize="off"
+          autoCorrect="off" aria-invalid={error ? 'true' : undefined}
+          aria-describedby={error ? 'gateway-path-hint gateway-path-error' : 'gateway-path-hint'}
+          onChange={(event) => onEdit({ ...api, path: event.target.value })} />
+        <p className="muted onboarding-hint" id="gateway-path-hint">
+          Use <code>/</code> for the exact base URL. Find models still uses the base URL.
+          {preview && <bdi className="gateway-destination mono" dir="ltr">{preview}</bdi>}
+        </p>
+        {error && <p className="onboarding-field-error" id="gateway-path-error" role="alert">{error}</p>}
+      </>}
+    </div>
+  </div>;
 }
 
 function DiscoveryHint({ format, origin, apiKey }: {

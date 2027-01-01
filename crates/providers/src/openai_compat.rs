@@ -269,6 +269,7 @@ pub struct OpenAiCompatProvider {
     config: OpenAiCompatConfig,
     provider_id: String,
     check_pdf_attachments: bool,
+    api: Option<opencode_core::model::ProviderApi>,
     model_aliases: BTreeMap<String, String>,
     cache_workspace: Option<blake3::Hash>,
     retry: RetryPolicy,
@@ -310,6 +311,7 @@ impl OpenAiCompatProvider {
             config,
             provider_id: "openai_compat".to_owned(),
             check_pdf_attachments: false,
+            api: None,
             model_aliases: BTreeMap::new(),
             cache_workspace: None,
             retry: RetryPolicy::default(),
@@ -320,6 +322,12 @@ impl OpenAiCompatProvider {
     /// models. This is independent of reasoning effort and the transport.
     pub fn with_concise_responses(mut self, enabled: bool) -> Self {
         self.concise_responses = enabled;
+        self
+    }
+
+    /// Use the specified inference path and codec independently of the URL suffix.
+    pub fn with_api_override(mut self, api: Option<&opencode_core::model::ProviderApi>) -> Self {
+        self.api = api.cloned();
         self
     }
 
@@ -431,7 +439,7 @@ impl OpenAiCompatProvider {
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header(reqwest::header::ACCEPT, "text/event-stream")
             .json(body);
-        if url == interactions::ENDPOINT && self.provider_id == "google" {
+        if self.api.is_none() && url == interactions::ENDPOINT && self.provider_id == "google" {
             let value = crate::timeout::api_key_header(&self.config.api_key)?;
             return Ok(post.header("x-goog-api-key", value));
         }
@@ -681,7 +689,8 @@ impl Provider for OpenAiCompatProvider {
     }
 
     fn supports_tool_documents(&self, model: &str) -> bool {
-        if self.model_aliases.contains_key(model)
+        if self.api.is_some()
+            || self.model_aliases.contains_key(model)
             || matches!(self.config.api_key.trim(), "" | "public")
             || !usage::direct(&self.provider_id, &self.config.base_url)
         {
@@ -703,7 +712,8 @@ impl Provider for OpenAiCompatProvider {
     fn tool_recording_input(&self, model: &str) -> Option<opencode_core::RecordingInput> {
         // Multimodal function_result is distinct from the user's audio
         // prompt. Only a direct, supported Gemini Interactions route opts in.
-        if self.provider_id != "google"
+        if self.api.is_some()
+            || self.provider_id != "google"
             || self.model_aliases.contains_key(model)
             || matches!(self.config.api_key.trim(), "" | "public")
             || !usage::direct(&self.provider_id, &self.config.base_url)
@@ -731,7 +741,9 @@ impl Provider for OpenAiCompatProvider {
     }
 
     fn uses_direct_pricing(&self, provider: &str) -> bool {
-        self.provider_id == provider && usage::direct(provider, &self.config.base_url)
+        self.api.is_none()
+            && self.provider_id == provider
+            && usage::direct(provider, &self.config.base_url)
     }
 
     fn native_compactor(&self, model: &str) -> Option<&dyn opencode_core::agent::NativeCompactor> {
@@ -739,7 +751,8 @@ impl Provider for OpenAiCompatProvider {
     }
 
     fn supports_fast_mode(&self, model: &str) -> bool {
-        !self.model_aliases.contains_key(model)
+        self.api.is_none()
+            && !self.model_aliases.contains_key(model)
             && crate::fast::eligible(
                 opencode_core::ProviderKind::OpenAiCompat,
                 &self.provider_id,
@@ -762,6 +775,39 @@ impl OpenAiCompatProvider {
         request: &CompletionRequest,
         fast: bool,
     ) -> Result<(String, Protocol, Value), ProviderError> {
+        if let Some(api) = &self.api {
+            use opencode_core::model::ProviderApi;
+            // Custom gateways only speak the declared format. Never infer a
+            // privileged route, paid service tier or alternate transport.
+            self.checkpoint_endpoint(request)?;
+            crate::tool_documents::check(self, request)?;
+            if fast {
+                crate::fast::require_eligible(false)?;
+            }
+            if Media::has_recording(request) {
+                return Err(recording::unsupported());
+            }
+            let url = crate::api_path::endpoint(&self.config.base_url, api)?;
+            let protocol = match api {
+                ProviderApi::Messages(_) => return Err(crate::api_path::invalid()),
+                ProviderApi::ChatCompletions(_) => Protocol::Chat,
+                ProviderApi::Responses(_) => {
+                    let mut scope = routes::responses_scope(
+                        &self.provider_id,
+                        &url,
+                        &request.model_id,
+                        &self.config.api_key,
+                    );
+                    scope.bind(request);
+                    Protocol::Responses {
+                        scope,
+                        report_tier: false,
+                    }
+                }
+            };
+            let body = protocol.encode(request, &url)?;
+            return Ok((url, protocol, body));
+        }
         let url = if let Some(endpoint) = self.checkpoint_endpoint(request)? {
             endpoint.to_owned()
         } else if routes::opencode_responses(
@@ -910,8 +956,9 @@ impl OpenAiCompatProvider {
                 || wire.is_empty()
                 || request.model_id.split_once('/')
                     != Some((self.provider_id.as_str(), wire.as_str()))
-                || usage::direct(&self.provider_id, &self.config.base_url)
-                || self.config.base_url.trim_end_matches('/') == interactions::ENDPOINT
+                || (self.api.is_none()
+                    && (usage::direct(&self.provider_id, &self.config.base_url)
+                        || self.config.base_url.trim_end_matches('/') == interactions::ENDPOINT))
             {
                 return Err(ProviderError::Unsupported {
                     message: "Invalid model alias for this gateway.".to_owned(),
@@ -929,16 +976,23 @@ impl OpenAiCompatProvider {
         // Reject malformed credentials before a failed upgrade could
         // disable the socket pool or fall back to another transport.
         crate::timeout::api_key_header(&self.config.api_key)?;
-        let tool_plan = self
-            .stage_tool_additions(&url, &request, &mut body)
-            .map(Box::new);
+        let tool_plan = if self.api.is_none() {
+            self.stage_tool_additions(&url, &request, &mut body)
+                .map(Box::new)
+        } else {
+            None
+        };
         let inline = tool_plan
             .as_ref()
             .is_some_and(|plan| !plan.additions.is_empty());
-        let socket = self.socket.as_ref().and_then(|pool| {
-            responses_socket::eligible(&self.provider_id, &url, &request, &body)
-                .map(|key| (pool, key))
-        });
+        let socket = self
+            .socket
+            .as_ref()
+            .filter(|_| self.api.is_none())
+            .and_then(|pool| {
+                responses_socket::eligible(&self.provider_id, &url, &request, &body)
+                    .map(|key| (pool, key))
+            });
         let media = Media::in_request(&request);
         let has_tools = !request.tools.is_empty();
         // All protocol identity, privacy and media decisions are owned now.

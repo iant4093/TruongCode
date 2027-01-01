@@ -317,7 +317,13 @@ function WorkspaceFiles({
   const preview = open && !dockFiles?.compact ? dockFiles?.preview : undefined;
   const previewHere = useCallback((path: string, fromRow = false) => {
     if (!preview) return;
-    if (filter.trim() || loading || error || answer?.request !== request) return preview(path);
+    // Keep the live filter with its workspace owner. A narrow dock parks
+    // the tree and verifies fresh results when it becomes visible again.
+    if (filter.trim()) {
+      const position: DockTreePosition = { path, expanded: [], offset: null, beside: true };
+      return preview(path, position);
+    }
+    if (loading || error || answer?.request !== request) return preview(path);
     const view = viewport.current;
     const row = rowRefs.current.get(path);
     const offset = view && row && view.contains(row) ? rowOffset(view, row) : null;
@@ -744,16 +750,19 @@ function WorkspaceFiles({
   }
 
   function handleTreeKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
-    if (event.altKey || event.ctrlKey || event.metaKey) return;
-    if (event.key === 'PageDown' || event.key === 'PageUp') {
-      if (!open || loading || error || filter.trim() || answer?.request !== request ||
-          event.defaultPrevented || event.shiftKey || event.nativeEvent.isComposing ||
-          event.nativeEvent.keyCode === 229 || event.getModifierState('AltGraph') || !windowVisible() ||
-          event.currentTarget.closest('[hidden],[inert]')) return;
-      const path = activeTreePathRef.current;
+    const page = event.key === 'PageDown' || event.key === 'PageUp';
+    if ((!page && !isTreeKey(event.key)) || event.defaultPrevented || event.altKey || event.ctrlKey ||
+        event.metaKey || event.shiftKey || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 ||
+        event.getModifierState('AltGraph') || !open || loading || error || filter.trim() || answer?.request !== request ||
+        !windowVisible() || !document.hasFocus() || event.currentTarget.closest('[hidden],[inert]')) return;
+    const path = activeTreePathRef.current;
+    const row = path && rowRefs.current.get(path);
+    // A queued key must belong to this exact row, even if focus moved
+    // between dispatch and bubbling. Repeat navigation, never activation.
+    if (!row || row !== event.target || document.activeElement !== row) return;
+    if (page) {
       const index = rows.findIndex(row => row.path === path);
-      const row = path && rowRefs.current.get(path);
-      if (!row || row !== event.target || document.activeElement !== row || index < 0) return;
+      if (index < 0) return;
       const view = event.currentTarget;
       const neighbor = row.nextElementSibling ?? row.previousElementSibling;
       const box = row.getBoundingClientRect();
@@ -774,8 +783,12 @@ function WorkspaceFiles({
       pageAnchor.current = { request, index: target, top: view.scrollTop, offset };
       return;
     }
-    if (!isTreeKey(event.key)) return;
-    const result = handleTreeKey(rows, activeTreePathRef.current, event.key, expanded);
+    if (event.repeat && (event.key === 'Enter' || event.key === ' ')) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    const result = handleTreeKey(rows, path, event.key, expanded);
     if (result === null) return;
     event.preventDefault();
     event.stopPropagation();
@@ -839,7 +852,7 @@ function WorkspaceFiles({
     const copy = filePathMenu(listed ? filePaths(workspacePath, row.path) : null, current, focus);
     const peek: ContextMenuItem | null = isFile && listed && preview && canPreviewSource(workspacePath, row.path)
       ? { id: 'file-preview-source', label: 'Preview beside chat', icon: Eye,
-          shortcut: filtered ? undefined : 'Alt+Enter', onSelect: () => { if (current()) previewHere(row.path, !filtered); } }
+          shortcut: 'Alt+Enter', onSelect: () => { if (current()) previewHere(row.path, !filtered); } }
       : null;
     const inspect: ContextMenuItem | null = isFile && focus && review && git?.files.has(row.path)
       ? {
@@ -1068,11 +1081,12 @@ function WorkspaceFiles({
         open={open && !parked}
         value={filter}
         onChange={setFilter}
-        activePath={activePath}
+        activePath={beside ? dockFiles?.current ?? null : activePath}
         watchTick={watchTick}
         refreshTick={refreshTick}
         onRefresh={refresh}
         onOpenFile={onOpenFile}
+        onPreview={preview ? previewHere : undefined}
         workspace={workspacePath}
         prepareMention={prepareMention}
         onMenu={(event, file, mention, option) => openRowMenu(event, { ...file, kind: 'file' }, true, mention, option)}

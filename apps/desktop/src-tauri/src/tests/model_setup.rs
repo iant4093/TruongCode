@@ -161,6 +161,43 @@ async fn model_setup_keeps_pending_draft_and_rejects_implicit_key_replacement() 
 }
 
 #[tokio::test]
+async fn model_setup_rejects_api_only_changes_before_saving_a_key() {
+    use opencode_core::model::{ModelCatalog, ProviderApi};
+    let fixture = SetupFixture::new("http://127.0.0.1:9");
+    let path = fixture.paths.model_catalog.as_ref().unwrap();
+    let mut rows: ModelCatalog = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let index = rows
+        .providers
+        .iter()
+        .position(|p| p.id == "openai")
+        .unwrap();
+    rows.providers[index].api = Some(ProviderApi::Responses("private/infer".into()));
+    let original = toml::to_string(&rows).unwrap();
+    std::fs::write(path, &original).unwrap();
+    let app = start(&fixture).await;
+    let before = fixture.global_config();
+    let auth = std::fs::read(&fixture.paths.auth_file).unwrap();
+    for api in [
+        ProviderApi::Responses("private/moved".into()),
+        ProviderApi::ChatCompletions("private/infer".into()),
+    ] {
+        let route = prepare(&app).await;
+        assert!(!serde_json::to_string(&route).unwrap().contains("private"));
+        rows.providers[index].api = Some(api);
+        std::fs::write(path, toml::to_string(&rows).unwrap()).unwrap();
+        let error = app
+            .complete_model_setup(route.review_id, Some("private-key"))
+            .await
+            .unwrap_err();
+        assert!(!error.contains("private"));
+        assert_eq!(fixture.global_config(), before);
+        assert_eq!(std::fs::read(&fixture.paths.auth_file).unwrap(), auth);
+        std::fs::write(path, &original).unwrap();
+    }
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn model_setup_detects_catalog_project_and_session_edits_before_persisting() {
     let fixture = SetupFixture::new("http://127.0.0.1:9");
     let app = start(&fixture).await;

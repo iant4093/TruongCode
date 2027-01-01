@@ -6,7 +6,8 @@ use opencode_core::{ProviderError, ProviderKind, ProviderSpec};
 /// Determine catalog eligibility without constructing an HTTP client or
 /// resolving credentials. The adapters recheck the same allowlist on send.
 pub fn supports_fast_mode(provider: &ProviderSpec, model: &str) -> bool {
-    !provider.model_aliases.contains_key(model)
+    provider.api.is_none()
+        && !provider.model_aliases.contains_key(model)
         && eligible(provider.kind, &provider.id, &provider.base_url, model)
 }
 

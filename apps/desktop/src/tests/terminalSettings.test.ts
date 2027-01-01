@@ -4,6 +4,7 @@
 
 import { describe, expect, it } from 'vitest';
 import type { TerminalShellInfo } from '../contract';
+import { parsePreferences } from '../lib/preferences';
 import {
   DEFAULT_TERMINAL_SHELL,
   TERMINAL_FONT_SIZE_DEFAULT,
@@ -18,6 +19,7 @@ import {
   isTerminalShellId,
   normalizeTerminalFontSize,
   normalizeTerminalShell,
+  terminalLaunchChoice,
   sanitizeTerminalShells,
   stepTerminalFontSize,
   terminalFontSizeLabel,
@@ -47,6 +49,8 @@ describe('T96 terminal shell ids', () => {
       'pwsh',
       'powershell',
       'cmd',
+      'gitbash',
+      'wsl',
     ]);
     expect(TERMINAL_SHELL_IDS[0]).toBe('default');
     // Only plain lowercase ids: no flags, separators, whitespace or commands.
@@ -247,4 +251,56 @@ describe('T96 effective shell + Default fallback', () => {
       ),
     ).toBe('Default (not found)');
   });
+});
+
+it('requires explicit Windows shell mark opt-ins and keeps the legacy request when off', () => {
+  const prefs = parsePreferences({ terminalPwshMarks: 'true', terminalPowerShellMarks: 1, terminalCmdMarks: true });
+  expect(prefs).toMatchObject({ terminalPwshMarks: false, terminalPowerShellMarks: false, terminalCmdMarks: true });
+  expect(parsePreferences({})).toMatchObject({
+    terminalPwshMarks: false, terminalPowerShellMarks: false, terminalCmdMarks: false,
+  });
+  const marks = { pwsh: false, powershell: false, cmd: true };
+  for (const id of TERMINAL_SHELL_IDS) expect(terminalLaunchChoice(id)).toBe(id);
+  for (const id of ['cmd', 'default'] as const) {
+    expect(terminalLaunchChoice(id, marks)).toEqual({ id, marks });
+  }
+  for (const id of ['zsh', 'sh', 'bash', 'powershell', 'pwsh'] as const) {
+    expect(terminalLaunchChoice(id, marks)).toBe(id);
+  }
+  expect(terminalLaunchChoice('default', { ...marks, cmd: false })).toBe('default');
+});
+
+it('offers Git Bash only by its curated id and never maps its marks to the Windows default', () => {
+  const marks = { pwsh: false, powershell: false, cmd: false, gitbash: true };
+  expect(parsePreferences({ terminalGitBashMarks: 'true' }).terminalGitBashMarks).toBe(false);
+  expect(parsePreferences({ terminalGitBashMarks: true }).terminalGitBashMarks).toBe(true);
+  expect(terminalLaunchChoice('gitbash', marks)).toEqual({ id: 'gitbash', marks });
+  expect(terminalLaunchChoice('gitbash', { ...marks, gitbash: false })).toBe('gitbash');
+  expect(terminalLaunchChoice('default', marks)).toBe('default');
+  const unavailable = [row({ id: 'gitbash', label: 'gitbash', available: false })];
+  expect(terminalShellOptionLabel(unavailable[0])).toBe('Git Bash (not available)');
+  expect(terminalShellFallbackNote('gitbash', unavailable)).toBe("Git Bash isn't available here — new terminals use Default.");
+  expect(effectiveTerminalShell('gitbash', unavailable)).toBe('default');
+  expect(effectiveTerminalShell('gitbash', [row({ id: 'gitbash', available: true })])).toBe('gitbash');
+  for (const bad of ['git-bash', 'gitbash.exe', 'bash.exe', 'gitbash -i']) {
+    expect(normalizeTerminalShell(bad)).toBe('default');
+  }
+});
+
+it('only forwards WSL Bash integration for the explicitly selected distribution launcher', () => {
+  const marks = { pwsh: false, powershell: false, cmd: false, wsl: true };
+  expect(parsePreferences({ terminalWslMarks: 'true' }).terminalWslMarks).toBe(false);
+  expect(parsePreferences({ terminalWslMarks: true }).terminalWslMarks).toBe(true);
+  expect(terminalLaunchChoice('wsl', marks)).toEqual({ id: 'wsl', marks });
+  expect(terminalLaunchChoice('wsl', { ...marks, wsl: false })).toBe('wsl');
+  expect(terminalLaunchChoice('default', marks)).toBe('default');
+  expect(terminalLaunchChoice('gitbash', marks)).toBe('gitbash');
+  const unavailable = [row({ id: 'wsl', label: 'wsl', available: false })];
+  expect(terminalShellOptionLabel(unavailable[0])).toBe('WSL (not available)');
+  expect(terminalShellFallbackNote('wsl', unavailable)).toBe("WSL isn't available here — new terminals use Default.");
+  expect(effectiveTerminalShell('wsl', unavailable)).toBe('default');
+  expect(effectiveTerminalShell('wsl', [row({ id: 'wsl', available: true })])).toBe('wsl');
+  for (const bad of ['wsl.exe', 'wsl -d ubuntu', 'wsl --install']) {
+    expect(normalizeTerminalShell(bad)).toBe('default');
+  }
 });

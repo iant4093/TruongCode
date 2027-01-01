@@ -10,10 +10,12 @@
 // workspace step; `complete_setup` saves the user catalog + key + global config
 // and opens the workspace in one call, without a restart.
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { FormEvent } from 'react';
-import { GatewayModels } from './GatewayModels';
+import type { FormEvent, FormHTMLAttributes, SyntheticEvent } from 'react';
+import { GatewayModels, GatewayRoute } from './GatewayModels';
 import { environmentOnly, missingEnvironment } from '../lib/setupValidation';
-import { CustomModelReview, CustomModelSummary } from './CustomModelReview';
+import {
+  CustomModelReview, CustomModelSummary, GatewayReplacementReview, SavedGatewayModels,
+} from './CustomModelReview';
 import { editGatewayReview, gatewayRows, type GatewayReview } from '../lib/gatewayDiscovery';
 import { mediaLabel } from '../lib/inputMedia';
 import {
@@ -50,6 +52,7 @@ import {
   pickWorkspaceDirectory,
   type CustomProviderInput,
   type DiscoveryRequest,
+  type GatewayReplacement,
   type SetupInfo,
   type SetupModel,
   type SetupProvider,
@@ -70,6 +73,7 @@ import {
   buildCustomSetupRequest,
   canChangeStoredKey,
   canKeepStoredKey,
+  customSetupSummary,
   connectHeading,
   filterModels,
   formatContextWindow,
@@ -86,10 +90,16 @@ import {
   providerBrowser,
   providerById,
   resolveSetupDestination,
+  gatewayDestination,
+  gatewayReplacement,
+  missingGatewayModels,
   reservedGateway,
   sameSetupRoute,
+  setupRouteRevision,
   setupProviderMatch,
   setupWorkspaceKey,
+  slugifyProviderId,
+  type CompleteSetupRequest,
   type SetupDestination,
   providerAccessHint,
   providerBlurb,
@@ -317,6 +327,34 @@ function ModelOption({
   );
 }
 
+// Enter accepts an IME candidate before the user is ready to submit. Some
+// WebViews send a submit event without a matching composing keydown.
+function useSetupFormComposition(step: OnboardingStep): FormHTMLAttributes<HTMLFormElement> {
+  const composing = useRef<EventTarget | null>(null);
+  useLayoutEffect(() => { composing.current = null; }, [step]);
+  function end(event: SyntheticEvent<HTMLFormElement>) {
+    if (composing.current === event.target) composing.current = null;
+  }
+  return {
+    onCompositionStartCapture: (event) => { composing.current = event.target; },
+    onCompositionEndCapture: end,
+    onBlurCapture: end,
+    onKeyDownCapture: (event) => {
+      if (event.key !== 'Enter' ||
+          (event.target !== composing.current && !event.nativeEvent.isComposing && event.keyCode !== 229)) return;
+      event.preventDefault();
+      event.stopPropagation();
+    },
+    onSubmitCapture: (event) => {
+      const source = composing.current;
+      if (source instanceof Node && event.currentTarget.contains(source)) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    },
+  };
+}
+
 export function SetupView({
   startupError,
   onReady,
@@ -347,6 +385,7 @@ export function SetupView({
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [step, setStep] = useState<OnboardingStep>('provider');
+  const formComposition = useSetupFormComposition(step);
   const [providerId, setProviderId] = useState<string | null>(null);
   const [modelId, setModelId] = useState('');
   const [apiKey, setApiKey] = useState('');
@@ -368,6 +407,11 @@ export function SetupView({
   const [customKeyCleared, setCustomKeyCleared] = useState(false);
   const [discoveryFormat, setDiscoveryFormat] = useState<DiscoveryRequest['format']>('openai');
   const [review, setReview] = useState<GatewayReview | null>(null);
+  const [replacement, setReplacement] = useState<{ change: GatewayReplacement; approved: boolean } | null>(null);
+  const returnToModels = useRef(false);
+  // A typed replacement request is valid only for this immutable form and
+  // setup snapshot. Back navigation or any edit requires another review.
+  useLayoutEffect(() => setReplacement(null), [customInput, info, step, workspace]);
 
   const [keyError, setKeyError] = useState<string | null>(null);
   const [modelError, setModelError] = useState<string | null>(null);
@@ -379,6 +423,7 @@ export function SetupView({
   const workspaceInputRef = useRef<HTMLInputElement>(null);
   const customIdRef = useRef<HTMLInputElement>(null);
   const customUrlRef = useRef<HTMLInputElement>(null);
+  const customPathRef = useRef<HTMLInputElement>(null);
   const customModelsRef = useRef<HTMLTextAreaElement>(null);
   const customContextRef = useRef<HTMLInputElement>(null);
   const providerSearchRef = useRef<HTMLInputElement>(null);
@@ -388,6 +433,7 @@ export function SetupView({
   const modelSearchRef = useRef<HTMLInputElement>(null);
   const composingModel = useRef(false);
   const owner = useRef<symbol | null>(null);
+  const submitting = useRef<symbol | null>(null);
 
   // Initial load: fetch setup info, prefill the workspace and preselect the
   // backend-preferred provider. Retry bumps `attempt` and re-runs this effect.
@@ -452,6 +498,8 @@ export function SetupView({
 
   const provider = info === null ? null : providerById(info, providerId);
   const reserved = !!info && reservedGateway(info, customDraft.id);
+  const gatewayId = slugifyProviderId(customDraft.id);
+  const existingCustom = info?.providers.find((entry) => entry.custom && entry.id.toLowerCase() === gatewayId);
   const hasProviders = info !== null && info.providers.length > 0;
   const providerForStep = customActive ? null : provider;
 
@@ -482,38 +530,40 @@ export function SetupView({
   // Move focus to the step heading after navigating so keyboard and
   // screen-reader users land at the top of the new step.
   useEffect(() => {
-    if (step !== 'provider' || loadError) headingRef.current?.focus();
+    if (step === 'custom' && returnToModels.current && !loadError) {
+      returnToModels.current = false;
+      customModelsRef.current?.focus();
+    } else if (step !== 'provider' || loadError) headingRef.current?.focus();
   }, [step, loadError]);
 
-  // Best-effort refresh after a failed submit so key detection stays accurate
-  // (for example, the key was saved but the runtime build failed). A removed
-  // provider must lead to recovery, never a workspace page with no selection.
-  async function refreshInfo() {
+  function requireSetupReview() {
+    setInfo(null);
+    setApiKey('');
+    setCustomInput(null);
+    setCustomDraft(EMPTY_CUSTOM_PROVIDER_DRAFT);
+    setReview(null);
+    setShowKey(false);
+    setBusy(false);
+    setLoadError('Could not verify the selected provider and model. Review the provider again before saving.');
+  }
+
+  // A failed save may itself have changed the catalog or key source. Do not
+  // silently rebind a staged key to the revision returned by a refresh.
+  async function refreshInfo(request: CompleteSetupRequest) {
     if (!info || !provider) return;
     const ticket = owner.current;
     try {
       const next = await getSetupInfo();
       if (owner.current !== ticket) return;
-      const updated = providerById(next, provider.id);
-      if (updated?.models.some((model) => model.id === modelId) && !missingEnvironment(updated) &&
-          environmentOnly(updated) === environmentOnly(provider) &&
-          (!destination || (setupWorkspaceKey(info) === destination.workspace &&
-            resolveSetupDestination(next, { action: provider, workspace: destination.workspace })))) {
+      if ((!destination || setupWorkspaceKey(info) === destination.workspace) &&
+          sameSetupRoute(info, next, request)) {
         setInfo(next);
-        if (updated.key_source !== 'missing') {
-          setChanging(false);
-          setApiKey('');
-          setShowKey(false);
-        }
         return;
       }
     } catch {
       if (owner.current !== ticket || !destination) return;
     }
-    setInfo(null);
-    setApiKey('');
-    setShowKey(false);
-    setLoadError('Could not verify the selected provider and model. Review the provider again before saving.');
+    requireSetupReview();
   }
 
   function clearTransientErrors() {
@@ -636,6 +686,7 @@ export function SetupView({
     if (result.input === null) {
       if (result.errors.id) customIdRef.current?.focus();
       else if (result.errors.baseUrl) customUrlRef.current?.focus();
+      else if (result.errors.api) customPathRef.current?.focus();
       else if (result.errors.modelIds) customModelsRef.current?.focus();
       else if (result.errors.contextWindow) customContextRef.current?.focus();
       return;
@@ -650,21 +701,34 @@ export function SetupView({
   }
 
   function backFromWorkspace() {
-    if (busy) return;
+    if (busy || browsing) return;
     setSubmitError(null);
     setWorkspaceError(null);
     if (customActive) setCustomInput(null);
     setStep(customActive ? 'custom' : 'connect');
   }
 
-  function patchCustom(field: keyof CustomProviderDraft, value: string) {
+  function editCustomRoute(api?: CustomProviderInput['api']) {
+    if (busy) return;
+    if (customDraft.apiKey) {
+      setCustomKeyCleared(true);
+      setShowKey(false);
+    }
+    setReview(null);
+    setCustomInput(null);
+    setCustomDraft((draft) => ({ ...draft, apiKey: '', api }));
+    setCustomErrors((errors) => ({ ...errors, api: undefined }));
+    setSubmitError(null);
+  }
+
+  function patchCustom(field: Exclude<keyof CustomProviderDraft, 'api'>, value: string) {
     // Do not silently forward a previously typed key to an edited endpoint.
     const blocked = field === 'id' && info && reservedGateway(info, value);
-    const clearKey = customDraft.apiKey !== '' &&
-      (blocked || (field === 'baseUrl' && customDraft.baseUrl.trim() !== value.trim()));
+    const clearKey = blocked || (field === 'id' && gatewayId !== slugifyProviderId(value)) ||
+      (field === 'baseUrl' && customDraft.baseUrl.trim() !== value.trim());
     if (clearKey) {
       setShowKey(false);
-      setCustomKeyCleared(true);
+      if (customDraft.apiKey) setCustomKeyCleared(true);
     } else if (field === 'apiKey') {
       setCustomKeyCleared(false);
     }
@@ -687,9 +751,34 @@ export function SetupView({
     if (submitError !== null) setSubmitError(null);
   }
 
+  function includeSavedModels(ids: string[]) {
+    if (busy || browsing) return;
+    if (step === 'workspace') {
+      returnToModels.current = true;
+      backFromWorkspace();
+    } else {
+      customModelsRef.current?.focus();
+    }
+    patchCustom('modelIdsText', ids.join('\n'));
+  }
+
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy || !info || step !== 'workspace' || !owner.current || (customActive && reserved)) return;
+    // A second native submit can arrive before React commits disabled
+    // controls. A late response must not unlock a newer setup owner.
+    const ticket = owner.current;
+    if (!ticket || submitting.current === ticket) return;
+    submitting.current = ticket;
+    try {
+      await saveSetup();
+    } finally {
+      if (submitting.current === ticket) submitting.current = null;
+    }
+  }
+
+  async function saveSetup() {
+    if (busy || browsing || !info || step !== 'workspace' || !owner.current || (customActive && reserved)) return;
+    if (replacement && (!replacement.approved || replacement.change.provider !== customInput?.id)) return;
     const nextWorkspaceError = validateWorkspacePath(workspace);
     setWorkspaceError(nextWorkspaceError);
     setSubmitError(null);
@@ -703,7 +792,9 @@ export function SetupView({
         setSubmitError('Custom provider details are missing. Go back and review.');
         return;
       }
-      request = buildCustomSetupRequest(customInput, workspace);
+      request = buildCustomSetupRequest(replacement
+        ? { ...customInput, confirmReplace: replacement.change.review }
+        : customInput, workspace);
     } else {
       if (provider === null || missingEnvironment(provider)) return;
       request = buildCompleteSetupRequest({
@@ -716,7 +807,8 @@ export function SetupView({
     }
     const ticket = owner.current;
     setBusy(true);
-    if (customActive || request.apiKey || (provider && environmentOnly(provider))) {
+    const routeRevision = setupRouteRevision(info, request);
+    if (routeRevision !== undefined || customActive || request.apiKey || (provider && environmentOnly(provider))) {
       const fresh = await getSetupInfo().catch(() => null);
       if (owner.current !== ticket) return;
       if (!fresh) {
@@ -724,28 +816,32 @@ export function SetupView({
         setBusy(false);
         return;
       }
-      if (!sameSetupRoute(info, fresh, request)) {
-        setInfo(null);
-        setApiKey('');
-        setCustomInput(null);
-        setCustomDraft(EMPTY_CUSTOM_PROVIDER_DRAFT);
-        setReview(null);
-        setShowKey(false);
-        setBusy(false);
-        setLoadError('Could not verify the selected provider and model. Review the provider again before saving.');
+      if (routeRevision === null || !sameSetupRoute(info, fresh, request)) {
+        requireSetupReview();
         return;
       }
     }
     try {
-      const snapshot = await completeSetup(request);
+      const snapshot = await completeSetup({ ...request, routeRevision });
       if (owner.current === ticket) onReady(snapshot);
     } catch (reason) {
       if (owner.current !== ticket) return;
+      if (request.customProvider && reason && typeof reason === 'object' && !(reason instanceof Error)) {
+        const change = gatewayReplacement(reason, existingCustom);
+        if (!change) {
+          requireSetupReview();
+          return;
+        }
+        setReplacement({ change, approved: false });
+        setBusy(false);
+        return;
+      }
+      setReplacement(null);
       const message = describeError(reason);
       setSubmitError(request.apiKey && message.includes(request.apiKey)
         ? 'Setup failed. Check the provider details and try again.'
         : message);
-      if (!customActive) await refreshInfo();
+      if (!customActive) await refreshInfo(request);
       if (owner.current === ticket) setBusy(false);
     }
   }
@@ -1020,11 +1116,10 @@ export function SetupView({
     const bundledIds = info.providers.filter((entry) => !entry.custom).map((entry) => entry.id);
     const validation = validateCustomProvider(customDraft, bundledIds);
     const normalizedId = validation.normalizedId;
+    const missing = missingGatewayModels(existingCustom, validation.modelIds);
     const defaultContext = Number(customDraft.contextWindowText.trim() || '128000');
     const reviewRows = validation.errors.contextWindow ? [] : gatewayRows(review, validation.modelIds, defaultContext);
-    const existingCustom = info.providers.some(
-      (entry) => entry.custom && entry.id === normalizedId,
-    );
+    const reviewContext = existingCustom && !customDraft.contextWindowText.trim() ? undefined : defaultContext;
     return (
       <div className="onboarding-view onboarding-custom-view">
         <button
@@ -1046,6 +1141,7 @@ export function SetupView({
           <p className="onboarding-subtitle">Any OpenAI-compatible endpoint — local or hosted.</p>
         </header>
         <form
+          {...formComposition}
           className="card onboarding-card"
           onSubmit={(event) => {
             event.preventDefault();
@@ -1076,13 +1172,13 @@ export function SetupView({
                 aria-describedby="onboarding-custom-id-hint"
               />
               <p id="onboarding-custom-id-hint" className="muted onboarding-hint">
-                Lowercase ID; built-in IDs are reserved.
+                Built-in IDs are reserved.
                 {normalizedId && normalizedId !== customDraft.id.trim() && (
                   <> Saved as <code>{normalizedId}</code>.</>
                 )}{' '}
                 {reserved ? (
                   <strong role="alert">This provider only uses the environment. Choose a different ID.</strong>
-                ) : 'Reusing an ID replaces it. Use a new ID when switching a saved key to another gateway.'}
+                ) : 'Use a new ID for a different gateway.'}
                 {!reserved && existingCustom && (
                   <> <strong>This updates your existing custom provider `{normalizedId}`.</strong></>
                 )}
@@ -1123,6 +1219,9 @@ export function SetupView({
                   {customErrors.baseUrl}
                 </p>
               )}
+              <GatewayRoute draft={customDraft} disabled={busy} existing={!!existingCustom}
+                error={customErrors.api && validation.errors.api}
+                pathRef={customPathRef} onEdit={editCustomRoute} />
             </section>
 
             <section className="onboarding-section">
@@ -1138,7 +1237,7 @@ export function SetupView({
                   type={showKey ? 'text' : 'password'}
                   value={customDraft.apiKey}
                   onChange={(event) => patchCustom('apiKey', event.target.value)}
-                  placeholder="Leave blank for local servers"
+                  placeholder={existingCustom ? 'Optional replacement key' : 'Leave blank for local servers'}
                   autoComplete="off"
                   autoCapitalize="off"
                   autoCorrect="off"
@@ -1160,7 +1259,9 @@ export function SetupView({
               </div>
               <p id="onboarding-custom-key-hint" className="muted onboarding-hint">
                 {customKeyCleared && <strong role="status">Key cleared. Re-enter it if needed. </strong>}
-                Leave blank for local servers. Setup uses a placeholder when no key is required.
+                {existingCustom
+                  ? 'Leave blank to keep the key setting for an unchanged route.'
+                  : 'Leave blank for local servers. Setup uses a placeholder when no key is required.'}
               </p>
             </section>
 
@@ -1186,12 +1287,14 @@ export function SetupView({
               />
               <p id="onboarding-custom-models-hint" className="muted onboarding-hint">
                 One per line or comma-separated. The first becomes your global default model.
+                {existingCustom && <> <strong>This replaces the saved model list. Include every model you want to keep.</strong></>}
               </p>
               {customErrors.modelIds && (
                 <p className="onboarding-field-error" role="alert">
                   {customErrors.modelIds}
                 </p>
               )}
+              {missing && <SavedGatewayModels saved={missing} onInclude={includeSavedModels} />}
               <GatewayModels
                 key={JSON.stringify([fromProject, reconfigure])}
                 draft={customDraft}
@@ -1220,14 +1323,16 @@ export function SetupView({
                 inputMode="numeric"
                 value={customDraft.contextWindowText}
                 onChange={(event) => patchCustom('contextWindowText', event.target.value)}
-                placeholder="128000"
+                placeholder={existingCustom ? 'Saved or default context' : '128000'}
                 autoComplete="off"
                 disabled={busy}
                 aria-invalid={customErrors.contextWindow ? 'true' : undefined}
                 aria-describedby="onboarding-custom-context-hint"
               />
               <p id="onboarding-custom-context-hint" className="muted onboarding-hint">
-                Defaults to <code>128000</code>.
+                {existingCustom
+                  ? <>Leave blank to keep matching model limits on the same route. New models default to <code>128000</code>.</>
+                  : <>Defaults to <code>128000</code>.</>}
               </p>
               {customErrors.contextWindow && (
                 <p className="onboarding-field-error" role="alert">
@@ -1237,7 +1342,7 @@ export function SetupView({
             </section>
 
             {review && reviewRows.length > 0 && (
-              <CustomModelReview review={review} rows={reviewRows} context={defaultContext}
+              <CustomModelReview review={review} rows={reviewRows} context={reviewContext} existing={!!existingCustom}
                 onChoose={(selected) => setReview({ ...review, selected })} />
             )}
             </>}
@@ -1308,6 +1413,7 @@ export function SetupView({
         </header>
 
         <form
+          {...formComposition}
           className="card onboarding-card"
           onSubmit={(event) => {
             event.preventDefault();
@@ -1613,25 +1719,17 @@ export function SetupView({
     : info.providers.some((entry) => entry.id !== workspaceProvider!.id && entry.label === workspaceProvider!.label)
       ? `${workspaceProvider!.label} (${workspaceProvider!.id})`
       : workspaceProvider!.label;
-  const firstReport = customInput?.modelSettings?.find((row) => row.id === customInput.modelIds[0]);
-  const firstContext = firstReport?.contextWindow ?? customInput?.contextWindow ?? 128_000;
-  const firstInput = firstReport?.maxInput == null ? ''
-    : ' · ' + Math.min(firstReport.maxInput, firstContext).toLocaleString() + ' input';
-  const summaryModelMeta = customActive
-    ? `${customInput?.modelIds[0] ?? ''} · ${firstContext.toLocaleString()} context${firstInput} · ${firstReport?.tools === false ? 'Chat only' : 'Custom'}`
-    : (() => {
-        const found = workspaceProvider!.models.find((model) => model.id === modelId);
-        if (found === null || found === undefined) return modelId;
-        const label = found.label.normalize();
-        const duplicate = workspaceProvider!.models.some((model) => model !== found && model.label.normalize() === label);
-        const name = duplicate ? `${found.label} (${found.id})` : found.label;
-        return modelOptionLabel(found, name) + (found.reasoning ? ' · Reasoning' : '');
-      })();
-  const summaryKey = customActive
-    ? customInput?.apiKey
-      ? 'Key ready to save'
-      : 'No key needed'
-    : keySummaryFor(workspaceProvider!, apiKey, changing);
+  const retained = replacement?.change.endpointChanged ? undefined : existingCustom;
+  const summary = customActive && customInput ? customSetupSummary(customInput, retained) : null;
+  const summaryModelMeta = summary?.model ?? (() => {
+    const found = workspaceProvider!.models.find((model) => model.id === modelId);
+    if (found === null || found === undefined) return modelId;
+    const label = found.label.normalize();
+    const duplicate = workspaceProvider!.models.some((model) => model !== found && model.label.normalize() === label);
+    const name = duplicate ? `${found.label} (${found.id})` : found.label;
+    return modelOptionLabel(found, name) + (found.reasoning ? ' · Reasoning' : '');
+  })();
+  const summaryKey = summary?.key ?? keySummaryFor(workspaceProvider!, apiKey, changing);
 
   return (
     <div className="onboarding-view onboarding-workspace-view">
@@ -1639,7 +1737,7 @@ export function SetupView({
         type="button"
         className="button button-quiet onboarding-back"
         onClick={backFromWorkspace}
-        disabled={busy}
+        disabled={busy || browsing}
       >
         <ArrowLeft size={14} aria-hidden="true" />
         {customActive ? 'Custom provider' : 'Key & model'}
@@ -1681,12 +1779,25 @@ export function SetupView({
             {summaryKey}
           </span>
         </div>
+        {customActive && customInput?.api && (
+          <div className="onboarding-hint gateway-route-summary">
+            {customInput.api.protocol === 'responses' ? 'Responses' : 'Chat Completions'}
+            <bdi className="gateway-destination mono" dir="ltr">{gatewayDestination(customInput)}</bdi>
+          </div>
+        )}
+        {customActive && retained && !customInput?.api && (
+          <div className="onboarding-hint gateway-route-summary">
+            Keeps any saved route for this address. Matching models on that route keep settings you leave blank.
+          </div>
+        )}
         {customActive && review && customInput?.modelSettings && (
-          <CustomModelSummary source={review.source} rows={customInput.modelSettings} context={customInput.contextWindow ?? 128_000} />
+          <CustomModelSummary source={review.source} rows={customInput.modelSettings} existing={!!retained}
+            context={customInput.contextWindow ?? (retained ? undefined : 128_000)} />
         )}
       </div>
 
       <form
+        {...formComposition}
         className="card onboarding-card"
         onSubmit={submit}
         noValidate
@@ -1741,6 +1852,11 @@ export function SetupView({
             )}
           </section>
 
+          {replacement && existingCustom && customInput && (
+            <GatewayReplacementReview change={replacement.change} provider={existingCustom} ids={customInput.modelIds}
+              approved={replacement.approved} disabled={busy || browsing} onInclude={includeSavedModels}
+              onApprove={(approved) => setReplacement({ ...replacement, approved })} />
+          )}
           {submitError !== null && (
             <div className="error-banner onboarding-submit-error" role="alert">
               <CircleAlert size={15} aria-hidden="true" />
@@ -1756,15 +1872,15 @@ export function SetupView({
             <button
               type="submit"
               className="button button-primary onboarding-start"
-              aria-describedby="onboarding-default-scope"
-              disabled={busy}
+              aria-describedby={replacement ? 'gateway-change-impact onboarding-default-scope' : 'onboarding-default-scope'}
+              disabled={busy || browsing || (!!replacement && !replacement.approved)}
             >
               {busy ? (
                 <Spinner size={14} />
               ) : (
                 <Sparkles size={14} aria-hidden="true" />
               )}
-              {busy ? START_BUSY_LABEL : START_LABEL}
+              {busy ? START_BUSY_LABEL : replacement ? 'Replace and start' : START_LABEL}
               {!busy && <ArrowRight size={14} aria-hidden="true" />}
             </button>
           </div>

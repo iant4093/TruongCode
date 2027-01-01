@@ -11,6 +11,7 @@ import type { TerminalShellInfo } from '../contract';
 import { PreferencesPanel } from '../components/SettingsPages';
 import { DEFAULT_PREFERENCES, type UiPreferences } from '../lib/preferences';
 import { initialState } from '../lib/workbench';
+import { searchSettings } from '../lib/settingsSearch';
 
 const { listTerminalShellsMock } = vi.hoisted(() => ({
   listTerminalShellsMock: vi.fn(),
@@ -383,4 +384,48 @@ describe('Preferences — Terminal section (T96)', () => {
     );
     expect(byTestId('terminal-font-preview').getAttribute('aria-hidden')).toBe('true');
   });
+});
+
+it.each(['Win32', 'MacIntel', 'Linux x86_64'])('only offers per-shell prompt marks in Windows settings (%s)', async platform => {
+  vi.spyOn(navigator, 'platform', 'get').mockReturnValue(platform);
+  const changes = render();
+  await flush();
+  const group = container.querySelector('[role=group][aria-label="Command marks"]');
+  const results = searchSettings('pwsh prompt').flat().map(row => row.label);
+  if (platform !== 'Win32') {
+    expect(group).toBeNull();
+    expect(results).not.toContain('Command marks');
+    return;
+  }
+  expect(results).toContain('Command marks');
+  const switches = Array.from(group!.querySelectorAll<HTMLButtonElement>('[role=switch]'));
+  expect(switches.map(row => row.getAttribute('aria-label'))).toEqual([
+    'PowerShell 7 command marks', 'Windows PowerShell command marks', 'Command Prompt command marks', 'Git Bash command marks', 'WSL (Bash) command marks',
+  ]);
+  expect(switches.map(row => row.getAttribute('aria-checked'))).toEqual(['false', 'false', 'false', 'false', 'false']);
+  click(switches[0]);
+  click(switches[2]);
+  click(switches[1]);
+  click(switches[3]);
+  click(switches[4]);
+  click(switches[0]);
+  expect(switches.map(row => row.getAttribute('aria-checked'))).toEqual(['false', 'true', 'true', 'true', 'true']);
+  expect(changes.mock.calls).toEqual([
+    [{ terminalPwshMarks: true }], [{ terminalCmdMarks: true }],
+    [{ terminalPowerShellMarks: true }], [{ terminalGitBashMarks: true }], [{ terminalWslMarks: true }], [{ terminalPwshMarks: false }],
+  ]);
+});
+
+it('states the installed distribution requirement only when selecting an available WSL launcher', async () => {
+  vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Win32');
+  const launcher = { id: 'wsl', label: 'WSL', available: true, path: 'C:/Windows/System32/wsl.exe' };
+  listTerminalShellsMock.mockResolvedValueOnce([SHELLS[0], launcher]);
+  render({ terminalShell: 'wsl' });
+  await flush();
+  expect(container.textContent).toContain('Requires an installed distribution and a local drive.');
+  listTerminalShellsMock.mockResolvedValueOnce([SHELLS[0], { ...launcher, available: false, path: null }]);
+  render({ terminalShell: 'wsl' });
+  await flush();
+  expect(container.textContent).not.toContain('Requires an installed distribution and a local drive.');
+  expect(container.textContent).toContain("WSL isn't available here");
 });

@@ -85,6 +85,53 @@ function request(index: number, query: string, sequence: number, expectedWorkspa
   return args.request;
 }
 
+it('keeps preview on the current result and rejects an old press across a file search refresh', async () => {
+  const preview = vi.fn();
+  let current = true;
+  const display = (watchTick: number) => act(async () => root.render(createElement(FileTreeFilter, {
+    workspace: project, inputRef, open: true, watchTick, refreshTick: 0, activePath: null,
+    value: 'tree', onChange: unexpected, onRefresh: unexpected, onOpenFile: unexpected, onMenu: unexpected,
+    current: () => current, onPreview: preview,
+  })));
+  const reply = [row('tree.ts'), row('tree.txt'), row('tree.png')];
+  const trigger = (init: KeyboardEventInit = {}) => act(() => {
+    inputRef.current!.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Enter', bubbles: true, cancelable: true, altKey: true, ...init,
+    }));
+  });
+  await display(0);
+  await advance();
+  await act(async () => tasks[0].done(reply));
+  const field = inputRef.current!;
+  act(() => field.focus());
+  for (const init of [{ repeat: true }, { shiftKey: true }, { metaKey: true }, { ctrlKey: true },
+    { isComposing: true }, { keyCode: 229 }]) trigger(init);
+  current = false;
+  trigger();
+  current = true;
+  field.blur();
+  trigger();
+  act(() => field.focus());
+  const eye = () => host.querySelector<HTMLElement>('[data-filter-path="tree.ts"] [data-files-preview]')!;
+  expect(host.querySelectorAll('[data-files-preview]')).toHaveLength(2);
+  act(() => { eye().dispatchEvent(new MouseEvent('pointerdown', { bubbles: true })); });
+  await display(1);
+  trigger();
+  expect(host.querySelector('[data-files-preview]')).toBeNull();
+  await advance();
+  await act(async () => tasks[1].done(reply));
+  act(() => { eye().dispatchEvent(new MouseEvent('click', { detail: 1, bubbles: true })); });
+  expect(preview).not.toHaveBeenCalled();
+  trigger();
+  expect(preview).toHaveBeenCalledExactlyOnceWith('tree.ts');
+  await display(2);
+  await advance();
+  await act(async () => tasks[2].done([row('tree.png')]));
+  expect(field.hasAttribute('aria-activedescendant')).toBe(false);
+  trigger();
+  expect(preview).toHaveBeenCalledTimes(1);
+});
+
 it('scopes all three native consumers independently, advances only at dispatch and cancels only pending work', async () => {
   await render();
   await type(paletteInput, 'source');

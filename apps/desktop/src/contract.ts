@@ -1235,6 +1235,8 @@ export type KeySource = 'environment' | 'stored' | 'missing';
 
 /** One model offered by a provider in the onboarding model picker. */
 export interface SetupModel {
+  /** Actual model name for a saved custom gateway alias. */
+  remote_id?: string;
   supports_tools?: boolean | null;
   input_media?: InputMedia;
   id: string;
@@ -1248,9 +1250,21 @@ export interface SetupModel {
   free?: boolean;
 }
 
+/** Structured rejection before any setup writes. Model IDs are local. */
+export interface GatewayReplacement {
+  type: 'gateway_replacement';
+  provider: string;
+  endpointChanged: boolean;
+  removedIds: string[];
+  remappedIds: string[];
+  review: string;
+}
+
 /** One provider card / connect page in the onboarding flow. */
 export interface SetupProvider {
   id: string;
+  /** Opaque native binding for the reviewed route. Never a label or a key. */
+  route_revision?: string;
   label: string;
   description: string;
   /** Provider env var consulted before the auth file, e.g. `ANTHROPIC_API_KEY`. */
@@ -1310,8 +1324,12 @@ export interface CustomModelSettings {
  * is stored so keyless endpoints work through the normal auth path).
  */
 export interface CustomProviderInput {
+  /** Returned by a native replacement review, only after explicit consent. */
+  confirmReplace?: string;
   id: string;
   baseUrl: string;
+  /** Inference only. Model discovery always starts at the base URL. */
+  api?: { protocol: 'chat_completions' | 'responses'; path: string };
   apiKey: string | null;
   modelIds: string[];
   /** Default 128000 tokens when omitted. */
@@ -1368,6 +1386,7 @@ export interface DiscoveryPreview {
 /** Arguments for `complete_setup` (Tauri camelCase JS keys; responses stay snake_case). */
 export interface CompleteSetupArgs {
   provider: string;
+  routeRevision?: string;
   model: string;
   /** New key to save; `null` reuses a detected environment or stored key. */
   apiKey: string | null;
@@ -4410,6 +4429,7 @@ export function completeSetup(args: CompleteSetupArgs): Promise<WorkspaceSnapsho
     apiKey: args.apiKey,
     workspace: args.workspace,
     customProvider: args.customProvider ?? null,
+    ...(args.routeRevision !== undefined ? { routeRevision: args.routeRevision } : {}),
   });
 }
 
@@ -5568,7 +5588,7 @@ export interface TerminalExitEvent {
  * T96: one selectable terminal shell returned by `list_terminal_shells`.
  *
  * `id` is a curated allowlist value (`default`, `zsh`, `bash`, `sh`, and
- * `pwsh`/`powershell`/`cmd` on Windows); the host never returns arbitrary
+ * `pwsh`/`powershell`/`cmd`/`gitbash`/`wsl` on Windows); the host never returns arbitrary
  * shells. `available` is true when the id resolves to an executable; `path`
  * is the sanitized resolved executable path (hidden for unavailable rows).
  */
@@ -5601,15 +5621,16 @@ export interface TerminalChat {
  * the host (cols 2–500, rows 1–300); at most 8 sessions may be live.
  *
  * T96: `shell` is an optional curated shell id (`default`/`zsh`/`bash`/`sh`;
- * Windows: `pwsh`/`powershell`/`cmd`). `null`/omitted keeps the host's
+ * Windows: `pwsh`/`powershell`/`cmd`/`gitbash`/`wsl`). `null`/omitted keeps the host's
  * `$SHELL` default. Unknown ids are rejected by the host with `invalid shell`
- * before any PTY is created; open terminals are unaffected.
+ * before any PTY is created; open terminals are unaffected. When a
+ * Windows shell is opted in the host receives its ID and mark switches.
  */
 export function openTerminal(
   cols: number,
   rows: number,
   cwd: TerminalChat | null,
-  shell: string | null,
+  shell: string | null | import('./lib/terminalSettings').TerminalLaunchChoice,
   expectedWorkspace: string,
   deferOutput = false,
 ): Promise<TerminalInfo> {

@@ -183,7 +183,7 @@ struct Review {
 /// the same handles. The host must independently check the active session,
 /// permissions and cancellation at each launch.
 #[derive(Clone)]
-pub struct ReviewedLaunch(Arc<Review>);
+pub struct ReviewedLaunch(Arc<Review>, super::WindowsPromptMarks);
 
 impl ReviewedLaunch {
     pub(super) fn new(
@@ -200,16 +200,30 @@ impl ReviewedLaunch {
             return Err(CHANGED.into());
         }
         let program = Program::open(&launch.program, &root).ok_or(UNTRUSTED)?;
-        let review = Self(Arc::new(Review {
-            root,
-            cwd,
-            program,
-            launch,
-        }));
+        let review = Self(
+            Arc::new(Review {
+                root,
+                cwd,
+                program,
+                launch,
+            }),
+            super::WindowsPromptMarks::default(),
+        );
         if !review.current() {
             return Err(CHANGED.into());
         }
         Ok(review)
+    }
+
+    /// Opt in to prompt boundaries for the matching Windows shell only.
+    /// This never changes the selected executable or its reviewed directory.
+    pub fn with_prompt_marks(mut self, marks: super::WindowsPromptMarks) -> Self {
+        self.1 = marks;
+        self
+    }
+
+    pub(super) fn prompt_marks(&self) -> super::WindowsPromptMarks {
+        self.1
     }
 
     /// Selected shell path, before any display sanitization.

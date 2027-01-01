@@ -157,6 +157,7 @@ pub struct AnthropicProvider {
     config: AnthropicConfig,
     provider_id: Option<String>,
     check_pdf_attachments: bool,
+    api: Option<opencode_core::model::ProviderApi>,
     retry: RetryPolicy,
     client: Result<reqwest::Client, ProviderError>,
     timeouts: ProviderTimeouts,
@@ -175,6 +176,7 @@ impl AnthropicProvider {
             config,
             provider_id: None,
             check_pdf_attachments: false,
+            api: None,
             tool_history: Default::default(),
             thinking_titles: false,
             thinking_updates: false,
@@ -195,6 +197,12 @@ impl AnthropicProvider {
     /// Claude models. On other routes the configured display is unchanged.
     pub fn with_thinking_updates(mut self, enabled: bool) -> Self {
         self.thinking_updates = enabled;
+        self
+    }
+
+    /// Use the specified inference path and codec independently of the URL suffix.
+    pub fn with_api_override(mut self, api: Option<&opencode_core::model::ProviderApi>) -> Self {
+        self.api = api.cloned();
         self
     }
 
@@ -386,12 +394,13 @@ impl Provider for AnthropicProvider {
     }
 
     fn supports_fast_mode(&self, model: &str) -> bool {
-        crate::fast::eligible(
-            opencode_core::ProviderKind::Anthropic,
-            self.provider_id.as_deref().unwrap_or_default(),
-            &self.config.base_url,
-            model,
-        )
+        self.api.is_none()
+            && crate::fast::eligible(
+                opencode_core::ProviderKind::Anthropic,
+                self.provider_id.as_deref().unwrap_or_default(),
+                &self.config.base_url,
+                model,
+            )
     }
 
     async fn stream_fast(
@@ -404,7 +413,8 @@ impl Provider for AnthropicProvider {
 
 impl AnthropicProvider {
     fn is_direct(&self) -> bool {
-        self.provider_id.as_deref() == Some("anthropic")
+        self.api.is_none()
+            && self.provider_id.as_deref() == Some("anthropic")
             && matches!(
                 self.config.base_url.as_str(),
                 "https://api.anthropic.com" | "https://api.anthropic.com/"
@@ -421,8 +431,18 @@ impl AnthropicProvider {
         if fast {
             crate::fast::require_eligible(eligible)?;
         }
-        let scope = redacted::Scope::new(self.provider_id.as_deref(), &self.config, request);
+        let scope = self
+            .api
+            .is_none()
+            .then(|| redacted::Scope::new(self.provider_id.as_deref(), &self.config, request))
+            .flatten();
         let mut prepared = PreparedRequest::build_scoped(&self.config, request, scope)?;
+        if let Some(api) = &self.api {
+            if !matches!(api, opencode_core::model::ProviderApi::Messages(_)) {
+                return Err(crate::api_path::invalid());
+            }
+            prepared.url = crate::api_path::endpoint(&self.config.base_url, api)?;
+        }
         // Select at most one beta. A signed block with no visible text
         // still belongs to the conversation, so leave replay untouched.
         if self.is_direct() {

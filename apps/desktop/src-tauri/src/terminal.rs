@@ -108,12 +108,33 @@ fn terminal_chat(cwd: Option<serde_json::Value>) -> Result<Option<TerminalChat>,
         .map_err(|_| "Choose a chat directory inside the active workspace.".to_owned())
 }
 
+/// The original ID-only form remains the default. Only the host can
+/// choose the startup code for an explicitly enabled shell.
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum TerminalShellChoice {
+    Id(String),
+    WithMarks {
+        id: String,
+        marks: WindowsPromptMarks,
+    },
+}
+
+impl TerminalShellChoice {
+    fn parts(self) -> (String, WindowsPromptMarks) {
+        match self {
+            Self::Id(id) => (id, WindowsPromptMarks::default()),
+            Self::WithMarks { id, marks } => (id, marks),
+        }
+    }
+}
+
 /// Open a new terminal in the displayed chat (`cwd` is its owner or null).
 ///
 /// `shell` is optional and backward compatible: omitted/`null`/`"default"`
 /// keep the `$SHELL` login shell. Curated ids (`zsh`, `bash`, `sh`; Windows:
-/// `pwsh`, `powershell`, `cmd`) are validated server-side and resolved on
-/// `PATH`; anything else returns `invalid shell` before a PTY or process is
+/// pwsh, powershell, cmd, gitbash, wsl) are validated on the host. Git Bash
+/// and WSL use trusted installation paths. Unknown IDs fail before a PTY is
 /// created.
 #[tauri::command]
 pub async fn terminal_open<R: tauri::Runtime>(
@@ -121,7 +142,7 @@ pub async fn terminal_open<R: tauri::Runtime>(
     cwd: Option<serde_json::Value>,
     cols: u16,
     rows: u16,
-    shell: Option<String>,
+    shell: Option<TerminalShellChoice>,
     expected_workspace: String,
     defer_output: Option<bool>,
 ) -> Result<TerminalInfo, String> {
@@ -132,16 +153,15 @@ pub async fn terminal_open<R: tauri::Runtime>(
         .try_state::<Arc<TerminalManager>>()
         .ok_or("Terminal is unavailable.")?;
     let chat = terminal_chat(cwd)?;
+    let (shell, marks) = shell.map(TerminalShellChoice::parts).unzip();
     runtime
         .with_terminal_launch(
             &expected_workspace,
             chat,
             |target, owner, project, visit| {
-                let review = terminals.prepare_reviewed(
-                    &project.workspace_root,
-                    target,
-                    shell.as_deref(),
-                )?;
+                let review = terminals
+                    .prepare_reviewed(&project.workspace_root, target, shell.as_deref())?
+                    .with_prompt_marks(marks.unwrap_or_default());
                 // with_terminal_directory keeps the displayed session locked
                 // until registration completes. Preserve immediate clients by
                 // releasing their reader once its navigation scope is bound.
@@ -252,4 +272,34 @@ pub async fn terminal_close_all(
 ) -> Result<usize, String> {
     let manager = Arc::clone(terminals.inner());
     Ok(manager.close_all())
+}
+
+#[cfg(test)]
+mod shell_choice_tests {
+    use super::*;
+
+    #[test]
+    fn terminal_prompt_choice_is_optional_typed_and_closed_to_commands() {
+        for value in [r#""pwsh""#, r#"{"id":"pwsh","marks":{}}"#] {
+            let (id, marks) = serde_json::from_str::<TerminalShellChoice>(value)
+                .unwrap()
+                .parts();
+            assert_eq!(id, "pwsh");
+            assert_eq!(marks, WindowsPromptMarks::default());
+        }
+        let (id, marks) =
+            serde_json::from_str::<TerminalShellChoice>(r#"{"id":"default","marks":{"cmd":true}}"#)
+                .unwrap()
+                .parts();
+        assert_eq!(id, "default");
+        assert_ne!(marks, WindowsPromptMarks::default());
+        for value in [
+            r#"{"id":"pwsh","marks":{},"command":"echo"}"#,
+            r#"{"id":"pwsh","marks":{"pwsh":"true"}}"#,
+            r#"{"id":"pwsh","marks":{"other":true}}"#,
+            r#"{"marks":{"cmd":true}}"#,
+        ] {
+            assert!(serde_json::from_str::<TerminalShellChoice>(value).is_err());
+        }
+    }
 }

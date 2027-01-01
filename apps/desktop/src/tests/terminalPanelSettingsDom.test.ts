@@ -377,3 +377,28 @@ describe('TerminalPanel — T96 shell + font-size settings', () => {
     expect(xterm.instances[1]?.options.fontSize).toBe(11);
   });
 });
+
+it.each(['Win32', 'MacIntel', 'Linux x86_64'])('changes marks only for future Windows tabs (%s)', async platform => {
+  const spy = vi.spyOn(navigator, 'platform', 'get').mockReturnValue(platform);
+  try {
+    render();
+    await flush();
+    expect(contractMock.openTerminal.mock.calls[0][3]).toBe('default');
+    const marks = { pwsh: true, powershell: false, cmd: true };
+    render({ terminalPromptMarks: marks });
+    await flush();
+    expect(contractMock.openTerminal).toHaveBeenCalledOnce();
+    contractMock.openTerminal.mockResolvedValueOnce({
+      id: 'marked', title: 'New tab', cwd: '/work/project', shell: 'pwsh',
+    });
+    act(() => container.querySelector<HTMLButtonElement>('[data-testid="terminal-new-tab"]')?.click());
+    await flush();
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(2);
+    expect(contractMock.openTerminal.mock.calls[1][3]).toEqual(
+      platform === 'Win32' ? { id: 'default', marks } : 'default',
+    );
+    expect(xterm.instances).toHaveLength(2);
+  } finally {
+    spy.mockRestore();
+  }
+});

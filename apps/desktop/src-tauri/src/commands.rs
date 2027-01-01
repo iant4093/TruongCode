@@ -33,8 +33,7 @@ use crate::questions::{PendingQuestion, QuestionAnswerInput, QuestionResolved};
 use crate::secret_requests::{PendingSecretRequest, SecretRequestResolved};
 use crate::session_search::{SearchReply, SearchVisibility};
 use crate::settings::McpServerInput;
-use crate::setup::CustomProviderInput;
-use crate::setup::SetupInfo;
+use crate::setup::{CustomProviderInput, SetupFailure, SetupInfo};
 use crate::workspace_files::{
     WorkspaceFileContent, WorkspaceFileMatch, WorkspaceFileStat, WorkspaceMedia,
     WorkspaceTreeListing,
@@ -2640,15 +2639,20 @@ pub async fn complete_setup(
     api_key: Option<String>,
     workspace: String,
     custom_provider: Option<CustomProviderInput>,
-) -> Result<WorkspaceSnapshot, String> {
+    route_revision: Option<String>,
+) -> Result<WorkspaceSnapshot, SetupFailure> {
+    let revision = route_revision
+        .as_deref()
+        .ok_or(crate::setup::SETUP_ROUTE_CHANGED)?;
     state
         .inner()
-        .complete_setup_with_custom(
+        .complete_setup_reviewed(
             &provider,
             &model,
             api_key.as_deref(),
             &workspace,
             custom_provider,
+            Some(revision),
         )
         .await
 }

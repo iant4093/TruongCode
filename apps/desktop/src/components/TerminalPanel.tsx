@@ -160,7 +160,9 @@ import {
   clampTerminalFontSize,
   effectiveTerminalShell,
   normalizeTerminalShell,
+  terminalLaunchChoice,
   type TerminalShellId,
+  type WindowsPromptMarks,
 } from '../lib/terminalSettings';
 import {
   DEFAULT_TERMINAL_CURSOR_BLINK,
@@ -255,6 +257,7 @@ export interface TerminalPanelProps {
   onConnected?: () => void;
   /** T96: curated shell for new tabs (`default` = `$SHELL`). */
   terminalShell?: TerminalShellId;
+  terminalPromptMarks?: WindowsPromptMarks;
   /** T96: xterm font size in px (11–20, default 13). */
   terminalFontSize?: number;
   /** T109: curated terminal font family id (`system` = current mono stack). */
@@ -285,13 +288,20 @@ interface MatchAnchor {
   range: NonNullable<ReturnType<Terminal['getSelectionPosition']>>;
   buffer: Terminal['buffer']['active'];
   marker?: ReturnType<Terminal['registerMarker']>;
+  reselected?: boolean;
 }
 
-function sameMatch(anchor: MatchAnchor, buffer: MatchAnchor['buffer'], range: MatchAnchor['range']) {
-  const { start, end } = anchor.range;
-  const row = anchor.marker?.line ?? start.y;
-  return anchor.buffer === buffer && !anchor.marker?.isDisposed && row === range.start.y &&
-    start.x === range.start.x && end.x === range.end.x && end.y - start.y === range.end.y - row;
+function sameRange({ start, end }: MatchAnchor['range'], range: MatchAnchor['range'], row = start.y) {
+  return row === range.start.y && start.x === range.start.x && end.x === range.end.x &&
+    end.y - start.y === range.end.y - row;
+}
+
+function sameMatch(anchor: MatchAnchor, buffer: MatchAnchor['buffer'], range: MatchAnchor['range'], includeTrimmed = false) {
+  // xterm pins a programmatic selection to row zero when its line is
+  // trimmed. It still belongs to Find, but is no longer a valid hit.
+  if (anchor.marker?.isDisposed && !includeTrimmed) return false;
+  const row = anchor.marker?.isDisposed ? 0 : anchor.marker?.line;
+  return anchor.buffer === buffer && sameRange(anchor.range, range, row);
 }
 
 function forgetMatch(runtime: TerminalRuntime) {
@@ -299,11 +309,85 @@ function forgetMatch(runtime: TerminalRuntime) {
   runtime.match = undefined;
 }
 
+function findOwnsSelection({ term, match, container }: TerminalRuntime) {
+  // select() cancels xterm’s drag even before the pointer has moved.
+  if (container.matches(':active')) return false;
+  const range = term.getSelectionPosition?.();
+  return !range || (!!match && !match.reselected && sameMatch(match, term.buffer.active, range, true));
+}
+
+// Derive the visible hit from xterm's cell grid. Its decoration DOM isn't
+// painted until the next frame. Only deliberate Find actions move the bar.
+function revealFindHit({ term }: TerminalRuntime, input: HTMLInputElement | null) {
+  const bar = input?.closest<HTMLElement>('.terminal-search-query');
+  if (!bar || !bar.parentElement?.dataset.compact) return;
+  const panes = bar.closest('.terminal-panel')?.querySelector<HTMLElement>('.terminal-panes');
+  if (!panes || panes.dataset.activeSide) return;
+  const hit = term.getSelectionPosition?.();
+  const screen = term.element?.querySelector('.xterm-screen')?.getBoundingClientRect();
+  if (!hit || !screen?.width || !screen.height || !term.cols || !term.rows) return;
+  const { viewportY } = term.buffer.active;
+  const cell = screen.width / term.cols;
+  const line = screen.height / term.rows;
+  const bounds = bar.getBoundingClientRect();
+  const overlaps = (x: number, y: number) => {
+    const first = Math.max(hit.start.y, viewportY);
+    const last = Math.min(hit.end.y, viewportY + term.rows - 1);
+    for (let row = first; row <= last; row++) {
+      const top = screen.top + (row - viewportY) * line;
+      if (top >= y + bounds.height || top + line <= y) continue;
+      const left = row === hit.start.y ? hit.start.x : 0;
+      const right = row === hit.end.y ? hit.end.x : term.cols;
+      if (left < right && screen.left + left * cell < x + bounds.width && screen.left + right * cell > x) return true;
+    }
+    return false;
+  };
+  if (!overlaps(bounds.left, bounds.top)) return;
+  const area = panes.getBoundingClientRect();
+  const opposite = area.left + area.right - bounds.right;
+  // Prefer a horizontal move so consecutive hits in one column never
+  // make the controls jump between the top and bottom of the screen.
+  if (!overlaps(opposite, bounds.top)) bar.toggleAttribute('data-left');
+  else if (!overlaps(bounds.left, area.top + area.bottom - bounds.bottom)) bar.toggleAttribute('data-bottom');
+}
+
+// xterm 0.16 also calls findPrevious on its own after output or a resize.
+// It can do so after clearDecorations. Check before the addon selects or
+// clears text, since onDidChangeResults arrives after the selection changed.
+class TerminalSearchAddon extends SearchAddon {
+  deferred = false;
+  reportedHits = false;
+  canRefresh: (query: string) => boolean = () => false;
+
+  override findPrevious(...args: Parameters<SearchAddon['findPrevious']>) {
+    return this.canRefresh(args[0]) && super.findPrevious(...args);
+  }
+
+  // A deliberate step may start from the reader's own selection.
+  stepPrevious(term: Terminal, ...args: Parameters<SearchAddon['findPrevious']>) {
+    const row = term.getSelectionPosition?.()?.start.y;
+    this.reportedHits = false;
+    if (super.findPrevious(...args)) return true;
+
+    // xterm 0.16 can skip the wrap when the first hit is on the last
+    // logical line. On that miss the addon cleared the selection but
+    // reported hits synchronously. A fresh backward step starts at the end.
+    if (row === undefined || !this.reportedHits || term.hasSelection()) return false;
+    const buffer = term.buffer.active;
+    const last = buffer.baseY + term.rows - 1;
+    if (!Number.isSafeInteger(row) || row < 0 || row > last) return false;
+    for (let y = last; y > row; y--) {
+      if (!buffer.getLine(y)?.isWrapped) return false;
+    }
+    return super.findPrevious(...args);
+  }
+}
+
 interface TerminalRuntime {
   term: Terminal;
   fit: FitAddon;
   /** T103: real xterm search addon attached to this terminal instance. */
-  search: SearchAddon;
+  search: TerminalSearchAddon;
   /** `SearchAddon.onDidChangeResults` subscription (disposed with the terminal). */
   searchResults: { dispose(): void };
   /** A null anchor means the selected hit vanished. Wait for deliberate navigation. */
@@ -483,6 +567,7 @@ function TerminalPanelImpl({
   onOpenFile,
   onOpenWebLink,
   terminalShell = 'default',
+  terminalPromptMarks,
   terminalFontSize = TERMINAL_FONT_SIZE_DEFAULT,
   terminalFontFamily = DEFAULT_TERMINAL_FONT_FAMILY,
   terminalLineHeight = TERMINAL_LINE_HEIGHT_DEFAULT,
@@ -532,7 +617,8 @@ function TerminalPanelImpl({
   // T103: in-panel search UI (per panel; the query/toggles are remembered while
   // the app is open, never persisted to disk).
   const [typedSearch, setSearchState] = useState<TerminalSearchUiState>(DEFAULT_SEARCH_UI_STATE);
-  const [searchResult, setSearchResult] = useState<TerminalSearchResult>(
+  // A null result means a refresh would replace the reader's selection.
+  const [searchResult, setSearchResult] = useState<TerminalSearchResult | null>(
     EMPTY_TERMINAL_SEARCH_RESULT,
   );
   const [searchError, setSearchError] = useState<string | null>(null);
@@ -551,8 +637,9 @@ function TerminalPanelImpl({
   const palette = normalizeTerminalPalette(terminalPalette);
   const preferredShell = normalizeTerminalShell(terminalShell);
   const effectiveShell = effectiveTerminalShell(preferredShell, terminalShells);
-  const effectiveShellRef = useRef<TerminalShellId>(effectiveShell);
-  effectiveShellRef.current = effectiveShell;
+  const launchChoice = terminalLaunchChoice(effectiveShell, isWindowsPlatform() ? terminalPromptMarks : undefined);
+  const effectiveShellRef = useRef(launchChoice);
+  effectiveShellRef.current = launchChoice;
   // T109: latest validated appearance (used by new runtimes in `mountRuntime`,
   // whose callback is stable and must not close over a stale render).
   const appearanceRef = useRef<TerminalAppearancePreferences>({});
@@ -585,6 +672,9 @@ function TerminalPanelImpl({
   const actionRevision = useRef(0);
   const repeatInputs = useRef(new Map<string, WeakRef<Element>>());
   const paneKeyHeld = useRef('');
+  const navigationHeld = useRef(new Map<string, {
+    runtime: WeakRef<TerminalRuntime>; launch: number; owner: WeakRef<object>; revision: number;
+  }>());
   // The PTY must not receive a held Ctrl+C once an async copy clears the
   // selection, even if the next keydown arrives on the other split pane.
   const copyHeld = useRef<string | null>(null);
@@ -622,7 +712,10 @@ function TerminalPanelImpl({
   // Selected output is a separate, short-lived literal search. A typed
   // query and its flags can continue to follow deliberate tab switches.
   const [temporary, setTemporary] = useState<{
-    source: { key: number; id: string; launch: number; owner: typeof owner; buffer: string };
+    source: {
+      key: number; id: string; launch: number; owner: typeof owner; buffer: string;
+      revision: number; range: MatchAnchor['range'];
+    };
     query: string;
     caseSensitive: boolean;
     wholeWord: boolean;
@@ -656,9 +749,9 @@ function TerminalPanelImpl({
   useLayoutEffect(() => { ownerRef.current = owner; }, [owner]);
   const toggleChordsRef = useRef<readonly string[]>(toggleChords);
   toggleChordsRef.current = toggleChords;
-  const keymapRef = useRef(keymap);
-  keymapRef.current = keymap;
   const map = keymap ?? leader?.keymap;
+  const keymapRef = useRef(map);
+  keymapRef.current = map;
   const ctrlVEnabled = terminalCtrlVPaste === true && isWindowsPlatform() &&
     !map?.byChord['Mod+V'] && !toggleChords.includes('Mod+V');
   useLayoutEffect(() => {
@@ -923,8 +1016,21 @@ function TerminalPanelImpl({
 
   const observeResults = useCallback((key: number, runtime: TerminalRuntime) => {
     const { search, term } = runtime;
+    search.canRefresh = query => {
+      const state = searchRef.current;
+      if (search.deferred || !query || !state.open || state.query !== query || !openRef.current ||
+          !visibleRef.current || activeKeyRef.current !== key || runtimesRef.current.get(key)?.search !== search) return false;
+      if (findOwnsSelection(runtime)) return true;
+      // Stop passive scans and announce the pause once. Only an explicit
+      // step or fresh search should take the selection back.
+      search.deferred = true;
+      setSearchResult(null);
+      return false;
+    };
     return search.onDidChangeResults(event => {
       if (activeKeyRef.current !== key || runtimesRef.current.get(key)?.search !== search || !searchRef.current.open) return;
+      search.deferred = false;
+      search.reportedHits = event.resultCount > 0;
       const range = term.getSelectionPosition?.();
       const buffer = term.buffer.active;
       // A background refresh can select a different hit when output has
@@ -944,6 +1050,8 @@ function TerminalPanelImpl({
         const marker = buffer.type === 'normal'
           ? term.registerMarker?.(range.start.y - buffer.baseY - buffer.cursorY) : undefined;
         runtime.match = { range, buffer, marker };
+      } else if (runtime.match) {
+        runtime.match.reselected = false;
       }
       setSearchResult({ resultIndex: event.resultIndex, resultCount: event.resultCount });
     });
@@ -966,7 +1074,7 @@ function TerminalPanelImpl({
   }, []);
 
   const runTerminalSearch = useCallback(
-    (direction: TerminalSearchDirection | 'refresh') => {
+    (direction: TerminalSearchDirection | 'refresh' | 'selection') => {
       const state = searchRef.current;
       const key = activeKeyRef.current;
       const runtime = key === null ? undefined : runtimesRef.current.get(key);
@@ -992,11 +1100,14 @@ function TerminalPanelImpl({
       }
       try {
         if (direction !== 'refresh') forgetMatch(runtime);
-        if (direction === 'restart') {
-          // Start at the top of the buffer. The addon keeps the current match
-          // when an extended query still matches, so only a fresh search (bar
-          // opened/retargeted, toggle changed) clears decorations + selection.
-          clearRuntimeSearch(runtime);
+        if (direction === 'restart' || direction === 'selection') {
+          // Clearing the cached query makes xterm search from the START of
+          // an existing selection. Only seed the first lookup from the exact
+          // visible range that opened Find. A redraw can even reuse a row.
+          const range = direction === 'selection' && runtime.term.getSelectionPosition?.();
+          const keep = range && source && runtime.selectionRevision === source.revision &&
+            sameRange(source.range, range) && terminalSelectionQuery(runtime.term) === query;
+          clearRuntimeSearch(runtime, !keep);
         }
         // T114: highlight decorations follow the palette actually rendered —
         // `auto` resolves to the current app scheme; explicit Dark/Light/High
@@ -1009,9 +1120,6 @@ function TerminalPanelImpl({
         if (direction === 'refresh') {
           const { term, search } = runtime;
           const buffer = term.buffer.active;
-          const before = term.getSelectionPosition?.();
-          // Leave any selection the reader made outside Find alone.
-          if (before && (!runtime.match || !sameMatch(runtime.match, buffer, before))) return;
           const top = buffer.viewportY;
           try {
             // Invalidate cached highlights and extend the current hit, as on
@@ -1021,8 +1129,9 @@ function TerminalPanelImpl({
           } finally {
             if (term.buffer.active === buffer && buffer.viewportY !== top) term.scrollToLine(top);
           }
-        } else if (direction === 'previous') runtime.search.findPrevious(query, options);
+        } else if (direction === 'previous') runtime.search.stepPrevious(runtime.term, query, options);
         else runtime.search.findNext(query, options);
+        if (direction !== 'refresh') revealFindHit(runtime, searchInputRef.current);
         setSearchError(null);
       } catch {
         // A pattern/column the engine rejects or a disposed buffer must never
@@ -1054,10 +1163,12 @@ function TerminalPanelImpl({
         visibleRef.current && !document.hidden && runtime.container.isConnected &&
         runtime.container.clientWidth && runtime.container.clientHeight &&
         !runtime.container.closest('[hidden], [inert], [aria-hidden="true"]') && runtime.term.hasSelection()) {
+      const revision = runtime.selectionRevision;
       const query = terminalSelectionQuery(runtime.term);
-      if (query) setTemporary({
+      const range = query && runtime.term.getSelectionPosition();
+      if (query && range) setTemporary({
         source: { key, id: tab.id, launch: runtime.launch, owner: ownerRef.current,
-          buffer: runtime.term.buffer.active.type },
+          buffer: runtime.term.buffer.active.type, revision, range },
         query, caseSensitive: current.caseSensitive, wholeWord: false,
       });
     }
@@ -1068,7 +1179,7 @@ function TerminalPanelImpl({
     (restoreFocus = true) => {
       const key = activeKeyRef.current;
       const runtime = key === null ? undefined : runtimesRef.current.get(key);
-      if (runtime) clearRuntimeSearch(runtime);
+      if (runtime) clearRuntimeSearch(runtime, findOwnsSelection(runtime));
       setTemporary(null);
       setSearchState((current) => (current.open ? { ...current, open: false } : current));
       setSearchResult(EMPTY_TERMINAL_SEARCH_RESULT);
@@ -1272,7 +1383,7 @@ function TerminalPanelImpl({
       }));
       // T103: one real SearchAddon per xterm instance. `highlightLimit` matches
       // the addon default; matches beyond it are not highlighted/counted.
-      const search = new SearchAddon({ highlightLimit: TERMINAL_SEARCH_HIGHLIGHT_LIMIT });
+      const search = new TerminalSearchAddon({ highlightLimit: TERMINAL_SEARCH_HIGHLIGHT_LIMIT });
       term.loadAddon(search);
       term.open(container);
       const runtime: TerminalRuntime = {
@@ -1333,7 +1444,11 @@ function TerminalPanelImpl({
       // Output can replace a range in place. Never transfer new text through
       // a stale context menu or clear it when an older copy resolves.
       const changed = () => { runtime.selectionRevision++; };
-      term.onSelectionChange?.(changed);
+      term.onSelectionChange?.(() => {
+        changed();
+        // A result event immediately reclaims selections made by Find.
+        if (runtime.match) runtime.match.reselected = true;
+      });
       let bufferType = term.buffer?.active.type;
       term.onWriteParsed?.(() => {
         runtime.outputRevision++;
@@ -1361,6 +1476,7 @@ function TerminalPanelImpl({
         const code = event.code || event.key.toLowerCase();
         if (event.type === 'keyup') selectionKeys.release(event.key);
         if (event.type === 'keyup' || (event.type === 'keydown' && !event.repeat)) {
+          navigationHeld.current.delete(event.key);
           if (code === copyHeld.current) copyHeld.current = null;
           if (code === shiftEnterHeld.current) shiftEnterHeld.current = null;
           if (event.key === 'Backspace') killLineHeld.current = false;
@@ -1383,18 +1499,45 @@ function TerminalPanelImpl({
         // The effective panel chords (toggle and new terminal) must reach
         // the app-level keydown handler and must not be typed into the shell.
         const mac = isMacPlatform();
-        if (eventMatchesChords(event, toggleChordsRef.current, mac)) return false;
-        if (selectionKeys.press(event, runtime, ownerRef.current, actionRevision.current, () =>
+        const heldNavigation = navigationHeld.current.get(event.key);
+        if (!heldNavigation && eventMatchesChords(event, toggleChordsRef.current, mac)) return false;
+        if (!heldNavigation && selectionKeys.press(event, runtime, ownerRef.current, actionRevision.current, () =>
           !menuValueRef.current && !pendingPaste.current && !pasteBlockedRef.current &&
           !!focusedTerminalInput(runtime, event.target))) {
           event.preventDefault();
           return false;
         }
         const direction = promptShortcut(event, mac, keymapRef.current);
-        if (direction && running() && !menuValueRef.current && !searchRef.current.open &&
-            !pendingPaste.current && !pasteBlockedRef.current && runtime.prompts?.jump(direction)) {
-          event.preventDefault();
-          return false;
+        const scroll = event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey &&
+          !event.defaultPrevented && (event.key === 'Home' || event.key === 'End' ||
+            event.key === 'PageUp' || event.key === 'PageDown') &&
+          !keymapRef.current?.byChord['Shift+' + event.key];
+        if (direction || scroll || heldNavigation) {
+          // A key that started navigation stays out of the PTY at either
+          // boundary, after modifier release and across pane changes.
+          const current = !event.repeat || (heldNavigation?.runtime.deref() === runtime &&
+            heldNavigation.launch === runtime.launch && heldNavigation.owner.deref() === ownerRef.current &&
+            heldNavigation.revision === actionRevision.current);
+          const allowed = current && running() && !menuValueRef.current && !pendingPaste.current &&
+            !pasteBlockedRef.current && focusedTerminalInput(runtime, event.target);
+          let handled = false;
+          if (allowed && scroll && term.buffer.active.type === 'normal' && !term.hasSelection()) {
+            // Keep two rows of context, just as when scrolling a selection.
+            if (event.key === 'Home') term.scrollToTop();
+            else if (event.key === 'End') term.scrollToBottom();
+            else term.scrollLines(Math.max(1, term.rows - 2) * (event.key === 'PageUp' ? -1 : 1));
+            handled = true;
+          } else if (allowed && direction && !searchRef.current.open && runtime.prompts) {
+            handled = runtime.prompts.jump(direction) || runtime.prompts.hasPrompt();
+          }
+          if (handled || heldNavigation) {
+            if (!heldNavigation) navigationHeld.current.set(event.key, {
+              runtime: new WeakRef(runtime), launch: runtime.launch,
+              owner: new WeakRef(ownerRef.current), revision: actionRevision.current,
+            });
+            event.preventDefault();
+            return false;
+          }
         }
         if (findPress(event, term.buffer?.active.type ?? 'normal')) {
           const blocked = event.defaultPrevented || event.repeat || menuValueRef.current ||
@@ -1693,7 +1836,7 @@ function TerminalPanelImpl({
     } catch {
       // Already disposed.
     }
-    const search = new SearchAddon({ highlightLimit: TERMINAL_SEARCH_HIGHLIGHT_LIMIT });
+    const search = new TerminalSearchAddon({ highlightLimit: TERMINAL_SEARCH_HIGHLIGHT_LIMIT });
     runtime.search = search;
     runtime.searchResults = observeResults(key, runtime);
     try {
@@ -2537,9 +2680,11 @@ function TerminalPanelImpl({
     const paletteChanged = previous.palette !== palette;
     if (retargeted && previous.open && previous.activeKey !== null) {
       const previousRuntime = runtimesRef.current.get(previous.activeKey);
-      if (previousRuntime) clearRuntimeSearch(previousRuntime);
+      if (previousRuntime) clearRuntimeSearch(previousRuntime, findOwnsSelection(previousRuntime));
     }
-    if (opened || retargeted || flagsChanged || paletteChanged || previous.temporary !== !!selectionSource) {
+    if (opened && selectionSource) {
+      runTerminalSearch('selection');
+    } else if (opened || retargeted || flagsChanged || paletteChanged || previous.temporary !== !!selectionSource) {
       runTerminalSearch('restart');
     } else if (queryChanged) runTerminalSearch('start');
   }, [search, activeKey, visible, tabs.length, palette, selectionSource, clearRuntimeSearch, runTerminalSearch]);
@@ -2947,22 +3092,36 @@ function TerminalPanelImpl({
   const findBuffer = activeKey === null ? undefined : runtimesRef.current.get(activeKey)?.term.buffer?.active.type;
   const shortcuts = findKeys[findBuffer ?? 'normal'];
   const findHint = terminalSearchShortcutLabel(mac, shortcuts);
-  const selectionHint = selection
-    ? 'Temporary selection search. Close to restore your last search or clear to start a new one.'
+  const deferred = searchResult === null && searchError === null && search.query.length > 0;
+  const pauseHint = deferred
+    ? 'Find paused to keep your terminal selection. Press Enter in the Find field or choose Previous or Next.'
     : undefined;
-  const searchStatus = terminalSearchStatus(search.query, searchResult, searchError);
-  const searchHasMatches =
-    searchError === null && search.query.length > 0 && searchResult.resultCount > 0;
+  const selectionHint = [
+    selection && 'Temporary selection search. Close to restore your last search or clear to start a new one.',
+    pauseHint,
+  ].filter(Boolean).join(' ') || undefined;
+  const searchStatus = deferred
+    ? { text: 'Find paused', tone: 'idle' }
+    : terminalSearchStatus(search.query, searchResult ?? EMPTY_TERMINAL_SEARCH_RESULT, searchError);
+  const canStepSearch =
+    searchError === null && search.query.length > 0 && (deferred || (searchResult?.resultCount ?? 0) > 0);
   const tabSide = (key: number): 'left' | 'right' | undefined =>
     layout && split ? key === split[0] ? 'left' : key === split[1] ? 'right' : undefined : undefined;
   const active = tabs.find((tab) => tab.key === activeKey);
+  // Keep Previous, Next and Close in the tab strip. On narrower panels
+  // the query floats over spare space without changing PTY dimensions.
+  const compactSearch = width < 700;
+  const searchWidth = layout && split
+    ? activeKey === split[0] ? layout.available - layout.left : layout.left
+    : width;
+  const searchSlot = compactSearch ? 90 : 448;
 
   // The search addon refreshes after 200 ms of quiet. A busy log may
   // never pause. Coalesce parsed frames into at most one additional scan
   // per 750 ms, scoped to the exact visible search and attached shell.
   useEffect(() => {
     if (!shown || projectChanging || pasteBlocked || pasteReview || review || menu ||
-        !search.open || !search.query || searchError || active?.status !== 'running') return;
+        !search.open || !search.query || searchError || deferred || active?.status !== 'running') return;
     const runtime = runtimesRef.current.get(active.key);
     if (!runtime) return;
     const launch = runtime.launch;
@@ -2974,12 +3133,13 @@ function TerminalPanelImpl({
       timer = setTimeout(() => {
         timer = undefined;
         if (performance.now() - parsedAt >= 200 || document.hidden || !document.hasFocus() ||
-            !searchInputRef.current?.closest('.terminal-search')?.contains(document.activeElement) ||
             ownerRef.current !== owner || searchRef.current !== search || activeKeyRef.current !== active.key ||
             runtimesRef.current.get(active.key) !== runtime || runtime.launch !== launch ||
             !tabsRef.current.includes(active) || !visibleRef.current || !openRef.current || changing.current ||
             pendingPaste.current || pasteBlockedRef.current || reviewRef.current || menuValueRef.current ||
             composing.current) return;
+        if (!runtime.search.canRefresh(search.query) ||
+            !searchInputRef.current?.closest('.terminal-search')?.contains(document.activeElement)) return;
         runTerminalSearch('refresh');
       }, 750);
     });
@@ -2987,7 +3147,7 @@ function TerminalPanelImpl({
       parsed?.dispose();
       clearTimeout(timer);
     };
-  }, [shown, projectChanging, pasteBlocked, pasteReview, review, menu, search, searchError,
+  }, [shown, projectChanging, pasteBlocked, pasteReview, review, menu, search, searchError, deferred,
     active, owner, runTerminalSearch]);
 
   const terminalId = shown && !review && !menu && !search.open && workspacePath === workspaceRef.current &&
@@ -3034,7 +3194,7 @@ function TerminalPanelImpl({
 
   function selectTerminalTab(target: TerminalTab, focusShell = false) {
     if (!openRef.current || !visibleRef.current || workspaceRef.current !== workspacePath ||
-        ownerRef.current !== owner || keymapRef.current !== keymap || composing.current ||
+        ownerRef.current !== owner || keymapRef.current !== map || composing.current ||
         menuValueRef.current || pendingPaste.current || pasteBlockedRef.current || prefix.hint ||
         (leader && !leader.available()) || !active || activeKeyRef.current !== active.key ||
         tabsRef.current !== tabs || !tabs.includes(target)) return false;
@@ -3181,10 +3341,138 @@ function TerminalPanelImpl({
         onKeyDown={resize.keyDown}
       />
       <div className="terminal-tabstrip">
-        <TerminalTabs key={workspacePath} tabs={tabs} ringing={ringing} active={activeKey} shown={shown} width={width}
+        <TerminalTabs key={workspacePath} tabs={tabs} ringing={ringing} active={activeKey} shown={shown}
+          width={search.open ? width - searchSlot : width}
           newTabShortcut={newTabShortcut} newTabAria={newTabAria} canUseTabMenu={canUseTabMenu}
           navigation={map && { keymap: map, select: selectTerminalTab, rovingFocus: true }}
           side={tabSide} activate={activateTab} close={closeTab} create={createTab} move={moveTab} rename={renameTab} notice={setNotice} />
+        {search.open && shown && tabs.length > 0 && (
+          <div
+            className="terminal-search"
+            data-compact={compactSearch || undefined}
+            data-active-side={activeKey === null ? undefined : tabSide(activeKey)}
+            style={{ width: searchSlot }}
+            role="search"
+            aria-label="Find in terminal"
+            data-testid="terminal-search"
+            onBlurCapture={() => { actionRevision.current++; }}
+            onPointerDownCapture={() => { actionRevision.current++; }}
+            onKeyDownCapture={() => { actionRevision.current++; }}
+            onKeyDown={handleSearchBarKeyDown}
+          >
+            <div className="terminal-search-query"
+              data-narrow={searchWidth < 320 || undefined}
+              style={layout ? { maxWidth: searchWidth - 24 } : undefined}>
+              <Search size={14} className="terminal-search-icon" aria-hidden="true" />
+              <input
+                key={selection ? 'selection' : 'typed'}
+                ref={bindSearchInput}
+                type="text"
+                className="terminal-search-input"
+                aria-label="Find in terminal"
+                placeholder="Find in terminal"
+                title={selectionHint}
+                aria-description={selectionHint}
+                value={search.query}
+                spellCheck={false}
+                autoComplete="off"
+                autoCapitalize="off"
+                autoCorrect="off"
+                data-testid="terminal-search-input"
+                onChange={handleSearchQueryChange}
+                onKeyDown={handleSearchInputKeyDown}
+              />
+              <span
+                className={`terminal-search-status${
+                  searchStatus.tone === 'no-match' || searchStatus.tone === 'error' ? ' is-empty' : ''
+                }${searchStatus.tone === 'error' ? ' is-error' : ''}`}
+                role="status"
+                aria-live="polite"
+                data-testid="terminal-search-status"
+                data-tone={searchStatus.tone}
+                title={searchError !== null ? 'Invalid regular expression' : pauseHint}
+              >
+                {searchStatus.text}
+              </span>
+              <span className="terminal-search-toggles" role="group" aria-label="Search options">
+                <button
+                  type="button"
+                  className="terminal-search-button"
+                  aria-label="Case sensitive"
+                  aria-pressed={search.caseSensitive}
+                  title="Case sensitive"
+                  data-testid="terminal-search-case"
+                  onMouseDown={keepSearchFocus}
+                  onClick={() => toggleSearchFlag('caseSensitive')}
+                >
+                  <CaseSensitive size={15} strokeWidth={1.9} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="terminal-search-button"
+                  aria-label="Regular expression"
+                  aria-pressed={search.regex}
+                  disabled={!!selection}
+                  title={selection ? 'Clear the selection search before typing a pattern.' : 'Regular expression (regex)'}
+                  data-testid="terminal-search-regex"
+                  onMouseDown={keepSearchFocus}
+                  onClick={() => toggleSearchFlag('regex')}
+                >
+                  <Regex size={15} strokeWidth={1.9} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="terminal-search-button"
+                  aria-label="Whole word"
+                  aria-pressed={search.wholeWord}
+                  title="Whole word"
+                  data-testid="terminal-search-whole-word"
+                  onMouseDown={keepSearchFocus}
+                  onClick={() => toggleSearchFlag('wholeWord')}
+                >
+                  <WholeWord size={15} strokeWidth={1.9} aria-hidden="true" />
+                </button>
+              </span>
+            </div>
+            <span className="terminal-search-divider" aria-hidden="true" />
+            <button
+              type="button"
+              className="terminal-search-button"
+              aria-label="Previous match"
+              title={'Previous match (Shift+Enter / ↑ / ' + fixedShortcutLabel('findPrevious', mac) + ')'}
+              aria-keyshortcuts={ariaKeyshortcuts(['Mod+Shift+G', 'Ctrl+Shift+G'], mac)}
+              data-testid="terminal-search-previous"
+              disabled={!canStepSearch}
+              onMouseDown={keepSearchFocus}
+              onClick={() => runSearchRef.current('previous')}
+            >
+              <ChevronUp size={15} strokeWidth={1.9} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="terminal-search-button"
+              aria-label="Next match"
+              title={'Next match (Enter / ↓ / ' + fixedShortcutLabel('findNext', mac) + ')'}
+              aria-keyshortcuts={ariaKeyshortcuts(['Mod+G', 'Ctrl+G'], mac)}
+              data-testid="terminal-search-next"
+              disabled={!canStepSearch}
+              onMouseDown={keepSearchFocus}
+              onClick={() => runSearchRef.current('next')}
+            >
+              <ChevronDown size={15} strokeWidth={1.9} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="terminal-search-button terminal-search-close"
+              aria-label="Close search"
+              title="Close search (Esc)"
+              data-testid="terminal-search-close"
+              onClick={() => closeSearch(true)}
+            >
+              <X size={14} strokeWidth={2} aria-hidden="true" />
+            </button>
+          </div>
+        )}
         <div className="terminal-panel-actions">
           {shown && others.targets.length > 0 && (
             <button type="button" className="terminal-panel-action terminal-other-projects"
@@ -3460,126 +3748,6 @@ function TerminalPanelImpl({
             <span>Starting terminal…</span>
           </div>
         )}
-        {search.open && shown && tabs.length > 0 && (
-          <div
-            className="terminal-search"
-            role="search"
-            aria-label="Find in terminal"
-            data-testid="terminal-search"
-            onBlurCapture={() => { actionRevision.current++; }}
-            onPointerDownCapture={() => { actionRevision.current++; }}
-            onKeyDownCapture={() => { actionRevision.current++; }}
-            onKeyDown={handleSearchBarKeyDown}
-          >
-            <Search size={14} className="terminal-search-icon" aria-hidden="true" />
-            <input
-              key={selection ? 'selection' : 'typed'}
-              ref={bindSearchInput}
-              type="text"
-              className="terminal-search-input"
-              aria-label="Find in terminal"
-              placeholder="Find in terminal"
-              title={selectionHint}
-              aria-description={selectionHint}
-              value={search.query}
-              spellCheck={false}
-              autoComplete="off"
-              autoCapitalize="off"
-              autoCorrect="off"
-              data-testid="terminal-search-input"
-              onChange={handleSearchQueryChange}
-              onKeyDown={handleSearchInputKeyDown}
-            />
-            <span
-              className={`terminal-search-status${
-                searchStatus.tone === 'no-match' || searchStatus.tone === 'error' ? ' is-empty' : ''
-              }${searchStatus.tone === 'error' ? ' is-error' : ''}`}
-              role="status"
-              aria-live="polite"
-              data-testid="terminal-search-status"
-              data-tone={searchStatus.tone}
-              title={searchError !== null ? 'Invalid regular expression' : undefined}
-            >
-              {searchStatus.text}
-            </span>
-            <span className="terminal-search-toggles" role="group" aria-label="Search options">
-              <button
-                type="button"
-                className="terminal-search-button"
-                aria-label="Case sensitive"
-                aria-pressed={search.caseSensitive}
-                title="Case sensitive"
-                data-testid="terminal-search-case"
-                onMouseDown={keepSearchFocus}
-                onClick={() => toggleSearchFlag('caseSensitive')}
-              >
-                <CaseSensitive size={15} strokeWidth={1.9} aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                className="terminal-search-button"
-                aria-label="Regular expression"
-                aria-pressed={search.regex}
-                disabled={!!selection}
-                title={selection ? 'Clear the selection search before typing a pattern.' : 'Regular expression (regex)'}
-                data-testid="terminal-search-regex"
-                onMouseDown={keepSearchFocus}
-                onClick={() => toggleSearchFlag('regex')}
-              >
-                <Regex size={15} strokeWidth={1.9} aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                className="terminal-search-button"
-                aria-label="Whole word"
-                aria-pressed={search.wholeWord}
-                title="Whole word"
-                data-testid="terminal-search-whole-word"
-                onMouseDown={keepSearchFocus}
-                onClick={() => toggleSearchFlag('wholeWord')}
-              >
-                <WholeWord size={15} strokeWidth={1.9} aria-hidden="true" />
-              </button>
-            </span>
-            <span className="terminal-search-divider" aria-hidden="true" />
-            <button
-              type="button"
-              className="terminal-search-button"
-              aria-label="Previous match"
-              title={'Previous match (Shift+Enter / ↑ / ' + fixedShortcutLabel('findPrevious', mac) + ')'}
-              aria-keyshortcuts={ariaKeyshortcuts(['Mod+Shift+G', 'Ctrl+Shift+G'], mac)}
-              data-testid="terminal-search-previous"
-              disabled={!searchHasMatches}
-              onMouseDown={keepSearchFocus}
-              onClick={() => runSearchRef.current('previous')}
-            >
-              <ChevronUp size={15} strokeWidth={1.9} aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              className="terminal-search-button"
-              aria-label="Next match"
-              title={'Next match (Enter / ↓ / ' + fixedShortcutLabel('findNext', mac) + ')'}
-              aria-keyshortcuts={ariaKeyshortcuts(['Mod+G', 'Ctrl+G'], mac)}
-              data-testid="terminal-search-next"
-              disabled={!searchHasMatches}
-              onMouseDown={keepSearchFocus}
-              onClick={() => runSearchRef.current('next')}
-            >
-              <ChevronDown size={15} strokeWidth={1.9} aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              className="terminal-search-button terminal-search-close"
-              aria-label="Close search"
-              title="Close search (Esc)"
-              data-testid="terminal-search-close"
-              onClick={() => closeSearch(true)}
-            >
-              <X size={14} strokeWidth={2} aria-hidden="true" />
-            </button>
-          </div>
-        )}
       </div>
       {prefix.hint}
       {notice !== null && !prefix.hint && (
@@ -3662,7 +3830,7 @@ function TerminalPanelImpl({
             const previous = direction === -1;
             const Icon = previous ? ChevronUp : ChevronDown;
             const name = previous ? 'previous-prompt' : 'next-prompt';
-            const free = promptBindingFree(direction, keymap);
+            const free = promptBindingFree(direction, map);
             return (
               <button key={name} type="button" role="menuitem" className="terminal-menu-item"
                 data-testid={'terminal-menu-' + name} disabled={previous ? !menu.previousPrompt : !menu.nextPrompt}
