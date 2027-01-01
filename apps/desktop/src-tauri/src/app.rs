@@ -9845,12 +9845,11 @@ impl AppRuntime {
         let runtime = self.require_runtime().await?;
         // T79: reload the command files for the menu so saves/deletes are
         // visible at once. The tolerant loader skips malformed files with
-        // notices instead of failing the menu; a directory-listing failure
-        // falls back to the command map loaded with the runtime.
-        let live_commands = match load_custom_commands(&runtime.loaded.paths) {
-            Ok(loaded) => loaded.commands,
-            Err(_) => runtime.loaded.commands.clone(),
-        };
+        // notices. If discovery itself fails, neither an empty menu nor the
+        // startup templates are safe to use for routing a submitted command.
+        let live_commands = load_custom_commands(&runtime.loaded.paths)
+            .map_err(|_| "Could not list workspace commands. Try again.".to_owned())?
+            .commands;
         let commands = collect_commands(&live_commands)
             .into_iter()
             .map(|command| ComposerCommand {

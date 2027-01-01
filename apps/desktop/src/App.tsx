@@ -1814,35 +1814,21 @@ const NO_SKILLS: readonly ComposerSkill[] = [];
 /** Stable empty session list while the Home overview is loading. */
 const NO_SESSIONS: readonly HomeSession[] = [];
 
-/**
- * T66: root sessions currently waiting on a permission (approval) or question.
- * Both queues belong to this window's displayed board / running turn; a
- * subagent child is attributed to its root thread, and a child of another
- * workspace's running turn (not in the displayed board, T64) to the running
- * root. Other workspaces' requests are not observable and are not invented.
- */
-function inboxWaitingSignalsFor(
+function waitingSourcesFor(
   state: Pick<AppState, 'board' | 'questions' | 'secretRequests'>,
-): ReturnType<typeof resolveInboxWaitingSignals> {
-  const board = state.board;
-  return resolveInboxWaitingSignals({
-    sessions: board.sessions,
-    runningSessionId: runningSessionIdFor(board),
-    runningSessionIds: runningSessionIdsOf(board),
-    sources: waitingSourcesFor(state),
-  });
-}
-
-function waitingSourcesFor(state: Pick<AppState, 'board' | 'questions' | 'secretRequests'>) {
+  verifiedRoot?: (request: PermissionRequest | PendingQuestion | PendingSecretRequest) => string | null | undefined,
+) {
   return [
     ...state.board.permissions.map((request) => ({
       key: 'p:' + request.id,
       sessionId: request.session_id,
+      verifiedRoot: verifiedRoot?.(request),
       kind: 'approval' as const,
     })),
     ...state.questions.pending.map((question) => ({
       key: 'q:' + question.id,
       sessionId: question.session_id,
+      verifiedRoot: verifiedRoot?.(question),
       kind: 'question' as const,
     })),
     // T111: a masked secret prompt blocks the turn just like a question; the
@@ -1850,6 +1836,7 @@ function waitingSourcesFor(state: Pick<AppState, 'board' | 'questions' | 'secret
     ...state.secretRequests.pending.map((request) => ({
       key: 's:' + request.id,
       sessionId: request.session_id,
+      verifiedRoot: verifiedRoot?.(request),
       kind: 'question' as const,
     })),
   ];
@@ -1883,6 +1870,7 @@ function sessionDraftCounts({ board, pendingAttachments, quotes, parkedAttachmen
 function inboxInputForState(
   state: AppState,
   drafts: DraftMap,
+  waiting: InboxInput['waiting'],
   hiddenEmptyIds: readonly string[] = [],
 ): InboxInput {
   return {
@@ -1899,7 +1887,7 @@ function inboxInputForState(
         ? state.sessionUi.hidden
         : [...state.sessionUi.hidden, ...hiddenEmptyIds],
     pendingDeletedIds: state.pendingDelete?.hiddenIds ?? NO_SESSION_IDS,
-    waiting: inboxWaitingSignalsFor(state),
+    waiting,
     needsAttentionOnly: state.preferences.interfaceLayout === 'inbox' && state.preferences.inboxNeedsAttentionOnly,
     activeSessionId: state.board.activeSessionId,
     runningSessionId: runningSessionIdFor(state.board),
@@ -2803,9 +2791,11 @@ export function App() {
   const pendingReviewComment = useRef<ReviewCommentRequest | null>(null);
   useLayoutEffect(() => () => pendingReviewComment.current?.finish(), []);
   const [permissionProgress, setPermissionProgress] = useState<ReplyProgress<PermissionRequest> | null>(null);
-  type PromptRun = { runner: string; ancestors: string[]; receipt: string };
+  type PromptRun = { runner: string; ancestors: string[]; receipt: string; workspace: string; rootCreatedAt: number };
   const [permissionRuns] = useState(() => new WeakMap<PermissionRequest, { run: PromptRun; canStop: boolean }>());
-  const [promptRuns] = useState(() => new WeakMap<PendingQuestion | PendingSecretRequest, string | null>());
+  // A direct request can arrive without a live runner (undefined). A
+  // withdrawn or conflicting receipt (null) cannot claim an Inbox row.
+  const [promptRuns] = useState(() => new WeakMap<PendingQuestion | PendingSecretRequest, string | null | undefined>());
   const [questionProgress, setQuestionProgress] = useState<ReplyProgress<PendingQuestion> | null>(null);
   const [displayReviews] = useState(() => new DisplayReviews());
   const [permissionReplies] = useState(() => new PendingReply<PermissionRequest>(
@@ -3683,8 +3673,11 @@ export function App() {
     if (previous.turnRedo && previous.turnRedo.preview.ticket !== next.turnRedo?.preview.ticket) {
       discardRedo(previous.turnRedo.preview.ticket);
     }
+    // A permanent rewind can race a newly admitted turn after the host
+    // releases the chat. Its older idle snapshot cannot own that stream.
+    const historyChanged = rewind?.turns !== next.board.turns;
     if (rewind && (next.phase !== 'ready' || next.view !== 'workbench' ||
-        (rewind.mode && next.rewinding && (changedRun || rewind.turns !== next.board.turns)) ||
+        (next.rewinding && (rewind.mode ? changedRun || historyChanged : next.board.busy && historyChanged)) ||
         (rewind.mode === 'redo' && rewind.preview && next.turnRedo?.preview !== rewind.preview) ||
         !ownsRewind(next, rewind, next.rewinding) || (!next.rewinding && !rewindAvailable(next)))) {
       next = { ...next, rewindTarget: null, rewinding: false, rewindError: null };
@@ -3992,11 +3985,11 @@ export function App() {
       for (const pending of [next.questions.pending, next.secretRequests.pending]) {
         for (const request of pending) {
           const bound = promptRuns.get(request);
-          if (bound === null) continue;
+          if (bound === null || (bound === undefined && promptRuns.has(request))) continue;
           const receipt = requestingRun(next.board, request.session_id)?.receipt;
           // A first send can be awaiting the host's assignment of its chat.
           if (bound === undefined && !receipt && first && !first.replaced && !first.known.has(request.session_id)) continue;
-          if (bound === undefined) promptRuns.set(request, receipt ?? null);
+          if (bound === undefined) promptRuns.set(request, receipt);
           else if (bound !== receipt) promptRuns.set(request, null);
         }
       }
@@ -5863,6 +5856,10 @@ export function App() {
 
   function validSubmission(start: AppState) {
     const now = ref.current;
+    // A refresh during draft persistence or expansion can change the
+    // template, model or route before send, queue or steer commits.
+    if (needsCommandListing(start) && (!commandListingReady(now) ||
+        start.composerMenu?.commands !== now.composerMenu?.commands)) return false;
     return sameSubmission(start, now) && start.sourceChecks === now.sourceChecks &&
       !now.commandIssue && start.pickedCommand === now.pickedCommand &&
       start.board.agent === now.board.agent && agentAvailable(now.board.agent, now.board.agents) &&
@@ -6810,6 +6807,15 @@ export function App() {
     return true;
   }
 
+  function needsCommandListing(cur: AppState, action = desktopAction(cur.draft)) {
+    return !!action || !!cur.pickedCommand || mayMatchCustomCommand(cur.draft) ||
+      directoryArgument(cur.draft) !== undefined;
+  }
+
+  function commandListingReady(cur: AppState) {
+    return !!cur.composerMenu && commandOwner.current === cur.composerOwner;
+  }
+
   function waitForComposerMenu(cur: AppState) {
     // Never retry a submission on completion. The user may edit the draft,
     // change tabs or leave the active turn while the command list loads.
@@ -6822,7 +6828,7 @@ export function App() {
   // menu or unsupported local command must never turn into a prompt.
   function consumeDesktopAction(cur: AppState, direct = false): boolean {
     const action = desktopAction(cur.draft);
-    if (!cur.composerMenu && (action || cur.pickedCommand || mayMatchCustomCommand(cur.draft))) {
+    if (needsCommandListing(cur, action) && !commandListingReady(cur)) {
       waitForComposerMenu(cur);
       return true;
     }
@@ -6983,6 +6989,9 @@ export function App() {
   const composerMenuAtRef = useRef(0);
   const composerMenuSequence = useRef(0);
   const composerMenuLoading = useRef<number | null>(null);
+  // Cached files, skills and prompts can remain visible during a refresh.
+  // Only a complete, successful listing can route a workspace command.
+  const commandOwner = useRef<number | null>(null);
   // Both the full menu and the cached prompts query deliver this one field.
   // Keep the most recent successful read even if the older request finishes last.
   const promptReads = useRef({ requested: 0, delivered: 0 });
@@ -7034,10 +7043,10 @@ export function App() {
     if (force) setMcpSkillSignal(s => s + 1);
     const now = Date.now();
     const owner = ref.current.composerOwner;
-    if (!force && (now - composerMenuAtRef.current < 1500 ||
-        (!ref.current.composerMenu && composerMenuLoading.current === owner))) return;
+    if (!force && (now - composerMenuAtRef.current < 1500 || composerMenuLoading.current === owner)) return;
     composerMenuAtRef.current = now;
     composerMenuLoading.current = owner;
+    commandOwner.current = null;
     const sequence = ++composerMenuSequence.current;
     const ticket = ++promptReads.current.requested;
     const workspace = ref.current.board.workspacePath;
@@ -7046,6 +7055,7 @@ export function App() {
       if (sequence !== composerMenuSequence.current || owner !== ref.current.composerOwner) return;
       if (ref.current.phase !== 'ready' || ref.current.board.workspacePath !== workspace) return;
       if (!validCommandListing(menu?.commands)) return;
+      commandOwner.current = owner;
       const keepPrompts = ticket < promptReads.current.delivered;
       if (!keepPrompts) promptReads.current.delivered = ticket;
       update((s) => ({
@@ -10236,11 +10246,39 @@ export function App() {
       if (!runner && running.includes(id)) runner = id;
       if (id === scope.root) {
         if (!runner || row.parent_id !== null || (runner === board.activeSessionId && !board.busy)) return null;
-        return { runner, ancestors: chain.map(([id]) => id), receipt: JSON.stringify([scope.workspace, chain, runner]) };
+        return {
+          runner, ancestors: chain.map(([id]) => id), receipt: JSON.stringify([scope.workspace, chain, runner]),
+          workspace: scope.workspace, rootCreatedAt: row.created_at,
+        };
       }
       id = row.parent_id;
     }
     return null;
+  }
+
+  function inboxWaitingSignalsFor(state: AppState) {
+    const { board } = state;
+    const running = runningSessionIdsOf(board);
+    const sources = waitingSourcesFor(state, request => {
+      const id = request.session_id;
+      const receipt = 'action' in request ? permissionRuns.get(request)?.run.receipt : promptRuns.get(request);
+      if (receipt === null) return null;
+      if (!receipt) {
+        // Direct requests can predate a live transcript (e.g. cold attach).
+        // Never infer a hidden worker from the number of running chats.
+        if (board.sessions.some(row => row.id === id)) return undefined;
+        return running.includes(id) && closedOwner(state, id) ? id : null;
+      }
+      // A hidden worker must still have the original ancestry and runner,
+      // and Home must list that exact root, not a new chat reusing the ID.
+      const run = requestingRun(board, id);
+      if (run?.receipt !== receipt) return null;
+      const root = run.ancestors.at(-1);
+      if (!root) return null;
+      const listed = closedOwner(state, root);
+      return listed?.workspace === run.workspace && listed.createdAt === run.rootCreatedAt ? root : null;
+    });
+    return resolveInboxWaitingSignals({ sessions: board.sessions, runningSessionIds: running, sources });
   }
 
   // A prompt can outlive its parent only on its original independent runner.
@@ -14021,6 +14059,7 @@ export function App() {
     update(s => ({ ...s, rewinding: true, rewindError: null }));
     if (ref.current.rewindTarget !== target || !ref.current.rewinding) return;
     const { sessionId, messageId, mode, preview: { ticket } } = target;
+    const beforeHandoff = handoffRevision.current;
     let returned: unknown;
     try {
       let snapshot: WorkspaceSnapshot;
@@ -14054,7 +14093,23 @@ export function App() {
       // Only consume the exact submitted slash command after success. A
       // later edit, parked history draft, other window or palette action
       // cannot erase the current draft. Keep context and every queue intact.
-      const restored = stateFromSnapshot(snapshot, current.board, { resetTodos: true });
+      let restored = stateFromSnapshot(snapshot, current.board, { resetTodos: true });
+      // A different chat can start while the reply is in flight. Apply
+      // this rewind without retiring that chat's newer live transcript.
+      if (!mode && beforeHandoff !== handoffRevision.current) {
+        for (const id of runningSessionIdsOf(current.board)) {
+          const hidden = hiddenRunningRef.current.get(id);
+          if (id === sessionId || !hidden?.handoffOnly || hidden.workspacePath !== target.workspace) continue;
+          const live = current.board.sessions.find(row => row.id === id);
+          if (live?.parent_id !== null || live.created_at !== hidden.board.activeSession?.created_at) continue;
+          const saved = restored.sessions.find(row => row.id === id);
+          if (saved && (saved.parent_id !== null || saved.created_at !== live.created_at)) continue;
+          if (!saved || live.updated_at > saved.updated_at) {
+            restored = { ...restored, sessions: upsertSession(restored.sessions, live) };
+          }
+          restored = markSessionRunning(restored, id);
+        }
+      }
       const returnPrompt = target.keepFiles && mode === 'undo' &&
         keepTurnRequest(current, target, true)?.text === redo?.request;
       const consumed = target.typedCommand && mode && current.composerRevision === target.revision &&
@@ -17960,7 +18015,7 @@ export function App() {
     const hidden = cur.emptySessionIds.length
       ? hiddenEmptySessionIds(cur.emptySessionIds, emptyKeepStateFor(cur, draftsRef.current, queuesRef.current))
       : NO_SESSION_IDS;
-    const model = buildInboxModel(inboxInputForState(cur, inboxDraftsFor(cur), hidden));
+    const model = buildInboxModel(inboxInputForState(cur, inboxDraftsFor(cur), inboxWaitingSignalsFor(cur), hidden));
     const ids = unseenIdsOf(model);
     if (ids.length === 0) {
       pushToast('info', 'No unseen sessions.');
@@ -21476,6 +21531,11 @@ export function App() {
     );
     directoryIntent.current = edit && input === next && ref.current.draft === next &&
       current.composerOwner === ref.current.composerOwner ? advanceDirectoryIntent(previous, next, edit) : null;
+    // A pasted command with arguments skips the slash popup. Give it the
+    // same throttled refresh without restarting on every argument edit.
+    const prefix = /^\/\S+\s/.exec(next)?.[0];
+    if (prefix && !current.shellMode && !current.draft.startsWith(prefix) &&
+        ref.current.draft === next && needsCommandListing(ref.current)) void refreshComposerMenu();
   }, [update, state.composerEditor, state.composerOwner, state.preferences.activeTabId]);
 
   /**
@@ -21984,6 +22044,13 @@ export function App() {
     if (!workbenchInputAvailable(cur) || cur.shellMode || cur.attachmentRead ||
         editingQuoteComment(cur.quotes) || workerParentId(cur.board) !== null ||
         sendInFlightRef.current || mcpPromptBusyRef.current || cur.renameBusy) return;
+    // A selected row may still be visible from an earlier catalog. Leave
+    // local setup, goals, side questions and MCP on their own guards.
+    if (!command.mcp && !commandListingReady(cur) && (!command.builtin || command.name === 'cd' ||
+        (cur.composerMenu && !isPrivateCommand('/' + command.name)))) {
+      waitForComposerMenu(cur);
+      return;
+    }
     if (command.builtin && (command.name === 'undo turn' || command.name === 'redo turn')) {
       // Complete the explicit argument, leaving submission to a separate
       // confirmation gesture. Never run the bare file snapshot command.
@@ -22958,6 +23025,17 @@ export function App() {
     }
     if (cur.projectEditTarget) {
       if (mod && !['a', 'c', 'v', 'x', 'y', 'z'].includes(key)) event.preventDefault();
+      return;
+    }
+    // These editors belong to the Settings page. A shell shortcut that
+    // leaves that page also unmounts the form and loses its unsaved text.
+    if (cur.view === 'settings' && document.querySelector('.commands-editor[aria-modal="true"]') &&
+        fixedZoomStep(event, IS_MAC_PLATFORM) === null) {
+      // Consume the shell's default chords so they cannot edit the field
+      // or reload the WebView. Leave find and native editing alone.
+      const chord = chordFromEvent(event, IS_MAC_PLATFORM);
+      if (matchesFixedReloadSwallow(event, IS_MAC_PLATFORM) || fixedTabIndex(event, IS_MAC_PLATFORM) !== null ||
+          (chord && chord !== 'Mod+F' && defaultSwallowChords(IS_MAC_PLATFORM).has(chord))) event.preventDefault();
       return;
     }
     const keymap = keymapFor(cur);
@@ -25598,6 +25676,9 @@ export function App() {
   const inboxWaitingSignals = useMemo(
     () => inboxWaitingSignalsFor(state),
     [
+      state.overview,
+      state.board.workspacePath,
+      state.board.activeSession,
       state.board.permissions,
       state.board.sessions,
       state.questions.pending,
@@ -26658,7 +26739,9 @@ export function App() {
       null,
     // Only the open palette needs this partition. The keyboard handler reads
     // the current inbox independently at invocation time.
-    canUnseen: unseenIdsOf(buildInboxModel(inboxInputForState(state, inboxDraftsFor(state), hiddenEmptyIds))).length > 0,
+    canUnseen: unseenIdsOf(buildInboxModel(
+      inboxInputForState(state, inboxDraftsFor(state), inboxWaitingSignals, hiddenEmptyIds),
+    )).length > 0,
     canCycleVariant: board.reasoningVariants.length > 1,
     variantBlocked: reasoningBlocked,
     agentBlocked: selectionBlocked,
@@ -27265,13 +27348,13 @@ export function App() {
 
   // --- Effects -------------------------------------------------------------
   // Load the composer menu (built-in + custom slash commands and workspace
-  // files) when the runtime becomes ready and whenever the workspace or model
-  // is rebuilt. Popup opens also refresh it (debounced in refreshComposerMenu).
+  // files) when the runtime becomes ready or the composer owner or model
+  // changes. Popup opens also refresh it (debounced in refreshComposerMenu).
   useEffect(() => {
     if (state.phase !== 'ready') return;
     composerMenuAtRef.current = 0;
     void refreshComposerMenu(true);
-  }, [state.phase, board.workspacePath, board.modelId]);
+  }, [state.phase, state.composerOwner, board.workspacePath, board.modelId]);
 
   // T52: custom subagent definitions are read from the workspace
   // (`.opencode/agents/*.md`) and the global config dir, so refresh the

@@ -309,6 +309,21 @@ pub fn permission_settings(table: &toml::Table) -> Vec<PermissionSettingDto> {
         .collect()
 }
 
+// Match the global runtime loader. A malformed registration must
+// never look enabled to the UI or to the optional skill grant.
+pub(crate) fn mcp_registration_enabled(entry: &toml::Table) -> bool {
+    entry
+        .get("enabled")
+        .is_none_or(|v| v.as_bool() == Some(true))
+        && entry
+            .get("disabled")
+            .is_none_or(|v| v.as_bool() == Some(false))
+}
+
+fn disabled_override(entry: &toml::Table) -> bool {
+    entry.len() == 1 && entry.get("disabled").and_then(toml::Value::as_bool) == Some(true)
+}
+
 /// Global MCP servers for the Settings → MCP servers list (T13).
 ///
 /// Reads only the global config's `[mcp.servers]` table; project MCP entries are
@@ -341,10 +356,10 @@ pub fn mcp_server_settings(table: &toml::Table) -> Vec<McpServerSettingDto> {
             .to_ascii_lowercase();
         let http = matches!(raw_transport.as_str(), "streamable_http" | "http");
         let transport = if http { "http" } else { "stdio" }.to_owned();
-        let enabled = entry
-            .get("enabled")
-            .and_then(toml::Value::as_bool)
-            .unwrap_or(true);
+        if disabled_override(entry) {
+            continue;
+        }
+        let enabled = mcp_registration_enabled(entry);
         let command = entry
             .get("command")
             .and_then(toml::Value::as_str)
@@ -605,9 +620,14 @@ pub fn set_mcp_server_enabled(
     };
     // Disabling retires discovery. Never revive a stale opt-in when enabling
     // a registration that was disabled by an older client or a config edit.
-    let current = entry.get("enabled").and_then(toml::Value::as_bool);
-    let reset = (!enabled || current == Some(false)) && entry.remove("skills").is_some();
-    if current == Some(enabled) {
+    if disabled_override(entry) {
+        return Err(mcp_not_found(name));
+    }
+    let reset = (!enabled || !mcp_registration_enabled(entry)) && entry.remove("skills").is_some();
+    // Explicit edits always write the native flag, never two opposing flags.
+    if entry.remove("disabled").is_none()
+        && entry.get("enabled").and_then(toml::Value::as_bool) == Some(enabled)
+    {
         return Ok(reset);
     }
     entry.insert("enabled".to_owned(), toml::Value::Boolean(enabled));
@@ -2566,6 +2586,37 @@ read = "allow"
             .and_then(toml::Value::as_table)
             .expect("permissions table")
             .contains_key("mcp"));
+    }
+
+    #[test]
+    fn mcp_disabled_registration_stays_off_until_an_explicit_toggle_clears_stale_skill_access() {
+        for flags in [
+            "disabled=true",
+            "disabled=true\nenabled=true",
+            "disabled=false\nenabled=false",
+            "disabled='bad'",
+        ] {
+            let mut parsed=table(&format!("[mcp.servers.docs]\ntransport='stdio'\ncommand='node'\nskills=true\n{flags}\n[mcp.servers.other]\ndisabled=true\n"));
+            let rows = mcp_server_settings(&parsed);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].name, "docs");
+            assert!(!rows[0].enabled);
+            let original = parsed.clone();
+            assert!(set_mcp_server_enabled(&mut parsed, "other", true).is_err());
+            assert_eq!(parsed, original);
+            assert!(set_mcp_server_enabled(&mut parsed, "docs", true).unwrap());
+            let entry = mcp_entry(&parsed, "docs");
+            assert!(entry.get("disabled").is_none() && entry.get("skills").is_none());
+            assert_eq!(
+                entry.get("enabled").and_then(toml::Value::as_bool),
+                Some(true)
+            );
+            assert!(mcp_server_settings(&parsed)[0].enabled);
+            assert!(!set_mcp_server_enabled(&mut parsed, "docs", true).unwrap());
+            assert!(set_mcp_server_enabled(&mut parsed, "docs", false).unwrap());
+            assert!(!mcp_server_settings(&parsed)[0].enabled);
+            assert_eq!(mcp_entry(&parsed, "other"), mcp_entry(&original, "other"));
+        }
     }
 
     #[test]

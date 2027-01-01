@@ -210,6 +210,7 @@ pub struct Menu {
     pub(super) selection: Option<Selected>,
     pub(super) phase: Phase,
     pub(super) error: Option<&'static str>,
+    pub(super) expanded: bool,
     pub(super) paint: Paint,
     pub(super) pending: Option<Uuid>,
     pub(super) answer_key: Option<KeyCode>,
@@ -543,6 +544,7 @@ impl AppState {
             selection: None,
             phase: Phase::Edit,
             error: None,
+            expanded: false,
             paint: Paint::default(),
             pending: None,
             answer_key: None,
@@ -575,8 +577,10 @@ impl AppState {
     }
 
     pub(super) fn aside_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        use super::keymap::Action;
         let press = key.kind == KeyEventKind::Press;
         if self.displayed_aside().is_none()
+            || !self.directory_blurred && self.keymap.modal_shortcut(Action::AsideClose, key)
             || press
                 && key.modifiers == KeyModifiers::CONTROL
                 && matches!(key.code, KeyCode::Char('c' | 'C'))
@@ -588,6 +592,14 @@ impl AppState {
         let Overlay::Aside(menu) = &mut self.overlay else {
             return Vec::new();
         };
+        if !self.directory_blurred && self.keymap.modal_shortcut(Action::AsideFullscreen, key) {
+            // Keep the conversation, cursor and live request. Old line numbers
+            // can no longer prove which portions have actually been seen.
+            menu.expanded = !menu.expanded;
+            menu.invalidate();
+            self.suppress_repeat = true;
+            return Vec::new();
+        }
         if let Some(actions) = menu.local_key(key) {
             self.suppress_repeat = true;
             return actions;

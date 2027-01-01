@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import type { NewChatAgentSettings, SettingsOverview, WorkspaceSnapshot } from '../contract';
 import { setFieldValue } from '../lib/fieldEdit';
+import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { defaultAgentReview } from '../lib/settings';
 import { paletteSettings, searchSettings, settingsTarget } from '../lib/settingsSearch';
 import { SESSION_ID, SESSION_ID_2, session, snapshot } from './fixtures';
@@ -89,6 +90,48 @@ afterEach(() => {
   expect(host.invoke.mock.calls.map(([cmd]) => cmd).filter(cmd =>
     ['set_agent', 'set_model', 'new_session', 'send_prompt', 'load_session', 'reload_workspace',
       'save_custom_agent', 'delete_custom_agent'].includes(cmd))).toEqual([]);
+});
+
+it.each([
+  ['agent', '#agent-prompt'],
+  ['command', '#command-template'],
+  ['skill', '#skill-body'],
+])('keeps the %s draft and native editing owner during shell shortcuts', async (kind, selector) => {
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ keymapOverrides: { nextTab: ['F2'] } }));
+  await open(true);
+  if (kind !== 'agent') await act(async () => query(`#settings-tab-${kind}s`).click());
+  const create = Array.from(container.querySelectorAll('button')).find(b => b.textContent?.trim() === 'New ' + kind)!;
+  await act(async () => create.click());
+  const field = query<HTMLTextAreaElement>(selector);
+  const value = 'An unsent draft\nincluding a second line';
+  act(() => setFieldValue(field, value, value.length));
+  field.focus();
+  field.setSelectionRange(3, 11, 'backward');
+  const press = async (key: string, options: KeyboardEventInit = {}) => {
+    const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...options });
+    await act(async () => { document.activeElement!.dispatchEvent(event); });
+    return event.defaultPrevented;
+  };
+  for (const key of ['a', 'c', 'v', 'x', 'y', 'z', 'ArrowLeft', 'ArrowRight', 'f']) {
+    expect(await press(key, { ctrlKey: true })).toBe(false);
+  }
+  expect(await press('Tab', { ctrlKey: true, isComposing: true })).toBe(false);
+  expect(await press('Tab', { ctrlKey: true, keyCode: 229 })).toBe(false);
+  for (const key of ['Tab', 'r', 'w', 'p', 'b', 'k', '1']) expect(await press(key, { ctrlKey: true })).toBe(true);
+  expect(await press('Tab', { ctrlKey: true, shiftKey: true })).toBe(true);
+  await press('ArrowLeft', { ctrlKey: true, altKey: true });
+  await press('F2');
+  await press(',', { ctrlKey: true });
+  expect(field.isConnected).toBe(true);
+  expect(document.activeElement).toBe(field);
+  expect([field.value, field.selectionStart, field.selectionEnd, field.selectionDirection])
+    .toEqual([value, 3, 11, 'backward']);
+  expect(document.querySelector('.palette-panel')).toBeNull();
+  expect(await press('Escape')).toBe(true);
+  expect(field.isConnected).toBe(false);
+  expect(await press('F2')).toBe(true);
+  expect(draft().value).toBe('Keep my prompt');
+  expect(host.invoke.mock.calls.filter(([id]) => /^(save|delete)_custom_(agent|command|skill)$/.test(id))).toEqual([]);
 });
 
 it('shows a qualified agent route and effort without changing the new-chat choice', async () => {

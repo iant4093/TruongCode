@@ -375,3 +375,96 @@ it.each(['hidden', 'archived'])('rechecks a project draft marked %s before the s
   expect(loadDrafts()[draftStorageKey(id(1))]).toBe(foreignText);
   expect(archiveWrites()).toEqual([]);
 });
+
+const backgroundRequest = (payload: unknown, name = 'agent-event') => act(async () => {
+  events.get(name)!({ payload });
+});
+
+async function mountRunningInbox(concurrent = false) {
+  const worker = { ...sessions[2], parent_id: localChat.id };
+  const nested = { ...sessions[3], parent_id: worker.id };
+  const running = concurrent ? [id(0), id(1)] : [id(0)];
+  let local = localChat;
+  const source = invoke.getMockImplementation()!;
+  displayed = snapshot({ busy: true, running_session_ids: running, running_session_id: id(0),
+    session: localChat, sessions: [localChat, worker, nested] });
+  invoke.mockImplementation(async (name, args) => {
+    if (name !== 'get_home_overview') return source(name, args);
+    const sessions = [local, foreignChat];
+    return {
+      workspace_path: displayed.workspace_path, sessions, running_session_ids: running,
+      projects: sessions.map(({ workspace_path: path, updated_at }) =>
+        ({ path, name: path.split('/').at(-1), session_count: 1, updated_at })),
+    };
+  });
+  open.mockImplementation(async ({ sessionId }) => {
+    const target = sessionId === id(1) ? foreignChat : local;
+    return displayed = snapshot({ workspace_path: target.workspace_path, session: target, sessions: [target],
+      busy: running.includes(sessionId), running_session_ids: running, running_session_id: running[0],
+      messages: [userMessage('message', 'Original message', NOW, sessionId)] });
+  });
+  await mount('inbox', false);
+  await openRow(1);
+  expect(open).toHaveBeenCalledExactlyOnceWith(foreignTarget);
+  expect(row(0)?.dataset.inboxSection).toBe('working');
+  const question = { id: id(6), session_id: nested.id, call_id: 'private-call', created_at: NOW,
+    questions: [{ question: 'Private question?', options: [{ label: 'Private option' }] }] };
+  const permission = { type: 'permission_requested', request: {
+    id: id(7), session_id: worker.id, action: 'read', target: 'private-path',
+  } };
+  return {
+    question, permission,
+    refresh(chat: typeof localChat) {
+      local = chat;
+      return backgroundRequest({ type: 'session_updated', session_id: local.id, updated_at: NOW + 1 });
+    },
+  };
+}
+
+it.each([false, true])('tracks an off-project worker until its last request resolves (concurrent=%s)', async concurrent => {
+  const { question, permission } = await mountRunningInbox(concurrent);
+  await backgroundRequest(question, 'question-asked');
+  expect(row(0)?.dataset.waiting).toBe('question');
+  expect(row(0)?.dataset.inboxSection).toBe('needs');
+  await backgroundRequest(permission);
+  expect(row(0)?.dataset.waiting).toBe('approval');
+  expect(row(0)?.textContent).not.toMatch(/private/i);
+  expect(row(1)?.dataset.waiting).toBeUndefined();
+  await backgroundRequest({ type: 'permission_resolved', request_id: permission.request.id, decision: 'deny' });
+  expect(row(0)?.dataset.waiting).toBe('question');
+  await backgroundRequest({ id: question.id, status: 'cancelled' }, 'question-resolved');
+  expect(row(0)?.dataset.waiting).toBeUndefined();
+  expect(row(0)?.dataset.inboxSection).toBe('working');
+  expect(open).toHaveBeenCalledTimes(1);
+  expect(invoke.mock.calls.some(([cmd]) => ['reply_permission', 'answer_question', 'skip_question'].includes(cmd))).toBe(false);
+});
+
+it('groups an off-project secret request without revealing its name or reason', async () => {
+  const { question } = await mountRunningInbox();
+  const payload = { id: question.id, session_id: question.session_id, call_id: question.call_id, created_at: NOW,
+    name: 'PRIVATE_VARIABLE', reason: 'Private reason', scope: 'project' };
+  await backgroundRequest(payload, 'secret-requested');
+  expect(row(0)?.dataset.waiting).toBe('question');
+  expect(row(0)?.textContent).not.toMatch(/private/i);
+  await backgroundRequest({ ...payload, status: 'skipped' }, 'secret-resolved');
+  expect(row(0)?.dataset.waiting).toBeUndefined();
+});
+
+it.each(['moved', 'replaced'])('does not assign an off-project worker request to a %s root', async change => {
+  const { permission, refresh } = await mountRunningInbox();
+  await backgroundRequest(permission);
+  expect(row(0)?.dataset.waiting).toBe('approval');
+  await refresh(change === 'moved' ? { ...localChat, workspace_path: '/work/elsewhere' }
+    : { ...localChat, created_at: localChat.created_at + 123 });
+  expect(row(0)?.dataset.waiting).toBeUndefined();
+  expect(row(0)?.dataset.inboxSection).toBe('working');
+  expect(open).toHaveBeenCalledTimes(1);
+});
+
+it('leaves an unknown worker unattributed even when only one other project is running', async () => {
+  const { question } = await mountRunningInbox();
+  await backgroundRequest({ ...question, session_id: id(10) }, 'question-asked');
+  expect(row(0)?.dataset.waiting).toBeUndefined();
+  expect(row(1)?.dataset.waiting).toBeUndefined();
+  expect(row(0)?.dataset.inboxSection).toBe('working');
+});

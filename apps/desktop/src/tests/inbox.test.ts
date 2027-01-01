@@ -689,6 +689,20 @@ describe('resolveInboxWaitingSignals (root attribution)', () => {
     ).toEqual([{ sessionId: 'root-a', kind: 'approval' }]);
   });
 
+  it('uses verified off-board owners without inferring a new one for rejected requests', () => {
+    const sessions = [session({ id: 'replaced' }), session({ id: 'local' })];
+    expect(resolveInboxWaitingSignals({
+      sessions, runningSessionId: 'local',
+      sources: [
+        { sessionId: 'worker', kind: 'question', verifiedRoot: 'foreign' },
+        { sessionId: 'nested', kind: 'approval', verifiedRoot: 'foreign' },
+        { sessionId: 'replaced', kind: 'question', verifiedRoot: null },
+        { sessionId: 'unknown', kind: 'approval', verifiedRoot: null },
+        { sessionId: 'direct', kind: 'question', verifiedRoot: 'direct' },
+      ],
+    })).toEqual([{ sessionId: 'foreign', kind: 'approval' }, { sessionId: 'direct', kind: 'question' }]);
+  });
+
   it('attributes an off-board child of the running turn (T64) to the running root, but never invents one when idle', () => {
     const sessions = [session({ id: 'root-a' }), session({ id: 'root-b' })];
     // Another workspace's running child is not in the displayed board list.

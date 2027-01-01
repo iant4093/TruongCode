@@ -14,7 +14,7 @@
 // the exact file it removes. Saving/deleting is allowed while a turn runs:
 // the slash menu is read live and the turn is untouched.
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { FormEvent, KeyboardEvent as ReactKeyboardEvent } from 'react';
+import type { FormEvent } from 'react';
 import { AlertTriangle, Command, Pencil, Plus, Trash2, X } from 'lucide-react';
 import type {
   CustomAgentSetting,
@@ -57,7 +57,8 @@ import {
 } from '../lib/commands';
 import { describeError } from '../lib/format';
 import type { ShellPhase } from './Sidebar';
-import { useDialogKeyboard } from '../lib/dialogKeyboard';
+import { useDialogKeyboard, useEditorSaveKeys } from '../lib/dialogKeyboard';
+import { revealEditorControl } from '../lib/dialogTab';
 import { Badge, SectionTitle, Spinner } from './ui';
 
 function FieldError({ id, message }: { id: string; message: string | null | undefined }) {
@@ -111,7 +112,7 @@ export function CustomCommandModal({
   const [serverError, setServerError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const panelRef = useRef<HTMLDivElement>(null);
-  const formRef = useRef<HTMLFormElement>(null);
+  const saveKeys = useEditorSaveKeys(saving || disabled);
   const nameRef = useRef<HTMLInputElement>(null);
   const descriptionRef = useRef<HTMLInputElement>(null);
   const hintRef = useRef<HTMLInputElement>(null);
@@ -123,6 +124,7 @@ export function CustomCommandModal({
   blockedRef.current = saving || disabled;
 
   useDialogKeyboard(panelRef, {
+    cycleTab: true,
     blocked: () => blockedRef.current,
     onCancel,
   });
@@ -177,14 +179,6 @@ export function CustomCommandModal({
     void save();
   }
 
-  function handleKeyDown(event: ReactKeyboardEvent<HTMLFormElement>) {
-    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
-      event.preventDefault();
-      event.stopPropagation();
-      if (!saving && !disabled) formRef.current?.requestSubmit();
-    }
-  }
-
   const nameEditable = !editing && !saving;
   const scopeEditable = !editing && !saving;
   const descriptionCount = form.description.trim().length;
@@ -230,6 +224,7 @@ export function CustomCommandModal({
           name="command-scope"
           value={scope}
           checked={selected}
+          tabIndex={selected ? 0 : -1}
           onChange={() => patch({ scope })}
           disabled={!scopeEditable}
         />
@@ -253,7 +248,8 @@ export function CustomCommandModal({
     >
       <div
         ref={panelRef}
-        className="panel confirm-dialog commands-dialog"
+        onFocus={revealEditorControl}
+        className="panel confirm-dialog commands-dialog commands-editor"
         role="dialog"
         aria-modal="true"
         aria-labelledby="command-dialog-title"
@@ -287,7 +283,7 @@ export function CustomCommandModal({
           </button>
         </div>
 
-        <form ref={formRef} className="commands-form" onSubmit={submit} onKeyDown={handleKeyDown} noValidate>
+        <form className="commands-form" onSubmit={submit} {...saveKeys} noValidate>
           <label className="settings-field commands-field" htmlFor="command-name">
             <span className="commands-label-row">
               <span>

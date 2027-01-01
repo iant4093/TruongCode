@@ -244,6 +244,7 @@ impl Keymap {
             "Ctrl+F in Models" => &[ModelFavorite],
             "Ctrl+F in Sessions" => &[SessionPin],
             "Ctrl+F in a permission prompt" => &[PermissionFullscreen],
+            "Ctrl+F in /btw" => &[AsideFullscreen],
             "F2 / Shift+F2" => &[Recent, RecentReverse],
             // Single view overrides still use the compact group below.
             // A remapped restore removes the group's only fixed key.

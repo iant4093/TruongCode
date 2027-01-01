@@ -18,6 +18,8 @@ use super::transport::{NotificationHandler, RpcTransport};
 use super::{McpError, McpServerConfig};
 use crate::child_command::ServerChild;
 
+mod reply;
+
 /// How long `close` waits for a child to exit after its stdin is closed before killing it.
 const GRACEFUL_EXIT_TIMEOUT: Duration = Duration::from_millis(100);
 /// Upper bound for reaping a killed child process.
@@ -325,14 +327,27 @@ impl StdioTransport {
                         }
                         let value: Value = match serde_json::from_str(trimmed) {
                             Ok(value) => value,
-                            Err(error) => {
-                                tracing::warn!(
-                                    target: "opencode_integrations::mcp",
-                                    server = %reader_shared.server,
-                                    "ignoring non-JSON line on MCP stdout: {error}"
-                                );
-                                continue;
-                            }
+                            Err(_) => match reply::recover(trimmed) {
+                                Some(reply::Recovery::Complete(response)) => response,
+                                Some(reply::Recovery::Invalid(id)) => {
+                                    let sender = reader_shared.pending_guard().remove(&id);
+                                    if let Some(sender) = sender {
+                                        let _ = sender.send(Err(McpError::Protocol(
+                                            "Invalid JSON in response from local MCP server."
+                                                .into(),
+                                        )));
+                                    }
+                                    continue;
+                                }
+                                None => {
+                                    tracing::debug!(
+                                        target: "opencode_integrations::mcp",
+                                        server = %reader_shared.server,
+                                        "ignoring unrecognized MCP stdout line"
+                                    );
+                                    continue;
+                                }
+                            },
                         };
                         // A line can be one message or a JSON-RPC batch. Route each candidate:
                         // answer server requests, dispatch server notifications (T87), then

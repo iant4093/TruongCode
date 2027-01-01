@@ -143,6 +143,25 @@ describe('CommandsPanel — custom commands list (T79)', () => {
     return { onSave, onDelete, onRetry, props };
   }
 
+  it('keeps the command draft open when Ctrl+Enter confirms an IME candidate', () => {
+    renderPanel();
+    act(() => button(container, 'New command')?.click());
+    const field = textarea(container, 'command-template');
+    const submit = vi.spyOn(field.form!, 'requestSubmit').mockImplementation(() => {});
+    field.focus();
+    const confirm = () => field.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true,
+    }));
+    act(() => {
+      field.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      confirm();
+      field.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+    });
+    expect(submit).not.toHaveBeenCalled();
+    act(() => { confirm(); });
+    expect(submit).toHaveBeenCalledTimes(1);
+  });
+
   it('lists project/global rows with scope badges, shadowing, previews, preserved fields and counts', () => {
     renderPanel({
       overview: overview([
@@ -438,6 +457,69 @@ describe('CommandsPanel — custom commands list (T79)', () => {
     });
     // Success closes the dialog (the parent unmounts it after the handler resolves).
     expect(container.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it('reveals the command template on reverse Tab without shifting focus or selection', () => {
+    const { onSave } = renderPanel();
+    act(() => button(container, 'New command')!.click());
+    const dialog = container.querySelector<HTMLElement>('.commands-editor')!;
+    const actions = dialog.querySelector<HTMLElement>('.commands-dialog-actions')!;
+    const template = textarea(container, 'command-template');
+    Object.defineProperty(dialog, 'offsetHeight', { value: 400 });
+    dialog.getBoundingClientRect = () => new DOMRect(0, 40, 800, 480);
+    actions.getBoundingClientRect = () => new DOMRect(0, 460, 800, 60);
+    template.getBoundingClientRect = () => new DOMRect(0, -70.4, 760, 200);
+    template.closest('label')!.getBoundingClientRect = () => new DOMRect(0, -120, 760, 600);
+    act(() => setFieldValue(template, 'Unsent command', 6));
+    template.setSelectionRange(1, 8, 'backward');
+    const cancel = actions.querySelector('button')!;
+    dialog.scrollTop = 240;
+    cancel.focus();
+    expect(dialog.scrollTop).toBe(240);
+    act(() => {
+      cancel.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true, shiftKey: true }));
+    });
+    expect(document.activeElement).toBe(template);
+    expect(dialog.scrollTop).toBeCloseTo(140);
+    expect([template.value, template.selectionStart, template.selectionEnd, template.selectionDirection])
+      .toEqual(['Unsent command', 1, 8, 'backward']);
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it('keeps only the selected scope between the command template and subtask control', () => {
+    const { onSave } = renderPanel();
+    act(() => button(container, 'New command')!.click());
+    const back = () => act(() => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }));
+    });
+    const template = textarea(container, 'command-template');
+    template.focus();
+    back();
+    expect(document.activeElement).toBe(container.querySelector('input[name=command-scope]:checked'));
+    const global = container.querySelector<HTMLInputElement>('input[name=command-scope][value=global]')!;
+    act(() => global.click());
+    template.focus();
+    back();
+    expect(document.activeElement).toBe(global);
+    back();
+    expect(document.activeElement).toBe(input(container, 'command-subtask'));
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it('preserves an unsubmitted template during composition and repeated Escape', () => {
+    const { onSave } = renderPanel();
+    act(() => button(container, 'New command')!.click());
+    const template = textarea(container, 'command-template');
+    template.focus();
+    act(() => setFieldValue(template, 'First line\nSecond line', 5));
+    template.setSelectionRange(3, 12, 'backward');
+    for (const init of [{ keyCode: 229 }, { isComposing: true }, { repeat: true }, { shiftKey: true }]) {
+      act(() => { template.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', ...init, cancelable: true, bubbles: true })); });
+    }
+    expect(document.activeElement).toBe(template);
+    expect([template.value, template.selectionStart, template.selectionEnd, template.selectionDirection])
+      .toEqual(['First line\nSecond line', 3, 12, 'backward']);
+    expect(onSave).not.toHaveBeenCalled();
   });
 
   it('keeps a host save error inline, supports Esc and Ctrl+Enter, and traps focus', async () => {

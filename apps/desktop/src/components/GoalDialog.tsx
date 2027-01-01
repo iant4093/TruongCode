@@ -131,7 +131,11 @@ export function GoalDialog({ session, busy, blocked, current, canReview, onEdit,
     onClose();
   }
 
-  useDialogKeyboard(dialog, { blocked: () => composing.current || !!getContextMenuRequest(), onCancel: close });
+  useDialogKeyboard(dialog, {
+    cycleTab: true,
+    blocked: () => composing.current || !!getContextMenuRequest(),
+    onCancel: close,
+  });
   useLayoutEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; discard(); };

@@ -8,6 +8,7 @@ mod saved;
 use super::{centered_rect, modal_block, render_text_block, Frame, Line, Paragraph, Style, Theme};
 use crate::tui::{
     aside::{escaped_source, AnswerView, Menu, Paint, Phase},
+    keymap::{Action, Keymap},
     markdown::{wrap_ranges, WrapMode},
 };
 
@@ -27,30 +28,50 @@ fn literal_layout(view: AnswerView, answer: &str) -> bool {
     }
 }
 
-pub(super) fn draw(frame: &mut Frame, menu: &Menu, blurred: bool) -> Paint {
+fn block(title: String, expanded: bool, theme: &Theme, keymap: &Keymap) -> super::Block<'static> {
+    let frame = modal_block(title, theme.accent, theme);
+    let close = keymap
+        .modal_hint(Action::AsideClose)
+        .unwrap_or_else(|| "Ctrl+C".to_owned());
+    let hint = if let Some(key) = keymap.modal_hint(Action::AsideFullscreen) {
+        let verb = if expanded { "Restore" } else { "Full screen" };
+        format!(" {key} {verb} · {close} Close thread ")
+    } else {
+        format!(" {close} Close thread ")
+    };
+    frame.title_bottom(Line::styled(hint, theme.keycap()))
+}
+
+pub(super) fn draw(frame: &mut Frame, menu: &Menu, blurred: bool, keymap: &Keymap) -> Paint {
     let area = frame.area();
-    let width = area.width.saturating_sub(2).min(94);
-    let height = area.height.saturating_sub(2);
+    let (width, height) = if menu.expanded {
+        (area.width, area.height)
+    } else {
+        (
+            area.width.saturating_sub(2).min(94),
+            area.height.saturating_sub(2),
+        )
+    };
     let theme = Theme::default();
     let text = Style::new().fg(theme.text);
     let accent = Style::new().fg(theme.accent);
     let warning = Style::new().fg(theme.warning);
     if width < 50 || height < 10 {
-        frame.render_widget(
-            Paragraph::new("Resize for /btw · Esc Close").style(warning),
-            area,
+        let hint = if !menu.expanded && area.width >= 50 && area.height >= 10 {
+            keymap.modal_hint(Action::AsideFullscreen)
+        } else {
+            None
+        };
+        let message = hint.map_or_else(
+            || "Resize for /btw · Esc Close".to_owned(),
+            |key| format!("Resize for /btw · {key} Full screen · Esc Close"),
         );
+        frame.render_widget(Paragraph::new(message).style(warning), area);
         return Paint::default();
     }
     let columns = usize::from(width - 4);
     let rows = usize::from(height - 4);
-    if blurred
-        && (menu.selection.is_some()
-            || menu.saved.panel.is_some()
-            || menu
-                .receipt()
-                .is_some_and(|review| review.exploration.is_some()))
-    {
+    if blurred {
         frame.render_widget(
             Paragraph::new("Focus this terminal to review /btw").style(accent),
             area,
@@ -58,7 +79,7 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu, blurred: bool) -> Paint {
         return Paint::default();
     }
     if let Some(panel) = menu.saved.panel.as_deref() {
-        return saved::draw(frame, menu, panel, width, height, &theme);
+        return saved::draw(frame, menu, panel, width, height, &theme, keymap);
     }
     let mut cursor = None;
     let mut lines = Vec::new();
@@ -321,7 +342,7 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu, blurred: bool) -> Paint {
     } else {
         title.to_owned()
     };
-    let block = modal_block(title, theme.accent, &theme);
+    let block = block(title, menu.expanded, &theme, keymap);
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     let mut visible = visible;

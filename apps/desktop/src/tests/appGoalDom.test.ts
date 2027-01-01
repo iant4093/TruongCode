@@ -124,6 +124,44 @@ afterEach(() => {
 const goalField = () => host.querySelector<HTMLTextAreaElement>('#goal-text')!;
 const progress = { revision: nonce, rounds: 3, stalls: 1, objective, reason: 'Review evidence.', complete: false };
 
+it('retains the scrollable goal details in the Tab order and skips a disabled review', async () => {
+  await mount();
+  await type(field(), parked);
+  await type(field(), '/goal ' + objective);
+  await key(field(), 'Enter');
+  const editor = goalField();
+  const details = modal().querySelector('.goal-body')!;
+  const close = modal().querySelector('[aria-label="Close goal"]')!;
+  editor.focus();
+  await key(editor, 'Tab', { shiftKey: true });
+  expect(document.activeElement).toBe(details);
+  await key(details, 'Tab');
+  expect(document.activeElement).toBe(editor);
+  await type(editor, '');
+  await key(editor, 'Tab');
+  expect(document.activeElement).toBe(close);
+  expect(calls('prepare_goal')).toEqual([]);
+  checkPrivate();
+});
+
+it('keeps the current goal editor and its selection through repeated or composing Escape', async () => {
+  await mount();
+  await type(field(), parked);
+  await type(field(), '/goal ' + objective);
+  await key(field(), 'Enter');
+  const editor = goalField();
+  editor.setSelectionRange(0, 3, 'backward');
+  await key(editor, 'Escape', { repeat: true });
+  await key(editor, 'Escape', { isComposing: true });
+  expect(goalField()).toBe(editor);
+  expect([editor.value, editor.selectionStart, editor.selectionEnd, editor.selectionDirection])
+    .toEqual([objective, 0, 3, 'backward']);
+  expect(calls('prepare_goal')).toEqual([]);
+  await key(editor, 'Escape');
+  expect(modal()).toBeNull();
+  checkPrivate();
+});
+
 it('warns about unpriced goal checks without changing the approval or consuming the draft', async () => {
   unpriced = true;
   await mount();

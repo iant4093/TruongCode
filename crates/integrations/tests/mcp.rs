@@ -63,6 +63,8 @@ mod skill_catalog;
 mod skill_resources;
 #[path = "mcp/skills.rs"]
 mod skills;
+#[path = "mcp/stdio_replies.rs"]
+mod stdio_replies;
 #[path = "mcp/timeouts.rs"]
 mod timeouts;
 
@@ -154,6 +156,7 @@ fn run_mock_stdio_server(mode: &str) {
             | "live_order"
     );
     let mut live_changed = false;
+    let mut replies = stdio_replies::Peer::default();
     for line in stdin.lock().lines() {
         let Ok(line) = line else {
             break;
@@ -294,6 +297,11 @@ fn run_mock_stdio_server(mode: &str) {
                 other => rpc_error(&id, -32601, &format!("unknown method: {other}")),
             }
         };
+        if mode == "framing" && method == "tools/call" {
+            replies.send(&mut out, &id, &params, &response);
+            out.flush().unwrap();
+            continue;
+        }
         let _ = writeln!(out, "{response}");
         let _ = out.flush();
         if mode == "live_idle_exit" && method == "resources/subscribe" {

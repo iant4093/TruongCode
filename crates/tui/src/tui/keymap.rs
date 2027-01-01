@@ -195,6 +195,8 @@ actions! {
     PermissionFullscreen => ("permission.prompt.fullscreen","Permission prompt · Toggle full screen","ctrl+f"),
     Diff => ("diff.open","Review session edits","none"),
     Aside => ("session.aside","Review a side question","none"),
+    AsideFullscreen => ("btw.toggle_fullscreen","Side question · Toggle full screen","ctrl+f"),
+    AsideClose => ("btw.close","Side question · Close the thread","none"),
     UndoTurn => ("session.undo","Review latest queued prompt or undo a turn","none"),
     RedoTurn => ("session.redo","Review redoing the last undone turn","none"),
     Queue => ("session.queued_prompts","Inspect queued prompts","<leader>q"),
@@ -295,6 +297,7 @@ enum Scope {
     EmptyBusy,
     Find,
     Permission,
+    Aside,
     Models,
     Stash,
     Mcp,
@@ -378,6 +381,7 @@ impl Action {
             | Self::PickerEnd
             | Self::PickerSubmit => Scope::Picker,
             Self::PermissionFullscreen => Scope::Permission,
+            Self::AsideFullscreen | Self::AsideClose => Scope::Aside,
             Self::AutocompletePrevious
             | Self::AutocompleteNext
             | Self::AutocompleteHide

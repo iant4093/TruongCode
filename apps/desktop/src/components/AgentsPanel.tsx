@@ -16,7 +16,7 @@
 // tool schema update); while a displayed turn runs that refresh is deferred to
 // the next idle snapshot. Deleting the selected primary falls back to Build.
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { FormEvent, KeyboardEvent as ReactKeyboardEvent } from 'react';
+import type { FormEvent } from 'react';
 import { AlertTriangle, Bot, Pencil, Plus, Trash2, X } from 'lucide-react';
 import type {
   CustomAgentInput,
@@ -69,7 +69,8 @@ import { providerLabel } from '../lib/view';
 import { commandEffortOptions } from '../lib/commands';
 import { modelName, modelRoutes } from '../lib/modelLabel';
 import type { ShellPhase } from './Sidebar';
-import { useDialogKeyboard } from '../lib/dialogKeyboard';
+import { useDialogKeyboard, useEditorSaveKeys } from '../lib/dialogKeyboard';
+import { revealEditorControl } from '../lib/dialogTab';
 import type { DefaultAgentControl } from '../lib/settings';
 import { DefaultAgentSetting } from './DefaultAgentSetting';
 import { Badge, SectionTitle, Spinner } from './ui';
@@ -135,7 +136,7 @@ export function CustomAgentModal({
   const [serverError, setServerError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const panelRef = useRef<HTMLDivElement>(null);
-  const formRef = useRef<HTMLFormElement>(null);
+  const saveKeys = useEditorSaveKeys(saving || disabled);
   const nameRef = useRef<HTMLInputElement>(null);
   const descriptionRef = useRef<HTMLInputElement>(null);
   const modelRef = useRef<HTMLSelectElement>(null);
@@ -150,6 +151,7 @@ export function CustomAgentModal({
   blockedRef.current = saving || disabled;
 
   useDialogKeyboard(panelRef, {
+    cycleTab: true,
     blocked: () => blockedRef.current,
     onCancel,
   });
@@ -224,14 +226,6 @@ export function CustomAgentModal({
     void save();
   }
 
-  function handleKeyDown(event: ReactKeyboardEvent<HTMLFormElement>) {
-    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
-      event.preventDefault();
-      event.stopPropagation();
-      if (!saving && !disabled) formRef.current?.requestSubmit();
-    }
-  }
-
   const nameEditable = !editing && !saving;
   const scopeEditable = !editing && !saving;
   const descriptionCount = form.description.trim().length;
@@ -285,6 +279,7 @@ export function CustomAgentModal({
           name="agent-scope"
           value={scope}
           checked={selected}
+          tabIndex={selected ? 0 : -1}
           onChange={() => {
             if (scope === 'project') {
               // T85: project agents can only narrow; reset Allow choices so
@@ -328,6 +323,7 @@ export function CustomAgentModal({
           name="agent-mode"
           value={option.value}
           checked={selected}
+          tabIndex={selected ? 0 : -1}
           onChange={() => patch({ mode: option.value })}
           disabled={saving || disabled}
         />
@@ -351,7 +347,8 @@ export function CustomAgentModal({
     >
       <div
         ref={panelRef}
-        className="panel confirm-dialog commands-dialog agents-dialog"
+        onFocus={revealEditorControl}
+        className="panel confirm-dialog commands-dialog commands-editor agents-dialog"
         role="dialog"
         aria-modal="true"
         aria-labelledby="agent-dialog-title"
@@ -386,10 +383,9 @@ export function CustomAgentModal({
         </div>
 
         <form
-          ref={formRef}
           className="commands-form agents-form"
           onSubmit={submit}
-          onKeyDown={handleKeyDown}
+          {...saveKeys}
           noValidate
         >
           <label className="settings-field commands-field" htmlFor="agent-name">

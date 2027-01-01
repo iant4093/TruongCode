@@ -2042,6 +2042,9 @@ async fn side_storage_rejects_fragments_across_exchanges_and_handoff_boundaries(
     endpoint.shutdown();
 }
 
+#[path = "aside_presentation.rs"]
+mod presentation;
+
 #[path = "aside_saved.rs"]
 mod saved;
 

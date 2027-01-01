@@ -244,6 +244,33 @@ it('needs two deliberate actions, sends once, renders inert text and reviews aga
   expect(panel.querySelector('textarea')?.value).toBe(question);
 });
 
+it('visits both side question options and the review button without enabling or starting anything', () => {
+  const field = panel.querySelector('textarea')!;
+  const options = [...panel.querySelectorAll<HTMLInputElement>('input[type=checkbox]')];
+  expect(options).toHaveLength(2);
+  field.focus();
+  for (const target of [...options, button('Review request'), button('Saved')]) {
+    act(() => { document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })); });
+    expect(document.activeElement).toBe(target);
+  }
+  expect(options.every(option => !option.checked)).toBe(true);
+  expect(field.value).toBe(question);
+  expect(host.prepare).not.toHaveBeenCalled();
+});
+
+it('keeps the unsent side question through IME and a held Escape until a fresh dismissal', async () => {
+  const field = panel.querySelector('textarea')!;
+  field.focus();
+  for (const init of [{ isComposing: true }, { keyCode: 229 }, { repeat: true }]) {
+    act(() => { field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', ...init, bubbles: true, cancelable: true })); });
+  }
+  expect(host.close).not.toHaveBeenCalled();
+  expect(field.value).toBe(question);
+  expect(host.prepare).not.toHaveBeenCalled();
+  await escape();
+  expect(host.close).toHaveBeenCalledTimes(1);
+});
+
 it('waits for the end of a long review and cancels an in-flight reply on Escape', async () => {
   const preview = review(true);
   host.prepare.mockResolvedValueOnce(preview);

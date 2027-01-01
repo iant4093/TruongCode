@@ -353,6 +353,23 @@ pub fn parse_opencode_mcp_import(source: &str) -> Result<ImportOutcome, OpenCode
     // same name (like OpenCode's normalizer), with a notice for the ignored one.
     let mut merged = legacy;
     for (name, value) in native {
+        // A disabled-only override may reuse a definition in this one
+        // reviewed source. Never consult registrations on the destination.
+        if value.as_object().is_some_and(|fields| {
+            fields.len() == 1 && fields.get("disabled") == Some(&Value::Bool(true))
+        }) {
+            if let Some(Value::Object(prior)) = merged.get_mut(&name) {
+                prior.insert("disabled".into(), Value::Bool(true));
+                notices.push(format!(
+                    "Kept the definition of `mcp.{name}` disabled by `mcp.servers.{name}`."
+                ));
+            } else {
+                notices.push(format!(
+                    "Skipped disabled `mcp.servers.{name}` without a definition in this file."
+                ));
+            }
+            continue;
+        }
         if merged.insert(name.clone(), value).is_some() {
             notices.push(format!(
                 "Ignored legacy `mcp.{name}` because `mcp.servers.{name}` also defines it."
@@ -475,7 +492,7 @@ fn parse_server_entry(
     if let Err(message) = validate_import_name(name) {
         issues.push(message);
     }
-    let enabled = read_enabled(entry, &mut notices);
+    let enabled = read_enabled(entry, &mut issues);
     let transport = match kind {
         ImportKind::Local => McpTransport::Stdio,
         ImportKind::Remote => McpTransport::StreamableHttp,
@@ -544,24 +561,20 @@ fn parse_server_entry(
     })
 }
 
-fn read_enabled(entry: &serde_json::Map<String, Value>, notices: &mut Vec<String>) -> bool {
-    if let Some(value) = entry.get("disabled") {
-        match value.as_bool() {
-            Some(disabled) => return !disabled,
-            None => notices.push(
-                "`disabled` must be `true` or `false`; the server is imported enabled.".to_owned(),
-            ),
+fn read_enabled(entry: &serde_json::Map<String, Value>, issues: &mut Vec<String>) -> bool {
+    let mut enabled = true;
+    for (name, off) in [("disabled", true), ("enabled", false)] {
+        if let Some(value) = entry.get(name) {
+            match value.as_bool() {
+                Some(flag) => enabled &= flag != off,
+                None => {
+                    enabled = false;
+                    issues.push(format!("`{name}` must be `true` or `false`."));
+                }
+            }
         }
     }
-    if let Some(value) = entry.get("enabled") {
-        match value.as_bool() {
-            Some(enabled) => return enabled,
-            None => notices.push(
-                "`enabled` must be `true` or `false`; the server is imported enabled.".to_owned(),
-            ),
-        }
-    }
-    true
+    enabled
 }
 
 /// Notice every field we do not map (so nothing is dropped silently). Known

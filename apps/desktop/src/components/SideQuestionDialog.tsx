@@ -140,7 +140,11 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
     setPhase(message ? { kind: 'failed', message } : { kind: 'edit' });
   }
 
-  useDialogKeyboard(dialog, { blocked: () => composing.current || !!getContextMenuRequest(), onCancel: cancel });
+  useDialogKeyboard(dialog, {
+    cycleTab: true,
+    blocked: () => composing.current || !!getContextMenuRequest(),
+    onCancel: cancel,
+  });
   useLayoutEffect(() => {
     mounted.current = true;
     return () => {

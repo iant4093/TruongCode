@@ -9,6 +9,7 @@ import type { ComponentProps } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgentsPanel } from '../components/AgentsPanel';
+import { getContextMenuRequest, openEditContextMenu } from '../components/ContextMenu';
 import { AGENT_MODEL_MAX_CHARS, validateAgentModel } from '../lib/agents';
 import type {
   CustomAgentInput,
@@ -173,6 +174,25 @@ describe('AgentsPanel — custom agents list (T82)', () => {
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
+  });
+
+  it('keeps the agent draft open when Ctrl+Enter confirms an IME candidate', () => {
+    renderPanel();
+    act(() => button(container, 'New agent')?.click());
+    const field = textarea(container, 'agent-prompt');
+    const submit = vi.spyOn(field.form!, 'requestSubmit').mockImplementation(() => {});
+    field.focus();
+    const confirm = () => field.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true,
+    }));
+    act(() => {
+      field.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      confirm();
+      field.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+    });
+    expect(submit).not.toHaveBeenCalled();
+    act(() => { confirm(); });
+    expect(submit).toHaveBeenCalledTimes(1);
   });
 
   it('lists rows with mode/scope badges, model, tools, sampling, prompt preview, preserved fields and notices', () => {
@@ -608,6 +628,78 @@ describe('AgentsPanel — custom agents list (T82)', () => {
       steps: null,
       hidden: false,
     });
+  });
+
+  it('scrolls the full focused option above pinned actions in the agent editor alone', () => {
+    const { onSave } = renderPanel();
+    act(() => button(container, 'New agent')!.click());
+    const dialog = container.querySelector<HTMLElement>('.commands-editor')!;
+    const actions = dialog.querySelector<HTMLElement>('.commands-dialog-actions')!;
+    const radio = dialog.querySelector<HTMLInputElement>('input[name=agent-scope]:checked')!;
+    const option = radio.closest('label')!;
+    Object.defineProperty(dialog, 'currentCSSZoom', { value: 1.25 });
+    dialog.getBoundingClientRect = () => new DOMRect(0, 40, 800, 375);
+    actions.getBoundingClientRect = () => new DOMRect(0, 350, 800, 65);
+    option.getBoundingClientRect = () => new DOMRect(0, 300, 390, 100);
+    radio.getBoundingClientRect = () => new DOMRect(0, 305, 14, 14);
+    container.scrollTop = 60;
+    dialog.scrollTop = 20;
+    radio.focus();
+    expect(dialog.scrollTop).toBe(68);
+    expect(container.scrollTop).toBe(60);
+    expect(document.activeElement).toBe(radio);
+
+    const prompt = dialog.querySelector<HTMLTextAreaElement>('#agent-prompt')!;
+    prompt.getBoundingClientRect = () => new DOMRect(0, 120, 750, 200);
+    prompt.closest('label')!.getBoundingClientRect = () => new DOMRect(0, 100, 750, 275);
+    prompt.focus();
+    expect(dialog.scrollTop).toBe(96);
+    expect(container.scrollTop).toBe(60);
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it('cycles checked mode and scope once and rechecks the tools control as it becomes enabled', () => {
+    const { onSave } = renderPanel();
+    act(() => button(container, 'New agent')!.click());
+    const step = () => act(() => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    });
+    input(container, 'agent-description').focus();
+    step();
+    expect(document.activeElement).toBe(container.querySelector('input[name=agent-mode]:checked'));
+    step();
+    expect(document.activeElement).toBe(container.querySelector('input[name=agent-scope]:checked'));
+    step();
+    expect(document.activeElement).toBe(select(container, 'agent-model'));
+    const mode = select(container, 'agent-tools-mode');
+    mode.focus();
+    expect(input(container, 'agent-tools').disabled).toBe(true);
+    step();
+    expect(document.activeElement).toBe(container.querySelector('[data-agent-permission-policy]'));
+    mode.focus();
+    act(() => {
+      mode.value = 'except';
+      mode.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    step();
+    expect(document.activeElement).toBe(input(container, 'agent-tools'));
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it('keeps an unsaved prompt while the field menu owns Escape and retires that menu on unmount', () => {
+    const { onSave } = renderPanel();
+    act(() => button(container, 'New agent')!.click());
+    const prompt = textarea(container, 'agent-prompt');
+    prompt.focus();
+    act(() => setFieldValue(prompt, 'First line\nSecond line', 4));
+    act(() => openEditContextMenu(prompt, { x: 3, y: 4 }));
+    expect(getContextMenuRequest()?.anchor).toBe(prompt);
+    act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true })); });
+    expect(prompt.isConnected).toBe(true);
+    expect(prompt.value).toBe('First line\nSecond line');
+    act(() => root.render(null));
+    expect(getContextMenuRequest()).toBeNull();
+    expect(onSave).not.toHaveBeenCalled();
   });
 
   it('edits with name/scope locked, prefilled fields, preserved-frontmatter note, inline host error, focus trap and Esc', async () => {

@@ -18,7 +18,7 @@
 // immediately when the displayed session is idle and on the next turn
 // otherwise (the host applies a deferred refresh on the next idle snapshot).
 import { useEffect, useRef, useState } from 'react';
-import type { FormEvent, KeyboardEvent as ReactKeyboardEvent } from 'react';
+import type { FormEvent } from 'react';
 import { AlertTriangle, Pencil, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import type {
   CustomSkillInput,
@@ -52,7 +52,8 @@ import { hasOptInState } from '../lib/localFeatures';
 import { ToggleSwitch, useSwitchFocusRestore } from './SettingsPages';
 import { describeError } from '../lib/format';
 import type { ShellPhase } from './Sidebar';
-import { useDialogKeyboard } from '../lib/dialogKeyboard';
+import { useDialogKeyboard, useEditorSaveKeys } from '../lib/dialogKeyboard';
+import { revealEditorControl } from '../lib/dialogTab';
 import { Badge, SectionTitle, Spinner } from './ui';
 
 function FieldError({ id, message }: { id: string; message: string | null | undefined }) {
@@ -98,7 +99,7 @@ export function CustomSkillModal({
   const [serverError, setServerError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const panelRef = useRef<HTMLDivElement>(null);
-  const formRef = useRef<HTMLFormElement>(null);
+  const saveKeys = useEditorSaveKeys(saving || disabled);
   const idRef = useRef<HTMLInputElement>(null);
   const nameRef = useRef<HTMLInputElement>(null);
   const descriptionRef = useRef<HTMLInputElement>(null);
@@ -108,6 +109,7 @@ export function CustomSkillModal({
   blockedRef.current = saving || disabled;
 
   useDialogKeyboard(panelRef, {
+    cycleTab: true,
     blocked: () => blockedRef.current,
     onCancel,
   });
@@ -153,14 +155,6 @@ export function CustomSkillModal({
     void save();
   }
 
-  function handleKeyDown(event: ReactKeyboardEvent<HTMLFormElement>) {
-    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
-      event.preventDefault();
-      event.stopPropagation();
-      if (!saving && !disabled) formRef.current?.requestSubmit();
-    }
-  }
-
   const idEditable = !editing && !saving;
   const scopeEditable = !editing && !saving;
   const idValue = form.id.trim();
@@ -185,6 +179,7 @@ export function CustomSkillModal({
           name="skill-scope"
           value={scope}
           checked={selected}
+          tabIndex={selected ? 0 : -1}
           onChange={() => patch({ scope })}
           disabled={!scopeEditable}
         />
@@ -208,7 +203,8 @@ export function CustomSkillModal({
     >
       <div
         ref={panelRef}
-        className="panel confirm-dialog commands-dialog skills-dialog"
+        onFocus={revealEditorControl}
+        className="panel confirm-dialog commands-dialog commands-editor skills-dialog"
         role="dialog"
         aria-modal="true"
         aria-labelledby="skill-dialog-title"
@@ -243,10 +239,9 @@ export function CustomSkillModal({
         </div>
 
         <form
-          ref={formRef}
           className="commands-form"
           onSubmit={submit}
-          onKeyDown={handleKeyDown}
+          {...saveKeys}
           noValidate
         >
           <label className="settings-field commands-field" htmlFor="skill-id">

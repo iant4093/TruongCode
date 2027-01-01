@@ -218,6 +218,7 @@ pub const KEY_BINDINGS: &[(&str, &str)] = &[
     ("F12 in mini --scrollback", "Switch views in the starting chat · terminal retains replies"),
     ("F9 / Shift+F9 / F10", "Stash / restore / browse drafts · S saves a copy · Tab lists saved"),
     ("Ctrl+F / Super+F", "Find visible messages in this chat"),
+    ("Ctrl+F in /btw", "Expand or restore the side thread · Ctrl+C closes it"),
     ("Ctrl+F in a permission prompt", "Toggle full screen · PgUp / PgDn or wheel to read"),
     (shortcuts::ALT_ARROWS, "Previous or next prompt"),
     ("Super+Alt+[ / ]", "Previous or next prompt in enhanced terminals"),

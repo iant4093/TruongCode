@@ -107,6 +107,59 @@ describe('SkillsPanel — custom skills list (T86)', () => {
     return { onSave, onDelete, onRetry, props };
   }
 
+  it('visits the chosen skill scope once and reveals the full instructions above Save', () => {
+    const { onSave } = renderPanel();
+    act(() => button(container, 'New skill')!.click());
+    const dialog = container.querySelector<HTMLElement>('.commands-editor')!;
+    const actions = dialog.querySelector<HTMLElement>('.commands-dialog-actions')!;
+    const body = textarea(dialog, 'skill-body');
+    const current = dialog.querySelector<HTMLInputElement>('input[name=skill-scope]:checked')!;
+    const other = dialog.querySelector<HTMLInputElement>('input[name=skill-scope]:not(:checked)')!;
+    const step = (shiftKey = false) => act(() => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'Tab', shiftKey, bubbles: true, cancelable: true,
+      }));
+    });
+    input(dialog, 'skill-description').focus();
+    step();
+    expect(document.activeElement).toBe(current);
+    act(() => other.click());
+    expect([current.tabIndex, other.tabIndex]).toEqual([-1, 0]);
+    other.focus();
+    dialog.getBoundingClientRect = () => new DOMRect(0, 20, 700, 400);
+    actions.getBoundingClientRect = () => new DOMRect(0, 350, 700, 70);
+    body.closest('label')!.getBoundingClientRect = () => new DOMRect(0, 160, 640, 270);
+    body.getBoundingClientRect = () => new DOMRect(0, 190, 640, 200);
+    step();
+    expect(document.activeElement).toBe(body);
+    expect(dialog.scrollTop).toBe(88);
+    expect(container.scrollTop).toBe(0);
+    step(true);
+    expect(document.activeElement).toBe(other);
+    step(true);
+    expect(document.activeElement).toBe(input(dialog, 'skill-description'));
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it('keeps the skill draft open when Ctrl+Enter confirms an IME candidate', () => {
+    renderPanel();
+    act(() => button(container, 'New skill')?.click());
+    const field = textarea(container, 'skill-body');
+    const submit = vi.spyOn(field.form!, 'requestSubmit').mockImplementation(() => {});
+    field.focus();
+    const confirm = () => field.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true,
+    }));
+    act(() => {
+      field.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      confirm();
+      field.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+    });
+    expect(submit).not.toHaveBeenCalled();
+    act(() => { confirm(); });
+    expect(submit).toHaveBeenCalledTimes(1);
+  });
+
   it('lists project/global rows with scope, override/shadow badges, previews, preserved fields and counts', () => {
     renderPanel({
       overview: overview([

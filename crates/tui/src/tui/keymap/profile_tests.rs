@@ -1516,3 +1516,74 @@ fn picker_submit_profile_roundtrips_and_keeps_list_operations_distinct() {
         assert!(serde_json::from_str::<Keymap>(&raw).is_err(), "{raw}");
     }
 }
+
+#[test]
+fn side_thread_layout_and_close_are_local_to_the_modal_and_cannot_consume_text_or_decisions() {
+    use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers as Mods};
+    let full = Action::AsideFullscreen;
+    let close = Action::AsideClose;
+    let standard = Keymap::default();
+    assert_eq!(standard.modal_hint(full).as_deref(), Some("Ctrl+F"));
+    assert_eq!(standard.modal_hint(close), None);
+    assert!(standard.retain_help("Ctrl+F in /btw"));
+    let map: Keymap = serde_json::from_str(
+        r#"{"keybinds":{
+        "btw.toggle_fullscreen":[{"name":"f5"},"f10"],"btw.close":"f6",
+        "settings.open":"f5","session.find.next":"f6","permission.prompt.fullscreen":"f6"
+    }}"#,
+    )
+    .unwrap();
+    let f5 = KeyEvent::from(KeyCode::F(5));
+    let f6 = KeyEvent::from(KeyCode::F(6));
+    assert_eq!(
+        map.bound(Stroke::pressed(f5, false)),
+        Some(Action::Settings)
+    );
+    assert!(map.permission_shortcut(f6));
+    assert_eq!(map.find_step(f6), Some(1));
+    assert!(map.default_find());
+    assert!(!map.retain_help("Ctrl+F in /btw"));
+    assert!(!map.modal_shortcut(full, KeyEvent::new(KeyCode::Char('f'), Mods::CONTROL)));
+    for (action, key) in [(full, 5), (close, 6), (full, 10)] {
+        assert!(map.modal_shortcut(action, KeyEvent::from(KeyCode::F(key))));
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            assert!(!map.modal_shortcut(
+                action,
+                KeyEvent::new_with_kind(KeyCode::F(key), Mods::NONE, kind)
+            ));
+        }
+        let disabled = map.revised(action, Some(&[])).unwrap();
+        assert!(disabled.modal_hint(action).is_none());
+        let bytes = disabled.1.as_ref().unwrap().encoded(None).unwrap();
+        assert_eq!(serde_json::from_slice::<Keymap>(&bytes).unwrap(), disabled);
+        let reset = disabled.revised(action, None).unwrap();
+        assert_eq!(reset.modal_hint(action), standard.modal_hint(action));
+    }
+    for action in [full, close] {
+        for key in [
+            "f",
+            "s",
+            "c",
+            "h",
+            "ctrl+s",
+            "ctrl+d",
+            "ctrl+c",
+            "ctrl+y",
+            "ctrl+l",
+            "enter",
+            "esc",
+            "tab",
+            "f8",
+            "f9",
+            "<leader>f",
+        ] {
+            let raw = format!(r#"{{"{}":"{key}"}}"#, action.id());
+            assert!(serde_json::from_str::<Keymap>(&raw).is_err(), "{raw}");
+        }
+    }
+    assert!(serde_json::from_str::<Keymap>(r#"{"btw.close":"ctrl+f"}"#).is_err());
+    assert!(
+        serde_json::from_str::<Keymap>(r#"{"btw.close":"f5","btw.toggle_fullscreen":"f5"}"#)
+            .is_err()
+    );
+}

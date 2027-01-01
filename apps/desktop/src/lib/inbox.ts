@@ -78,6 +78,9 @@ export interface InboxWaitingSource {
   /** Session that asked (`PendingQuestion.session_id` / `PermissionRequest.session_id`). */
   sessionId: string;
   kind: InboxWaitingKind;
+  /** A verified run may belong to a hidden project. Null rejects a stale
+   * request entirely, even when its ID now names a different visible chat. */
+  verifiedRoot?: string | null;
 }
 
 /**
@@ -90,8 +93,8 @@ export interface InboxWaitingSource {
  *  * Approval wins over a question when both target the same root (OpenCode's
  *    permission → form → busy precedence).
  *
- * Only the current window's displayed board and running turn are observable;
- * other workspaces' pending requests are never invented.
+ * A request tied to a live background view may identify its exact root
+ * outside the board. Never replace that evidence with the legacy fallback.
  */
 export function resolveInboxWaitingSignals(input: {
   /** Displayed board sessions (children included). */
@@ -112,8 +115,9 @@ export function resolveInboxWaitingSignals(input: {
   const known = new Set(input.sessions.map((session) => session.id));
   const kinds = new Map<string, InboxWaitingKind>();
   for (const source of input.sources) {
-    let root = rootSessionIdFor(input.sessions, source.sessionId);
-    if (root === source.sessionId && !known.has(source.sessionId)) {
+    if (source.verifiedRoot === null) continue;
+    let root = source.verifiedRoot ?? rootSessionIdFor(input.sessions, source.sessionId);
+    if (source.verifiedRoot === undefined && root === source.sessionId && !known.has(source.sessionId)) {
       // A T70 concurrent running root may live in another workspace and not be
       // in the displayed board. Attribute unknown waiting prompts to that
       // running session when its id matches, or to the single running id

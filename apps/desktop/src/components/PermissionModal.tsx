@@ -27,6 +27,7 @@ import {
 import { replyStatusMessage, type ReplyStatus } from '../lib/pendingReply';
 import type { FeedbackOption } from '../lib/permissionFeedback';
 import { guardStopKey } from '../lib/sessionStop';
+import { getContextMenuRequest } from './ContextMenu';
 import { PermissionFeedback, useFeedbackToken } from './PermissionFeedback';
 import { Badge, Spinner } from './ui';
 
@@ -369,6 +370,10 @@ export function PermissionModal({
     const handleWindowKeydown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || composing.current || opening.current) return;
       if (event.key === 'Tab' && !event.altKey && !event.ctrlKey && !event.metaKey) {
+        // The field menu handles Tab in its own portal. Cycling from a
+        // menu item here would put Shift+Tab on Deny and send note.
+        const menu = editing && getContextMenuRequest();
+        if (menu?.menuId === 'edit-context-menu' && menu.anchor && panelRef.current?.contains(menu.anchor)) return;
         // WebKit can skip buttons entirely on macOS. Move through each
         // visible choice explicitly, including from the review panel itself.
         event.preventDefault();

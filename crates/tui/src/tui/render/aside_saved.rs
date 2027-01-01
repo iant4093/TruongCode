@@ -1,8 +1,8 @@
 //! The same private alternate screen as /btw. No saved answer is rendered
 //! as markup. Saving or continuing needs every source row in paint order.
 use super::{
-    centered_rect, escaped_source, modal_block, render_text_block, wrap_ranges, Frame, Line, Menu,
-    Paint, Paragraph, Style, Theme, WrapMode,
+    centered_rect, escaped_source, render_text_block, wrap_ranges, Frame, Line, Menu, Paint,
+    Paragraph, Style, Theme, WrapMode,
 };
 use crate::runtime::aside::{SideHistory, SideThreadKey};
 use crate::tui::aside::saved::{Entry, Panel, View};
@@ -100,6 +100,7 @@ pub(super) fn draw(
     width: u16,
     height: u16,
     theme: &Theme,
+    keymap: &super::Keymap,
 ) -> Paint {
     let screen = frame.area().as_size();
     let mark = panel.mark();
@@ -254,7 +255,7 @@ pub(super) fn draw(
         theme.muted_style(),
     ));
     let rect = centered_rect(frame.area(), width, height);
-    let block = modal_block(title.to_owned(), theme.accent, theme);
+    let block = super::block(title.to_owned(), menu.expanded, theme, keymap);
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     frame.render_widget(Paragraph::new(page).style(theme.base()), inner);

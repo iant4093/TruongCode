@@ -7,7 +7,7 @@ import type { AgentEvent, SessionRewindPreview, WorkspaceSnapshot } from '../con
 import { PROMPT_HISTORY_STORAGE_KEY, draftStorageKey, loadDrafts, saveDrafts } from '../lib/drafts';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { FOLLOWUPS_STORAGE_KEY, loadQueueStore, queueStorageKey, saveQueueStore } from '../lib/followups';
-import { REWIND_CHANGED, REWIND_QUEUE, REWIND_RECOVERY } from '../lib/messageHistory';
+import { REWIND_CHANGED, REWIND_QUEUE, REWIND_RECOVERY, REWOUND_TOAST } from '../lib/messageHistory';
 import { SESSION_ID, SESSION_ID_2, assistantMessage, session, snapshot, textPart, userMessage } from './fixtures';
 
 const bridge = vi.hoisted(() => ({
@@ -314,6 +314,100 @@ const external = () => act(async () => bridge.agent?.({ payload: {
   type: 'external_prompt', session_id: SESSION_ID, workspace_path: board.workspace_path,
   message_id: 'aaaa1111-aaaa-4aaa-9aaa-aaaaaaaaaaaa', text: 'A newer turn',
 } }));
+
+async function pendingRewind(restored = snapshot({ sessions: board.sessions })) {
+  let settle!: (ok: boolean) => void;
+  commit.mockReturnValueOnce(new Promise<WorkspaceSnapshot>((resolve, reject) => {
+    settle = ok => ok ? resolve(restored) : reject(REWIND_CHANGED);
+  }));
+  await mount();
+  await draft('My unsent draft');
+  await open();
+  await click(confirm);
+  expect(commit).toHaveBeenCalledOnce();
+  return (ok = true) => act(async () => settle(ok));
+}
+
+function incoming(type: 'external_prompt' | 'session_handoff', id = SESSION_ID, workspace = board.workspace_path) {
+  const row = session({ id });
+  const receipt = {
+    session_id: id, workspace_path: workspace, message_id: 'aaaa1111-aaaa-4aaa-9aaa-aaaaaaaaaaaa',
+  };
+  const payload: AgentEvent = type === 'external_prompt'
+    ? { type, ...receipt, text: 'A newer turn' }
+    : {
+      type, ...receipt, prompt: 'A newer turn', source_session_id: id === SESSION_ID ? SESSION_ID_2 : SESSION_ID,
+      title: row.title, mode: row.mode, model_id: row.model_id, created_at: row.created_at,
+    };
+  return act(async () => bridge.agent?.({ payload }));
+}
+
+const stream = (delta: string) => act(async () => {
+  bridge.agent?.({ payload: { type: 'text_delta', session_id: SESSION_ID, message_id: 'answer', delta } });
+  // A non-delta event flushes the buffered text even between render frames.
+  bridge.agent?.({ payload: { type: 'session_updated', session_id: SESSION_ID, updated_at: session().updated_at } });
+});
+
+it.each([
+  ['external_prompt', true], ['external_prompt', false], ['session_handoff', true], ['session_handoff', false],
+] as const)('keeps a newer %s when a permanent rewind settles (success %s)', async (type, ok) => {
+  const settle = await pendingRewind();
+  await incoming(type);
+  expect(get(modal)).toBeNull();
+  await stream('Still');
+  expect(get('.md-streaming')?.textContent).toContain('Still');
+  await settle(ok);
+  await stream(' running');
+  expect(get('.md-streaming')?.textContent).toContain('Still running');
+  expect(host.textContent).toContain('A newer turn');
+  expect(composer().value).toBe('My unsent draft');
+  expect(host.textContent).not.toContain(REWOUND_TOAST);
+  expect(host.textContent).not.toContain(REWIND_CHANGED);
+  expect(discarded()).toEqual([]);
+});
+
+it.each(['external_prompt', 'session_handoff'] as const)(
+  'applies the approved rewind and keeps a sibling %s running', async type => {
+    if (type === 'external_prompt') board.sessions.push(session({ id: SESSION_ID_2 }));
+    const settle = await pendingRewind();
+    await incoming(type, SESSION_ID_2);
+    const running = '.session-row[data-session-id="' + SESSION_ID_2 + '"] .session-row-running';
+    expect(get(running)).not.toBeNull();
+    await settle();
+    expect(get(running)).not.toBeNull();
+    expect(get('.turn-bubble-text')).toBeNull();
+    expect(host.textContent).toContain(REWOUND_TOAST);
+    expect(host.textContent).not.toContain('A newer turn');
+    expect(composer().value).toBe('My unsent draft');
+  },
+);
+
+it('does not transfer a running sibling to a different chat creation in the receipt', async () => {
+  const sibling = session({ id: SESSION_ID_2 });
+  board.sessions.push(sibling);
+  const replacement = { ...sibling, created_at: sibling.created_at + 1, title: 'Replacement chat' };
+  const settle = await pendingRewind(snapshot({ sessions: [session(), replacement] }));
+  await incoming('external_prompt', SESSION_ID_2);
+  const row = '.session-row[data-session-id="' + SESSION_ID_2 + '"]';
+  expect(get(row + ' .session-row-running')).not.toBeNull();
+  await settle();
+  expect(get(row)?.textContent).toContain(replacement.title);
+  expect(get(row + ' .session-row-running')).toBeNull();
+  expect(host.textContent).toContain(REWOUND_TOAST);
+});
+
+it.each(['external_prompt', 'session_handoff'] as const)(
+  'ignores a foreign %s during a permanent rewind', async type => {
+    const settle = await pendingRewind();
+    await incoming(type, SESSION_ID, '/other');
+    expect(get(modal)).not.toBeNull();
+    await settle();
+    expect(get('.turn-bubble-text')).toBeNull();
+    expect(host.textContent).toContain(REWOUND_TOAST);
+    expect(host.textContent).not.toContain('A newer turn');
+    expect(composer().value).toBe('My unsent draft');
+  },
+);
 
 it('reviews Undo and the exact inverse separately, keeps unsent text and never dispatches a permanent rewind', async () => {
   saveQueueStore(queue(SESSION_ID_2));

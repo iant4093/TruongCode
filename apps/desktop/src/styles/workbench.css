@@ -32926,6 +32926,11 @@ html[data-resolved-scheme='light'] .topbar-action-sep {
   padding: 20px;
 }
 
+.commands-editor {
+  /* Leave room for the pinned actions when a field acquires focus. */
+  scroll-padding-block: 10px 64px;
+}
+
 .commands-dialog-heading {
   display: flex;
   align-items: flex-start;

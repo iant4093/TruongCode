@@ -46,9 +46,7 @@ fn registration(raw: &toml::Table, name: &str) -> Option<blake3::Hash> {
     let opted_in = entry.get("skills").and_then(toml::Value::as_bool) == Some(true);
     if !opted_in {
         if validate_mcp_name(name).ok()?.as_str() != name
-            || entry
-                .get("enabled")
-                .is_some_and(|v| v.as_bool() != Some(true))
+            || !crate::settings::mcp_registration_enabled(entry)
             || entry
                 .get("skills")
                 .is_some_and(|v| v.as_bool() != Some(false))
@@ -268,6 +266,9 @@ mod tests {
     fn mcp_skills_only_enable_on_saved_unambiguous_registrations() {
         for entry in [
             "transport='stdio'\ncommand='node'\nenabled=false",
+            "transport='stdio'\ncommand='node'\ndisabled=true",
+            "transport='stdio'\ncommand='node'\nenabled=true\ndisabled=true",
+            "transport='stdio'\ncommand='node'\ndisabled='bad'",
             "transport='stdio'\ncommand='node'\nskills='yes'",
             "transport='stdio'\ncommand=''",
             "transport='http'\nurl='file:///workspace/foo'",

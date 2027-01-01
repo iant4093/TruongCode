@@ -270,6 +270,14 @@ impl Stroke {
     // text, approval decisions and each picker's built-in operations reserved.
     pub(super) fn modal_keys(action: Action) -> Option<(&'static str, impl Iterator<Item = Self>)> {
         let (note, functions): (_, &[u8]) = match action {
+            Action::AsideFullscreen => (
+                "Only expands or restores the side question.",
+                &[2, 3, 4, 5, 6, 7, 10],
+            ),
+            Action::AsideClose => (
+                "Closes the side thread, discarding any unsaved answers.",
+                &[2, 3, 4, 5, 6, 7, 10],
+            ),
             Action::PermissionFullscreen => (
                 "Only changes the permission prompt layout.",
                 &[2, 3, 4, 5, 6, 7, 10],
@@ -309,11 +317,16 @@ impl Stroke {
                 leader: false,
             }
         };
-        let keys = std::iter::once(primary).chain(functions.iter().map(|&n| Self {
-            code: KeyCode::F(n),
-            mods: Mods::NONE,
-            leader: false,
-        }));
+        // Closing an unsaved thread is opt-in. Never repurpose a text,
+        // approval, or Ctrl+F gesture for that action.
+        let keys = (action != Action::AsideClose)
+            .then_some(primary)
+            .into_iter()
+            .chain(functions.iter().map(|&n| Self {
+                code: KeyCode::F(n),
+                mods: Mods::NONE,
+                leader: false,
+            }));
         Some((note, keys))
     }
 

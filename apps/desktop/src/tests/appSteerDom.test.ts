@@ -1507,6 +1507,36 @@ it('never silently retries a refused decline and reverts to ordinary Deny for a 
   expect(permissionActions()).toEqual([['reply_permission', reviewedDeny], ['reply_permission', plainDeny]]);
 });
 
+it.each([['Escape', false], ['Tab', false], ['Tab', true]] as const)(
+  'returns %s (shift %s) from the permission note menu to its selection before Enter', async (key, shiftKey) => {
+    await reviewQuery();
+    await act(async () => get('.permission-note-trigger').click());
+    const note = get('#permission-note-input') as HTMLTextAreaElement;
+    const text = 'Review only the fixture file';
+    await act(async () => setFieldValue(note, text, text.length));
+    note.setSelectionRange(7, 11, 'backward');
+    const press = (key: string, shiftKey = false) => act(async () => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key, shiftKey, bubbles: true, cancelable: true }));
+    });
+    await press('F10', true);
+    expect(document.activeElement?.closest('#edit-context-menu')).toBeTruthy();
+    await press(key, shiftKey);
+    expect(document.querySelector('#edit-context-menu')).toBeNull();
+    expect(document.activeElement).toBe(note);
+    expect([note.value, note.selectionStart, note.selectionEnd, note.selectionDirection])
+      .toEqual([text, 7, 11, 'backward']);
+    await press('Enter');
+    expect(permissionActions()).toEqual([]);
+    await press('Tab');
+    expect(document.activeElement).toBe(get('.permission-note-actions .button-quiet'));
+    await press('Tab', true);
+    expect(document.activeElement).toBe(note);
+    await press('Escape');
+    expect(document.activeElement).toBe(get('.permission-note-trigger'));
+    expect(permissionActions()).toEqual([]);
+  },
+);
+
 it('keeps the reviewed marker off approvals and notes on a query', async () => {
   await reviewQuery();
   expect(denyQuery().textContent).toContain(batchCopy);

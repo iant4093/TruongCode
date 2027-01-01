@@ -11938,6 +11938,38 @@ async fn composer_menu_lists_builtins_custom_commands_and_workspace_files() {
     provider.shutdown().await;
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn composer_menu_does_not_revive_startup_templates_when_discovery_fails() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let parent = fixture.workspace.join(".opencode");
+    let commands = parent.join("commands");
+    std::fs::create_dir_all(&commands).expect("create commands");
+    std::fs::write(commands.join("review.md"), "Old review: $ARGUMENTS\n").expect("save template");
+    let (runtime, _sink) = start_runtime(&fixture).await;
+    let menu = runtime.composer_menu().await.expect("initial menu");
+    assert!(menu.commands.iter().any(|row| row.name == "review"));
+
+    std::fs::remove_dir_all(&parent).expect("remove project commands");
+    std::os::unix::fs::symlink(&fixture.state_root, &parent).expect("replace discovery parent");
+    assert_eq!(
+        runtime
+            .composer_menu()
+            .await
+            .expect_err("refuse stale menu"),
+        "Could not list workspace commands. Try again."
+    );
+    std::fs::remove_file(&parent).expect("restore discovery");
+    let menu = runtime.composer_menu().await.expect("recovered menu");
+    assert!(menu.commands.iter().all(|row| row.name != "review"));
+    assert!(menu.commands.iter().any(|row| row.builtin));
+    assert!(provider.requests().is_empty());
+
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn composer_menu_lists_loaded_skills_with_scope_and_project_override() {
     let provider = MockProvider::start(Vec::new()).await;

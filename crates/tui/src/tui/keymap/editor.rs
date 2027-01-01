@@ -180,6 +180,7 @@ impl Editor {
                             | super::Scope::Worktree
                             | super::Scope::WorktreeName
                             | super::Scope::Permission
+                            | super::Scope::Aside
                             | super::Scope::Sessions
                             | super::Scope::Models
                             | super::Scope::Stash
@@ -240,6 +241,14 @@ impl Editor {
                     lines.push(
                         "Only in Sessions. F2 renames, F3 archives or restores, and F5 refreshes."
                             .to_owned(),
+                    );
+                } else if action == Action::AsideFullscreen {
+                    lines.push(
+                        "Only inside /btw. Review the new layout before confirming.".to_owned(),
+                    );
+                } else if action == Action::AsideClose {
+                    lines.push(
+                        "Only inside /btw. Ctrl+C still closes the whole side thread.".to_owned(),
                     );
                 } else if action == Action::PermissionFullscreen {
                     lines.push("Only in permission prompts. Changing the view leaves the request unanswered.".to_owned());

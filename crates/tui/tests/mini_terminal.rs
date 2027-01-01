@@ -15316,6 +15316,18 @@ async fn terminal_saved_side_copy_needs_separate_painted_choices_in_both_layouts
         term.send(b"\x1b[200~/btw PRIVATE_SAVED_ASK\x1b[201~\r");
         screen.wait(&mut term, &["Review side question", "Ctrl+Y Send once"]);
         assert_eq!(server.request_count(), 0);
+        term.send(b"\x06\x19");
+        screen.check(
+            &mut term,
+            &[
+                "Review side question",
+                "Ctrl+Y Send once",
+                "Ctrl+F Restore",
+                r#"assistant: "RECENT_REPLY""#,
+            ],
+            &["PRIVATE_SAVED_REPLY", "Ctrl+S Save"],
+        );
+        assert_eq!(server.request_count(), 0);
         term.send(b"\x19");
         screen.wait(&mut term, &["PRIVATE_SAVED_REPLY", "Ctrl+S Save"]);
         term.send(b"\x13\x19");
@@ -15327,6 +15339,13 @@ async fn terminal_saved_side_copy_needs_separate_painted_choices_in_both_layouts
                 "PRIVATE_SAVED_ASK",
                 "Ctrl+Y Save",
             ],
+        );
+        assert!(db.side_threads(&row).unwrap().is_empty());
+        term.send(b"\x06\x19");
+        screen.check(
+            &mut term,
+            &["Review local save", "Ctrl+F Full screen", "Ctrl+Y Save"],
+            &["RECENT_REPLY"],
         );
         assert!(db.side_threads(&row).unwrap().is_empty());
         term.send(b"\x19");
@@ -15356,6 +15375,16 @@ async fn terminal_saved_side_copy_needs_separate_painted_choices_in_both_layouts
                 "PRIVATE_SAVED_REPLY",
                 "F Follow up",
             ],
+        );
+        term.send(b"\x06");
+        screen.check(
+            &mut term,
+            &[
+                "Saved conversation · /btw",
+                "Ctrl+F Restore",
+                "PRIVATE_SAVED_REPLY",
+            ],
+            &["RECENT_REPLY"],
         );
         term.send(b"\x1b");
         screen.wait(&mut term, &["Saved · /btw", "Ctrl+D Delete"]);

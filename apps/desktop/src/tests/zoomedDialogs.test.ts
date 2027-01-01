@@ -51,6 +51,13 @@ function panelRules(source: string) {
 }
 
 const rules = panelRules(css);
+it('reserves focus space for the pinned action row in command and agent editors', () => {
+  const panel = /\.commands-editor\s*\{([^}]*)\}/.exec(css)?.[1];
+  expect(panel).toMatch(/scroll-padding-block:\s*10px 64px/);
+  const actions = /\.commands-dialog-actions\s*\{([^}]*)\}/.exec(css)?.[1];
+  expect(actions).toMatch(/position:\s*sticky/);
+});
+
 it('keeps Settings storage details in the scrollable form above the action row', () => {
   expect(rules.get('.confirm-dialog.commands-dialog')?.join('\n')).toMatch(/overflow-y:\s*auto/);
   const actions = /\.secrets-dialog \.commands-dialog-actions\s*\{([^}]*)\}/.exec(css)?.[1];

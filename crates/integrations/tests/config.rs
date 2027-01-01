@@ -1814,6 +1814,76 @@ model = "whatever"
 }
 
 #[test]
+fn mcp_disabled_on_a_trusted_registration_is_never_a_start_request() {
+    let fixture = Fixture::new();
+    fixture.write_global(
+        r#"
+[mcp.servers.global]
+transport="stdio"
+command="local"
+disabled=true
+[mcp.servers.remote]
+transport="http"
+url="https://server.example.test/mcp"
+enabled=true
+disabled=true
+[mcp.servers.legacy]
+transport="stdio"
+command="never-run"
+enabled=false
+disabled=false
+[mcp.servers.live]
+transport="stdio"
+command="unchanged"
+disabled=false
+"#,
+    );
+    fixture.write_project(
+        r#"
+[mcp.servers.global]
+transport="stdio"
+command="other"
+enabled=true
+[mcp.servers.live]
+disabled=true
+[mcp.servers.unknown]
+disabled="bad shape"
+"#,
+    );
+    let cfg = fixture.load().config;
+    assert_eq!(cfg.mcp_servers.len(), 4);
+    assert_eq!(
+        cfg.mcp_server("global").unwrap().command.as_deref(),
+        Some("local")
+    );
+    assert_eq!(
+        cfg.enabled_mcp_servers()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>(),
+        ["live"]
+    );
+    for name in ["legacy", "remote", "global"] {
+        assert!(!cfg.mcp_server(name).unwrap().enabled);
+    }
+}
+
+#[test]
+fn mcp_disabled_only_has_no_transport_and_cannot_mask_invalid_fields() {
+    let fixture = Fixture::new();
+    fixture.write_global("[mcp.servers.off]\ndisabled=true\n");
+    assert!(fixture.load().config.mcp_servers.is_empty());
+    for body in [
+        "disabled=false",
+        "disabled=true\ncommand='needs a transport'",
+        "disabled=true\nunknown=7",
+        "disabled='yes'\ntransport='stdio'",
+    ] {
+        fixture.write_global(&format!("[mcp.servers.off]\n{body}\n"));
+        assert!(fixture.load_result().is_err(), "{body}");
+    }
+}
+
+#[test]
 fn mcp_servers_require_transport_and_accept_the_http_alias() {
     let fixture = Fixture::new();
     fixture.write_global(

@@ -203,6 +203,36 @@ fn legacy_v1_entries_directly_under_mcp_use_enabled() {
 }
 
 #[test]
+fn a_bare_disable_inherits_only_the_same_named_source_and_never_enables_a_peer() {
+    let source = r#"{"mcp":{
+        "docs":{"type":"local","command":["docs-tool","--stdio"]},
+        "other":{"type":"local","command":["other-tool"]},
+        "servers":{"docs":{"disabled":true},"absent":{"disabled":true},
+            "unrelated":{"disabled":false},"another":{"type":"local","command":["tool"],"disabled":"yes"},
+            "bad":{"type":"remote","url":"https://example.test/mcp","enabled":0}}
+    }}"#;
+    let out = parse_opencode_mcp_import(source).unwrap();
+    let off = config_of(&out, "docs");
+    assert_eq!(off.command.as_deref(), Some("docs-tool"));
+    assert_eq!(off.args, ["--stdio"]);
+    assert!(!off.enabled && row_of(&out, "docs").importable);
+    assert!(config_of(&out, "other").enabled);
+    assert!(!out
+        .servers
+        .iter()
+        .any(|s| matches!(s.name.as_str(), "absent" | "unrelated")));
+    for name in ["bad", "another"] {
+        let row = row_of(&out, name);
+        assert!(!row.importable && !row.config.enabled);
+        assert!(row
+            .notices
+            .iter()
+            .any(|notice| notice.contains("true") && notice.contains("false")));
+    }
+    assert!(!out.notices.iter().any(|s| s.contains("docs-tool")));
+}
+
+#[test]
 fn disabled_true_disables_and_wins_over_legacy_enabled() {
     let outcome = parse_opencode_mcp_import(
         r#"{"mcp":{"servers":{

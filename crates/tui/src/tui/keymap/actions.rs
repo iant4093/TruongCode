@@ -169,16 +169,16 @@ impl AppState {
             | DiffHalfUp | DiffFirst | DiffLast | DiffNextHunk | DiffPrevHunk | DiffNextFile
             | DiffPrevFile | DiffTree | DiffSingle | DiffChoose | DiffView | DiffFull
             | DiffMark | DiffWrap | DiffHelp | QueueUndo | QueueDelete | BusySteer
-            | QueuedSteer | FindNext | FindPrevious | PermissionFullscreen | SessionPin
-            | PickerPrevious | PickerNext | PickerPageUp | PickerPageDown | PickerHome
-            | PickerSubmit | WorkerUp | WorkerDown | WorkerSelect | WorkerStop | JobUp
-            | JobDown | JobSelect | TerminalUp | TerminalDown | TerminalSelect | JobStop
-            | WorktreeNew | WorktreeMove | WorktreeDelete | WorktreeRefresh | WorktreeGenerate
-            | PickerEnd | ModelFavorite | ModelConnect | StashDelete | McpToggle
-            | AutocompletePrevious | AutocompleteNext | AutocompleteHide | AutocompleteSelect
-            | AutocompleteComplete | PipToggle | PipExpand | PipClose | KeysLayout
-            | KeysPending | KeysPrevious | KeysNext | KeysUp | KeysDown | KeysPageUp
-            | KeysPageDown | KeysHome | KeysEnd => {}
+            | QueuedSteer | FindNext | FindPrevious | PermissionFullscreen | AsideFullscreen
+            | AsideClose | SessionPin | PickerPrevious | PickerNext | PickerPageUp
+            | PickerPageDown | PickerHome | PickerSubmit | WorkerUp | WorkerDown | WorkerSelect
+            | WorkerStop | JobUp | JobDown | JobSelect | TerminalUp | TerminalDown
+            | TerminalSelect | JobStop | WorktreeNew | WorktreeMove | WorktreeDelete
+            | WorktreeRefresh | WorktreeGenerate | PickerEnd | ModelFavorite | ModelConnect
+            | StashDelete | McpToggle | AutocompletePrevious | AutocompleteNext
+            | AutocompleteHide | AutocompleteSelect | AutocompleteComplete | PipToggle
+            | PipExpand | PipClose | KeysLayout | KeysPending | KeysPrevious | KeysNext
+            | KeysUp | KeysDown | KeysPageUp | KeysPageDown | KeysHome | KeysEnd => {}
             NextTab | PreviousTab | UnreadPrevious | UnreadNext => {
                 return self.tab_request(
                     TabAction::Cycle {

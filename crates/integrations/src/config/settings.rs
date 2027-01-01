@@ -675,6 +675,7 @@ struct RawMcpServer {
     url: Option<String>,
     headers: Option<BTreeMap<String, String>>,
     enabled: Option<bool>,
+    disabled: Option<bool>,
     /// `oauth = true|false` or an `[oauth]` table (T67). `None` = auto-detect
     /// OAuth for HTTP servers on a 401.
     oauth: Option<toml::Value>,
@@ -880,7 +881,21 @@ fn parse_layer(
         BTreeMap::new()
     } else {
         let mut mcp = match raw.mcp {
-            Some(value) => {
+            Some(mut value) => {
+                // A bare disable suppresses an inherited entry. Project
+                // MCP is never loaded, so there is no transport to inherit
+                // here. Still validate every full registration.
+                if let Some(servers) = value.get_mut("servers").and_then(toml::Value::as_table_mut)
+                {
+                    servers.retain(|name, item| {
+                        name.trim().is_empty()
+                            || !item.as_table().is_some_and(|entry| {
+                                entry.len() == 1
+                                    && entry.get("disabled").and_then(toml::Value::as_bool)
+                                        == Some(true)
+                            })
+                    });
+                }
                 value
                     .try_into::<RawMcp>()
                     // Conversion from a TOML value has no reliable source span.
@@ -1345,7 +1360,9 @@ impl RawMcpServer {
             skills: self.skills,
             url: self.url,
             headers: self.headers.unwrap_or_default(),
-            enabled: self.enabled.unwrap_or(true),
+            // Either explicit opt-out wins, including a file edited by
+            // two different versions of the client.
+            enabled: self.enabled.unwrap_or(true) && !self.disabled.unwrap_or(false),
             oauth,
         })
     }

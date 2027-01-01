@@ -375,7 +375,7 @@ it.each(['send', 'steer', 'queue'])('holds %s after an interrupted skill lookup 
   }
 });
 
-describe('workspace commands before the first menu', () => {
+describe('workspace commands while loading or refreshing the menu', () => {
   const command: ComposerCommand = {
     name: 'inspect', description: 'Inspect', hint: null, template: 'Check $ARGUMENTS',
     builtin: false, agent: 'explore', subtask: true,
@@ -423,6 +423,76 @@ describe('workspace commands before the first menu', () => {
       expect(sent()).toEqual([]);
       expect(queued()).toEqual([expect.objectContaining({ text: 'Check this change', overrides })]);
     }
+  });
+
+  async function refreshing(busy = false, listed = true, draft = '/insp') {
+    const reads = await delayed(busy);
+    const old = { ...command, template: 'Old $ARGUMENTS', model: 'previous-model' };
+    await act(async () => reads[0]!.resolve({ ...menu, commands: listed ? [old] : [] }));
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2000);
+    try {
+      await typeDraft(draft);
+    } finally {
+      clock.mockRestore();
+    }
+    expect(reads).toHaveLength(2);
+    return reads;
+  }
+
+  it.each([
+    ['send', true], ['send', false], ['queue', true], ['queue', false], ['steer', true], ['steer', false],
+  ] as const)('holds %s during a refresh (previously listed %s)', async (action, listed) => {
+    const reads = await refreshing(action !== 'send', listed);
+    const input = await typeDraft(raw);
+    await enterDraft(action === 'queue');
+    expect(input.value).toBe(raw);
+    expectNoSubmissions();
+    expect(queued()).toEqual([]);
+    expect(reads).toHaveLength(2);
+    await act(async () => reads[1]!.resolve(menu));
+    expectNoSubmissions();
+    expect(queued()).toEqual([]);
+    expect(input.value).toBe(raw);
+    await enterDraft(action === 'queue');
+    if (action === 'send') {
+      expect(sent()).toEqual([['send_prompt', expect.objectContaining({ prompt: 'Check this change', overrides })]]);
+    } else {
+      expect(sent()).toEqual([]);
+      expect(queued()).toEqual([expect.objectContaining({ text: 'Check this change', overrides })]);
+    }
+  });
+
+  it('refreshes a complete pasted command without reopening the popup on argument edits', async () => {
+    const reads = await refreshing(false, true, raw);
+    const input = await typeDraft(raw + ' again');
+    await enterDraft();
+    expect(input.value).toBe(raw + ' again');
+    expectNoSubmissions();
+    expect(reads).toHaveLength(2);
+    await act(async () => reads[1]!.resolve(menu));
+    expectNoSubmissions();
+    await enterDraft();
+    expect(sent()).toEqual([['send_prompt', expect.objectContaining({ prompt: 'Check this change again', overrides })]]);
+  });
+
+  it.each(['failed', 'malformed'])('requires a current menu after a %s refresh, even for a cached selection', async failure => {
+    const reads = await refreshing();
+    const input = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
+    await enterDraft();
+    expect(input.value).toBe('/insp');
+    await act(async () => {
+      if (failure === 'failed') reads[1]!.reject(Error('unavailable'));
+      else reads[1]!.resolve({ ...menu, commands: [{ ...command, template: null }] });
+    });
+    await typeDraft(raw);
+    await enterDraft();
+    expect(input.value).toBe(raw);
+    expectNoSubmissions();
+    expect(reads).toHaveLength(3);
+    await act(async () => reads[2]!.resolve(menu));
+    expectNoSubmissions();
+    await enterDraft();
+    expect(sent()).toEqual([['send_prompt', expect.objectContaining({ prompt: 'Check this change', overrides })]]);
   });
 
   it('retries failed and incomplete reads on demand without dispatching or restoring older text', async () => {
@@ -1397,6 +1467,31 @@ describe('Chat directory', () => {
     expect(queueForSession(loadQueueStore(), owner.id)[0]?.text).toBe('/cd private');
     expect(bridge.cd).not.toHaveBeenCalled();
     expectNoSubmissions();
+  });
+
+  it.each([true, false])('waits for a reviewed command list before routing an authored /cd (shadow %s)', async shadow => {
+    let deliver!: (menu: unknown) => void;
+    await mount(false, false, 'build', false, [], '', () => new Promise(resolve => { deliver = resolve; }));
+    const field = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
+    await act(async () => author('/cd terms', 'insertText'));
+    await enterDraft();
+    expect(field.value).toBe('/cd terms');
+    expect(bridge.cd).not.toHaveBeenCalled();
+    expectNoSubmissions();
+    const command = { name: 'cd', template: 'Explain $ARGUMENTS', builtin: false, description: 'Docs', hint: null };
+    await act(async () => deliver({ commands: shadow ? [command] : [], files: [], skills: [], mcp_prompts: [] }));
+    expect(bridge.cd).not.toHaveBeenCalled();
+    expectNoSubmissions();
+    if (shadow) bridge.invoke.mockResolvedValueOnce({ session_id: owner.id });
+    else bridge.cd.mockResolvedValueOnce('/work/demo/terms');
+    await enterDraft();
+    if (shadow) {
+      expect(bridge.invoke).toHaveBeenCalledWith('send_prompt', { prompt: 'Explain terms', displayTarget });
+      expect(bridge.cd).not.toHaveBeenCalled();
+    } else {
+      expect(bridge.cd).toHaveBeenCalledOnce();
+      expectNoSubmissions();
+    }
   });
 
   it('allows an existing custom command to shadow /cd', async () => {
