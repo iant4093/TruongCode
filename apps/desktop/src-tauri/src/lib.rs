@@ -553,6 +553,8 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             diagnostics_capture::support::discard_support_log,
             diagnostics_capture::save_diagnostics_capture,
             diagnostics_capture::open_diagnostics_capture,
+            diagnostics_capture::replay::open_diagnostics_replay,
+            diagnostics_capture::replay::save_diagnostics_replay,
             import_session_file,
             commands::review_opencode_import,
             commands::confirm_opencode_import,

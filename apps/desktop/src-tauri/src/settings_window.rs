@@ -221,6 +221,8 @@ pub(crate) fn scoped<R: Runtime>(
             let reason = match invoke.message.command() {
                 "save_diagnostics_capture"
                 | "open_diagnostics_capture"
+                | "open_diagnostics_replay"
+                | "save_diagnostics_replay"
                 | "preview_support_log"
                 | "save_support_log"
                 | "discard_support_log" => crate::diagnostics_capture::MAIN_ONLY,

@@ -1,0 +1,239 @@
+import {
+  DRAFTS_STORAGE_KEY, MAX_DRAFT_ENTRIES, draftForSessionId, draftRecord, replaceSavedDraft, saveNamedDraft,
+  type ComposerStorage, type DraftMap,
+} from './drafts';
+import { withReviewRevision, type ReviewRevision } from './reviewCommentRevision';
+
+export type DraftStorage = ComposerStorage & Pick<Storage, 'removeItem'>;
+export type DraftResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; reason: 'unavailable' | 'cancelled' | 'revision' };
+
+interface Options {
+  storage?: DraftStorage | null;
+  signal?: AbortSignal;
+  transaction?: typeof withReviewRevision;
+}
+
+interface Published {
+  previous?: string;
+  revision: string;
+  wire: string;
+}
+
+async function transaction(
+  options: Options, run: (revision: ReviewRevision) => void, repairing = false,
+) {
+  const controller = new AbortController();
+  const signal = repairing ? undefined : options.signal;
+  if (signal?.aborted) return;
+  const cancel = () => controller.abort();
+  signal?.addEventListener('abort', cancel, { once: true });
+  const timer = setTimeout(cancel, 3000);
+  try {
+    await (options.transaction ?? withReviewRevision)(controller.signal, revision => {
+      if (!controller.signal.aborted) run(revision);
+    }, 'draft');
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', cancel);
+  }
+}
+
+/** An aborted metadata commit can follow a completed localStorage write.
+ * Only finish our own exact publication. Never repeat the editor action,
+ * infer a missing generation or install text from another window. */
+async function finishPublication(options: Options, storage: DraftStorage, last: Published) {
+  let verified = false;
+  try {
+    await transaction(options, current => {
+      if (storage.getItem(DRAFTS_STORAGE_KEY) !== last.wire) return;
+      if (current.observed === last.previous) current.advance(last.revision);
+      else if (current.observed !== last.revision) return;
+      verified = true;
+    }, true);
+    return verified;
+  } catch {
+    return false;
+  }
+}
+
+/** Acquire one history's revision before touching a named draft. The
+ * callback must recheck its editor and perform the complete mutation
+ * synchronously. No transaction or writable receipt survives the callback. */
+export async function writeNamedDraft<T>(
+  run: (storage: DraftStorage) => T, options: Options = {},
+): Promise<DraftResult<T>> {
+  const state: { result?: DraftResult<T>; last?: Published } = {};
+  let storage: DraftStorage | null = null;
+  try {
+    const source = options.storage === undefined ? window.localStorage : options.storage;
+    if (!source) return { ok: false, reason: 'unavailable' };
+    storage = source;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let lag = false;
+      await transaction(options, revision => {
+        const wire = source.getItem(DRAFTS_STORAGE_KEY);
+        const record = draftRecord(wire);
+        if (!record) return;
+        if (record.revision !== revision.observed) {
+          lag = true;
+          return;
+        }
+        let active = true;
+        const current = () => {
+          if (!active) throw new Error('Draft transaction finished');
+          return source;
+        };
+        const driver: DraftStorage = {
+          getItem: key => current().getItem(key),
+          setItem: (key, value) => current().setItem(key, value),
+          removeItem: key => current().removeItem(key),
+          draftReceipt: {
+            matches: raw => active && raw === (state.last?.wire ?? wire),
+            written: (raw, next) => {
+              if (!active) return;
+              state.last = { previous: revision.observed, revision: next, wire: raw };
+            },
+          },
+        };
+        try {
+          const value = run(driver);
+          if (value instanceof Promise) throw new Error('Draft changes must be synchronous');
+          if (state.last && source.getItem(DRAFTS_STORAGE_KEY) !== state.last.wire) {
+            throw new Error('Draft changed during the transaction');
+          }
+          state.result = { ok: true, value };
+          if (state.last) revision.advance(state.last.revision);
+        } finally {
+          active = false;
+        }
+      });
+      if (state.result) return state.result;
+      if (options.signal?.aborted) return { ok: false, reason: 'cancelled' };
+      if (!lag) return { ok: false, reason: 'unavailable' };
+      // A renderer may still have an old localStorage snapshot when IDB
+      // grants the transaction. Retry only before the caller has run.
+      if (!attempt) await new Promise(resolve => setTimeout(resolve, 8));
+    }
+    return { ok: false, reason: 'revision' };
+  } catch {
+    if (state.last && storage) {
+      if (await finishPublication(options, storage, state.last) && state.result) return state.result;
+      return { ok: false, reason: 'revision' };
+    }
+    return { ok: false, reason: options.signal?.aborted ? 'cancelled' : 'unavailable' };
+  }
+}
+
+interface Job {
+  start: (done: () => void) => void;
+  typing?: { id: string; text: string };
+}
+
+/** Serialize this window's intents before contending with other windows.
+ * Only adjacent keystrokes in the same chat may replace a waiting write.
+ * An action, clear or migration always separates two typing runs. */
+export class DraftWrites {
+  private waiting: Job[] = [];
+  private unsaved = new Map<string, string>();
+  private idle?: Promise<void>;
+  private finish?: () => void;
+
+  get pending() { return this.idle; }
+
+  unsavedFor(id: string) { return this.unsaved.has(id); }
+
+  forget(id: string) { this.unsaved.delete(id); }
+
+  private next = (): void => {
+    const job = this.waiting.shift();
+    if (job) return job.start(this.next);
+    this.finish?.();
+    this.finish = this.idle = undefined;
+  };
+
+  run<T>(
+    change: (storage: DraftStorage) => T, complete: (result: DraftResult<T>) => void,
+    typing?: Job['typing'], priority = false,
+  ) {
+    if (!priority && this.waiting.length >= MAX_DRAFT_ENTRIES * 2) {
+      complete({ ok: false, reason: 'unavailable' });
+      return;
+    }
+    const job: Job = {
+      typing,
+      start: done => {
+        const settle = (result: DraftResult<T>) => {
+          try { complete(result); } finally { done(); }
+        };
+        let value: T;
+        try {
+          if (typeof indexedDB !== 'undefined' || typeof navigator.locks?.request === 'function') {
+            void writeNamedDraft(change).then(settle);
+            return;
+          }
+          // Environments without either coordination API can still use an
+          // unrevised legacy store. Revised records reject bare mutations.
+          value = change(window.localStorage);
+        } catch {
+          return settle({ ok: false, reason: 'unavailable' });
+        }
+        settle({ ok: true, value });
+      },
+    };
+    if (priority) this.waiting.unshift(job);
+    else this.waiting.push(job);
+    if (!this.idle) {
+      this.idle = new Promise(resolve => { this.finish = resolve; });
+      this.next();
+    }
+  }
+
+  edit(id: string, text: string, before: DraftMap, created: boolean, warn: () => void) {
+    const last = this.waiting.at(-1)?.typing;
+    if (last?.id === id && text && !created) {
+      last.text = text;
+      return;
+    }
+    const edit = { id, text };
+    const expected = () => created ? '' : this.unsaved.get(id) ?? draftForSessionId(before, id);
+    this.run(storage => saveNamedDraft(id, expected(), edit.text, before, storage), result => {
+      if (result.ok && result.value) {
+        this.forget(id);
+      } else if (created || !this.unsaved.has(id)) {
+        if (this.unsaved.size >= MAX_DRAFT_ENTRIES) this.unsaved.delete(this.unsaved.keys().next().value!);
+        this.unsaved.set(id, expected());
+        warn();
+      }
+    }, text && !created ? edit : undefined);
+  }
+
+  /** A strict replacement may consume live attachments or approval. Check
+   * both at admission and after the durable receipt. If the owner left in
+   * between, undo only this exact publication ahead of subsequent edits. */
+  replace(
+    id: string, expected: string, text: string, current: (written: boolean) => boolean,
+    complete: (saved: boolean) => void,
+  ) {
+    this.run(storage => {
+      if (!current(false) || !replaceSavedDraft(id, expected, text, storage)) return null;
+      return { wire: storage.getItem(DRAFTS_STORAGE_KEY) };
+    }, result => {
+      if (!result.ok || !result.value) return complete(false);
+      const { wire } = result.value;
+      try {
+        if (window.localStorage.getItem(DRAFTS_STORAGE_KEY) !== wire) return complete(false);
+      } catch {
+        return complete(false);
+      }
+      if (current(true)) {
+        this.forget(id);
+        return complete(true);
+      }
+      if (text === expected) return complete(false);
+      this.run(storage => storage.getItem(DRAFTS_STORAGE_KEY) === wire &&
+        !!replaceSavedDraft(id, text, expected, storage), () => complete(false), undefined, true);
+    });
+  }
+}

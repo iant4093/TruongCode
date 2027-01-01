@@ -21,6 +21,7 @@ export interface ReadingPosition {
 type Owner = { workspace: string; session: string; created: number };
 type Entry = ReadingPosition & Owner;
 type Book = { revision: number; rows: Entry[] };
+export type ReadingVisit = { owner: Owner; raw: string | null; row?: Entry };
 
 function uuid(id: string) {
   return typeof id === 'string' && normalizeSessionId(id) === id && id !== '00000000-0000-0000-0000-000000000000';
@@ -67,7 +68,8 @@ function sameChat(a: Owner, b: Owner) {
  * copied into an entry. The workspace digest is ready before first paint. */
 export class TranscriptPlaceStore {
   private readonly digests = new Map<string, string>();
-  private active?: { owner: Owner; raw: string | null; saved: boolean };
+  // undefined before an owner is checked, null for a blocked/corrupt visit.
+  private active?: { owner: Owner; raw: string | null; saved: boolean } | null;
 
   async prepare(path: string) {
     if (!path || path.length > 8192 || this.digests.has(path)) return;
@@ -78,23 +80,39 @@ export class TranscriptPlaceStore {
   }
 
   get recording() { return !!this.active; }
+  get checked() { return this.active !== undefined; }
+  get empty() { return this.active?.saved === false; }
   close() { this.active = undefined; }
 
-  open(path: string, session: string, created: number): ReadingPosition | undefined {
-    this.close();
+  // Inspect once on the way into a chat. An unavailable book is different
+  // from a valid book without a position for this chat.
+  inspect(path: string, session: string, created: number): ReadingVisit | null {
     const workspace = this.digests.get(path);
-    if (!workspace || !uuid(session) || !Number.isSafeInteger(created) || created <= 0) return;
+    if (!workspace || !uuid(session) || !Number.isSafeInteger(created) || created <= 0) return null;
     try {
-      if (!enabled() || !visible(session)) return;
+      if (!enabled() || !visible(session)) return null;
       const raw = window.localStorage.getItem(TRANSCRIPT_PLACES_KEY);
       const book = decode(raw);
-      if (!book) return;
+      if (!book) return null;
       const owner = { workspace, session, created };
       const row = book.rows.find(item => sameChat(item, owner));
-      if (row && row.created > created) return;
-      this.active = { owner, raw, saved: !!row };
-      if (row?.created === created) return row;
-    } catch { /* Storage blocked or corrupt. Keep this visit in memory. */ }
+      return row && row.created > created ? null : { owner, raw, row };
+    } catch { return null; }
+  }
+
+  open(path: string, session: string, created: number,
+    visit = this.inspect(path, session, created)): ReadingPosition | undefined {
+    this.close();
+    if (!visit) {
+      // Only a missing workspace digest needs the later attach() pass.
+      if (this.digests.has(path)) this.active = null;
+      return;
+    }
+    if (visit.owner.workspace !== this.digests.get(path) ||
+        visit.owner.session !== session || visit.owner.created !== created) return;
+    const { owner, raw, row } = visit;
+    this.active = { owner, raw, saved: !!row };
+    if (row?.created === created) return row;
   }
 
   // Compare the actual stored revision again before writing. An older

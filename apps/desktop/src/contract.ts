@@ -13,6 +13,8 @@ import { committedReview, reviewRef, reviewUsesBase } from './lib/review';
 import type { ImageMime } from './lib/attachments';
 import { RECORDING_EXTENSIONS, type RecordingMime } from './lib/recordings';
 import { captureJson, checkedCapture, type DiagnosticCapture } from './lib/diagnostics';
+import type { DiagnosticFrame } from './lib/diagnosticHistory';
+import { checkedReplay, replayJson } from './lib/diagnosticReplay';
 import { checkedSupportLog, checkedSupportTicket, type SupportLogPreview } from './lib/supportLog';
 import { normalizeUpdateFeed, normalizeUpdateProgress } from './lib/update';
 
@@ -3328,6 +3330,19 @@ export async function openDiagnosticsCapture(): Promise<DiagnosticCapture | null
   if (!isTauri()) throw new Error('Opening diagnostics requires the desktop app.');
   const capture = await invoke<unknown>('open_diagnostics_capture');
   return capture === null ? null : checkedCapture(capture);
+}
+
+export async function saveDiagnosticReplay(frames: readonly DiagnosticFrame[]): Promise<boolean> {
+  if (!isTauri()) throw new Error('Saving a replay requires the desktop app.');
+  const saved = await invoke<unknown>('save_diagnostics_replay', { replay: replayJson(frames) });
+  if (typeof saved !== 'boolean') throw new Error('Could not save replay.');
+  return saved;
+}
+
+export async function openDiagnosticReplay(): Promise<readonly DiagnosticFrame[] | null> {
+  if (!isTauri()) throw new Error('Opening a replay requires the desktop app.');
+  const replay = await invoke<unknown>('open_diagnostics_replay');
+  return replay === null ? null : checkedReplay(replay);
 }
 
 export interface ArtifactInfo {

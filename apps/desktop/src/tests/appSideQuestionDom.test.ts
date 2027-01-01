@@ -7,6 +7,7 @@ import type { AgentEvent } from '../contract';
 import { getContextMenuRequest, hideContextMenu } from '../components/ContextMenu';
 import { saveAccessModes } from '../lib/accessMode';
 import { draftStorageKey, loadDrafts, loadPromptHistory, MAX_DRAFT_ENTRIES, saveDrafts } from '../lib/drafts';
+import * as revisions from '../lib/reviewCommentRevision';
 import { enqueuePrompt, loadQueueStore, saveQueueStore } from '../lib/followups';
 import { MESSAGE_ID, model, SESSION_ID, SESSION_ID_2, session, snapshot, userMessage } from './fixtures';
 
@@ -461,6 +462,34 @@ it('reviews and rechecks only the native receipt, then saves the attributed iner
   await key(editor, 'Enter', { repeat: true });
   expect(loadQueueStore()).toEqual({});
   noExtraActions();
+});
+
+it.each(['admission', 'commit'])('retires the reviewed suggestion when Back precedes %s', async point => {
+  const editor = await answerForDraft();
+  vi.stubGlobal('indexedDB', {});
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let revision: string | undefined;
+  const spy = vi.spyOn(revisions, 'withReviewRevision').mockImplementation(async (_signal, visit) => {
+    if (point === 'admission') await gate;
+    visit({ observed: revision, advance: value => { revision = value; } });
+    if (point === 'commit') await gate;
+  });
+  try {
+    await click('Save chat draft');
+    expect(calls('aside_handoff')).toHaveLength(2);
+    expect(loadDrafts()[activeKey]).toBe(point === 'admission' ? undefined : suggestion);
+    await key(window, 'Escape');
+    await act(async () => release());
+    expect(modal().dataset.aside).toBe('answer');
+    expect(field()).toBe(editor);
+    expect(editor.value).toBe('');
+    expect(loadDrafts()).toEqual({});
+    noExtraActions();
+  } finally {
+    release();
+    spy.mockRestore();
+  }
 });
 
 it.each(['parked', 'access', 'busy', 'queue', 'quote', 'file', 'dictation'])(

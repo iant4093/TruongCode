@@ -2194,21 +2194,142 @@ async fn multi_step_tool_loop_dispatches_tools_pairs_results_and_builds_cache_br
 // 3. Request construction
 // ---------------------------------------------------------------------------
 
+struct Gateway(Arc<ScriptedProvider>);
+#[async_trait]
+impl Provider for Gateway {
+    fn name(&self) -> &str {
+        "openai_compat"
+    }
+    async fn stream(&self, request: CompletionRequest) -> Result<ProviderStream, ProviderError> {
+        self.0.stream(request).await
+    }
+}
+
 #[tokio::test]
-async fn first_prompt_over_a_separate_input_limit_is_saved_without_a_provider_call() {
-    struct Gateway(Arc<ScriptedProvider>);
+async fn oversized_catalog_on_a_large_route_exposes_a_selected_tool_only_on_the_next_step() {
+    struct SchemaTool(String);
     #[async_trait]
-    impl Provider for Gateway {
+    impl Tool for SchemaTool {
         fn name(&self) -> &str {
-            "openai_compat"
+            &self.0
         }
-        async fn stream(
-            &self,
-            request: CompletionRequest,
-        ) -> Result<ProviderStream, ProviderError> {
-            self.0.stream(request).await
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition::new(
+                self.name(),
+                "Synthetic project lookup",
+                json!({
+                    "type":"object","properties":{
+                        "item":{"type":"string","description":"request field ".repeat(420)}
+                    }
+                }),
+            )
+        }
+        fn is_read_only(&self) -> bool {
+            true
+        }
+        fn permission_action(&self) -> Option<PermissionAction> {
+            Some(PermissionAction::Read)
+        }
+        async fn execute(&self, _: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+            ctx.check_permission(PermissionAction::Read, self.name())
+                .await?;
+            Ok(ToolOutput::text("reviewed result"))
         }
     }
+
+    let requester = Arc::new(RecordingRequester {
+        requests: Mutex::new(Vec::new()),
+        decision: PermissionDecision::Allow,
+    });
+    let tools: Vec<Arc<dyn Tool>> = (0..64)
+        .map(|i| Arc::new(SchemaTool(format!("lookup_{i}"))) as Arc<dyn Tool>)
+        .collect();
+    let expected = tools[63].definition();
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("pick", "select_tools"),
+                call_args("pick", r#"{"names":["lookup_63"]}"#),
+                call_start("early", "lookup_63"),
+                call_args("early", "{}"),
+                done(),
+            ]),
+            Script::ok(vec![
+                call_start("after", "lookup_63"),
+                call_args("after", "{}"),
+                done(),
+            ]),
+            Script::ok(vec![text("finished"), done()]),
+        ])
+        .with_tools(tools)
+        .with_max_steps(3)
+        .with_permission_requester(requester.clone())
+        .with_model(ModelSpec {
+            max_input: std::num::NonZeroU32::new(65_536),
+            ..default_model()
+        }),
+    );
+    let mut config = h.runner.config().clone();
+    config.provider = Arc::new(Gateway(h.provider.clone()));
+    h.runner = AgentRunner::new(config);
+
+    let prompt = "Look up the last project";
+    assert_eq!(
+        h.run(prompt).await.unwrap().reason,
+        TurnStopReason::Completed
+    );
+    let requests = h.requests();
+    assert_eq!(requests.len(), 3);
+    for req in &requests {
+        assert!(req.tools.iter().any(|d| d.name == "select_tools"));
+        assert_eq!(text_of(&req.messages[0]), prompt);
+        assert!(req.max_tokens >= 1024);
+        assert!(serde_json::to_vec(&req.tools).unwrap().len() < 65_536 * 4);
+    }
+    assert!(!requests[0].tools.iter().any(|d| d.name == expected.name));
+    assert!(requests[1].tools.contains(&expected));
+    let messages = h.messages();
+    let results: Vec<_> = messages
+        .iter()
+        .filter(|m| m.role == Role::Tool)
+        .flat_map(|m| &m.parts)
+        .map(|part| {
+            let MessagePart::ToolResult {
+                call_id,
+                name,
+                output,
+                is_error,
+                truncated,
+                ..
+            } = part
+            else {
+                panic!("unexpected tool receipt")
+            };
+            (
+                call_id.as_str(),
+                name.as_str(),
+                output.as_str(),
+                *is_error,
+                *truncated,
+            )
+        })
+        .collect();
+    assert_eq!(results.len(), 3);
+    assert_eq!((results[0].0, results[0].3), ("pick", false));
+    assert_eq!((results[1].0, results[1].3), ("early", true));
+    assert!(results[1].2.contains("select_tools"));
+    assert_eq!(
+        results[2],
+        ("after", "lookup_63", "reviewed result", false, false)
+    );
+    assert_eq!(text_of(messages.last().unwrap()), "finished");
+    let permissions = requester.requests.lock().unwrap();
+    assert_eq!(permissions.len(), 1);
+    assert_eq!(permissions[0].target, "lookup_63");
+}
+
+#[tokio::test]
+async fn first_prompt_over_a_separate_input_limit_is_saved_without_a_provider_call() {
     let model = ModelSpec {
         context_window: 131072,
         max_input: std::num::NonZeroU32::new(1024),

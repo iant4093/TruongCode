@@ -117,6 +117,7 @@ it('discloses the dictation key only on applicable drafts and refuses synthetic 
   const key = () => input().getAttribute('aria-keyshortcuts') ?? '';
   expect(key()).toContain('Control+Shift+M');
   expect(input().title).toContain('Ctrl+Shift+M');
+  expect(input().title).toContain('hold to talk');
   const m = { code: 'KeyM', ctrlKey: true, shiftKey: true };
   await press('M', input(), m);
   expect(calls('begin_dictation')).toEqual([]);

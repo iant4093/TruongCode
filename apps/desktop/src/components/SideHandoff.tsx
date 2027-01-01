@@ -45,11 +45,11 @@ export function SideHandoff({ view, target, current, back, onBack, onClose }: Pr
   const body = useRef<HTMLDivElement>(null);
   const literal = useRef<HTMLPreElement>(null);
   const open = () => live.current && current();
-  const owned = () => {
+  const owned = (checkDraft = true) => {
     const dialog = body.current?.closest<HTMLElement>('[data-aside="handoff"]');
     return !invalid.current && open() && dialog?.isConnected && !dialog.closest('[hidden],[inert],[aria-hidden="true"]') &&
       windowVisible() && document.hasFocus() && dialog.contains(document.activeElement) &&
-      !getContextMenuRequest() && draft?.current();
+      !getContextMenuRequest() && (!checkDraft || draft?.current());
   };
   function leave() {
     if (!open()) return;
@@ -145,7 +145,8 @@ export function SideHandoff({ view, target, current, back, onBack, onClose }: Pr
     try {
       const fresh = await asideHandoff(target, view.source);
       if (!valid() || fresh !== text || !validSideDraft(fresh, view.pairs)) return fail(stale);
-      if (!draft.insert(fresh)) fail('Couldn’t verify the saved draft. Check the chat before trying again.');
+      const stillReviewed = () => !!owned(false) && reviewed() && document.activeElement === button;
+      if (!await draft.insert(fresh, stillReviewed)) fail('Couldn’t verify the saved draft. Check the chat before trying again.');
     } catch {
       fail(unavailable);
     }

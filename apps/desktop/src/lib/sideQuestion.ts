@@ -25,7 +25,7 @@ export interface SideExcerpt {
 
 export interface SideDraft {
   current: () => boolean;
-  insert: (text: string) => boolean;
+  insert: (text: string, reviewed: () => boolean) => boolean | Promise<boolean>;
 }
 
 const encoder = new TextEncoder();

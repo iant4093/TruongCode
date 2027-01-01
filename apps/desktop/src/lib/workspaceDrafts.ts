@@ -4,7 +4,7 @@ import { homeFolderPath } from './workspaceHome';
 import { projectNameError, validProjectNamePath } from './projectNames';
 import type { ReasoningVariantId } from '../contract';
 import { isAccessMode, loadAccessModes, saveAccessModes, type AccessMode } from './accessMode';
-import { loadDrafts, MAX_DRAFT_LENGTH, MAX_DRAFT_ENTRIES, saveDrafts } from './drafts';
+import { loadDrafts, MAX_DRAFT_LENGTH, MAX_DRAFT_ENTRIES, retireLegacyDraft } from './drafts';
 import {
   compareQueueRecall, loadQueueStore, markPromptRecall, MAX_QUEUE_ITEMS, parseQueueStore,
   plainSteerText, retireQueueRecall, saveQueueStore, type QueuedPrompt,
@@ -368,14 +368,18 @@ export function saveWorkspaceDrafts(book: DraftBook, storage = local()): boolean
 
 /** Commit the quarantine before removing any legacy data. Never copy a
  * project-less access grant, provider choice, agent or command override. */
-export function migrateWorkspaceDrafts(book: DraftBook, storage = local()): void {
+export function migrateWorkspaceDrafts(
+  book: DraftBook, storage = local(), retire?: (text: string) => void,
+): void {
   if (!storage) return;
   try {
     if (storage.getItem(WORKSPACE_DRAFTS_KEY) !== null || !saveWorkspaceDrafts(book, storage)) return;
-    const drafts = loadDrafts(storage);
     const queues = loadQueueStore(storage);
     const access = loadAccessModes(storage);
-    if (drafts.new) saveDrafts(withoutPending(drafts), storage);
+    if (book.unassigned?.text) {
+      if (retire) retire(book.unassigned.text);
+      else retireLegacyDraft(book.unassigned.text, storage);
+    }
     if (queues.new) saveQueueStore(withoutPending(queues), storage);
     if (access.new) saveAccessModes(withoutPending(access), storage);
     clearNewThreadDraftMeta(storage);

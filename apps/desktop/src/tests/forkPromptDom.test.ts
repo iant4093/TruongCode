@@ -6,6 +6,7 @@ import { App } from '../App';
 import type { AgentEvent, SessionDto, SessionForkPreview, WorkspaceSnapshot } from '../contract';
 import { draftForSessionId, draftStorageKey, loadDrafts, saveDrafts } from '../lib/drafts';
 import { setFieldValue } from '../lib/fieldEdit';
+import * as revisions from '../lib/reviewCommentRevision';
 import { enqueuePrompt, saveQueueStore } from '../lib/followups';
 import {
   assistantMessage, MESSAGE_ID, MESSAGE_ID_2, NOW, SESSION_ID_2, session, snapshot, textPart, userMessage,
@@ -452,6 +453,46 @@ const external = (row: SessionDto): AgentEvent => ({
   message_id: '40000000-1000-4000-8000-100000000004', text: 'Started in another window',
 });
 const chatButton = (row: SessionDto) => find('.session-row[data-session-id="' + row.id + '"]');
+
+it.each(['saved', 'failed', 'conflict', 'running', 'replaced'] as const)(
+  'waits for a delayed editor write before copying the exact selected row (%s)', async result => {
+    await mount(chats);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    vi.stubGlobal('indexedDB', {});
+    const lock = vi.spyOn(revisions, 'withReviewRevision').mockImplementation(async (_signal, run, scope) => {
+      expect(scope).toBe('draft');
+      await gate;
+      if (result === 'failed') throw new Error('PRIVATE FAILURE');
+      run({ observed: undefined, advance: () => {} });
+    });
+    try {
+      fill(editor(), 'Just typed');
+      await commands();
+      await click(command('Fork session'));
+      expect(lock).toHaveBeenCalledTimes(1);
+      expect(host.legacy).not.toHaveBeenCalled();
+      expect(editor().disabled || editor().readOnly).toBe(true);
+      if (result === 'replaced') retireOwner();
+      if (result === 'running') await act(async () => emit(external(source)));
+      if (result === 'conflict') saveDrafts({ ...loadDrafts(), [draftStorageKey(source.id)]: 'Another edit' });
+      await act(async () => release());
+      expect(editor().disabled || editor().readOnly).toBe(false);
+      if (result === 'saved') {
+        expect(host.legacy).toHaveBeenCalledExactlyOnceWith('fork_session', { sessionId: source.id });
+        expect(draftForSessionId(loadDrafts(), source.id)).toBe('Just typed');
+        expect(editor().value).toBe('');
+      } else {
+        expect(host.legacy).not.toHaveBeenCalled();
+        expect(editor().value).toBe('Just typed');
+        if (result === 'conflict') expect(draftForSessionId(loadDrafts(), source.id)).toBe('Another edit');
+      }
+    } finally {
+      release();
+      lock.mockRestore();
+    }
+  },
+);
 
 it('keeps the editor when the durable draft does not match the visible one', async () => {
   await mount(chats);

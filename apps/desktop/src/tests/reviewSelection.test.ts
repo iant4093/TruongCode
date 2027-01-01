@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
 import { ReviewDiff } from '../components/ReviewDiff';
 import { getContextMenuRequest } from '../components/ContextMenu';
-import { copyReviewPassage, resolveReviewQuoteSelection } from '../lib/messageQuotesDom';
+import { captureReviewPaletteSelection, copyReviewPassage, resolveReviewQuoteSelection } from '../lib/messageQuotesDom';
 import { reviewTextSelection } from '../lib/reviewKeys';
 import { selectReviewText, useReviewSelection } from '../lib/reviewSelection';
 
@@ -120,4 +120,86 @@ it('keeps untrusted gestures and hidden views from replacing a selection in an i
   expect(key(field, { key: 'a', ctrlKey: true })).toBe(false);
   expect(key(field, { key: 'F10', shiftKey: true })).toBe(false);
   expect(document.activeElement).toBe(field);
+});
+
+function reader(split = false) {
+  const pane = render(split);
+  const body = pane.querySelector<HTMLElement>('.diff-view')!;
+  vi.spyOn(body, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 600, 400));
+  pane.focus();
+  return { pane, body, selection: document.getSelection()! };
+}
+
+it.each([false, true])('resumes a backwards range in the same mounted diff once, split=%s', split => {
+  const { pane, selection } = reader(split);
+  expect(selectReviewText(pane, 'old')).toBe(true);
+  const { anchorNode, anchorOffset, focusNode, focusOffset } = selection;
+  selection.setBaseAndExtent(focusNode!, focusOffset, anchorNode!, anchorOffset);
+  const text = copied();
+  const resume = captureReviewPaletteSelection(pane);
+  expect(resume).toBeDefined();
+  const input = document.body.appendChild(document.createElement('input'));
+  input.focus();
+  selection.removeAllRanges();
+  input.value = 'filter';
+  pane.focus();
+  resume!();
+  expect(selection.anchorNode).toBe(focusNode);
+  expect(selection.anchorOffset).toBe(focusOffset);
+  expect(selection.focusNode).toBe(anchorNode);
+  expect(selection.focusOffset).toBe(anchorOffset);
+  expect(copied()).toBe(text);
+  expect(text).not.toContain('Note must remain private');
+  selection.removeAllRanges();
+  resume!();
+  expect(selection.isCollapsed).toBe(true);
+});
+
+it.each(['owner', 'target', 'path', 'renamed', 'source', 'side', 'line', 'node', 'blur', 'hide', 'hidden', 'row', 'range', 'newer'])(
+  'discards the diff bookmark after a change to %s and never moves focus', change => {
+    const { pane, body, selection } = reader(true);
+    expect(selectReviewText(pane, 'new')).toBe(true);
+    const start = selection.anchorNode as HTMLElement;
+    const resume = captureReviewPaletteSelection(pane);
+    expect(resume).toBeDefined();
+    if (change === 'newer') expect(captureReviewPaletteSelection(pane)).toBeDefined();
+    selection.removeAllRanges();
+    if (change === 'owner') {
+      act(() => roots[0]!.render(createElement(Viewer, { diff: patch, split: true })));
+      expect(body).toBe(pane.querySelector('.diff-view'));
+    }
+    if (change === 'target') pane.querySelector('textarea')!.focus();
+    if (change === 'path') pane.dataset.reviewPath = 'other.txt';
+    if (change === 'renamed') body.dataset.reviewNewPath = 'renamed.txt';
+    if (change === 'source') start.textContent = '  changed  ';
+    if (change === 'side') start.dataset.reviewColumn = 'old';
+    if (change === 'line') start.dataset.reviewNewLine = '101';
+    if (change === 'row') start.hidden = true;
+    if (change === 'node') start.replaceWith(start.cloneNode(true));
+    if (change === 'blur') window.dispatchEvent(new Event('blur'));
+    if (change === 'hide') window.dispatchEvent(new Event('truongcode-tray-visibility'));
+    if (change === 'hidden') body.hidden = true;
+    if (change === 'range') expect(selectReviewText(pane, 'old')).toBe(true);
+    const focus = document.activeElement;
+    const text = selection.toString();
+    resume!();
+    expect(document.activeElement).toBe(focus);
+    expect(selection.toString()).toBe(text);
+    expect(selection.isCollapsed).toBe(change !== 'range');
+  });
+
+it('releases a detached reader even if the original DOM is later reattached', () => {
+  const { pane, selection } = reader();
+  expect(selectReviewText(pane)).toBe(true);
+  const resume = captureReviewPaletteSelection(pane);
+  expect(resume).toBeDefined();
+  selection.removeAllRanges();
+  act(() => roots.pop()!.unmount());
+  document.body.append(pane);
+  pane.focus();
+  expect(selectReviewText(pane)).toBe(true);
+  expect(captureReviewPaletteSelection(pane)).toBeUndefined();
+  selection.removeAllRanges();
+  resume!();
+  expect(selection.isCollapsed).toBe(true);
 });

@@ -8,10 +8,11 @@ import type { AgentEvent, DraftCheckout, NewThreadSelection, WorkspaceSnapshot, 
 import { CHECKOUT_CHOICES_KEY, checkoutChoices, saveCheckoutChoice } from '../lib/worktreeChoice';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { ACCESS_MODE_STORAGE_KEY, loadAccessModes } from '../lib/accessMode';
-import { DRAFTS_STORAGE_KEY, loadDrafts, loadPromptHistory, savePromptHistory } from '../lib/drafts';
+import { DRAFTS_STORAGE_KEY, loadDrafts, loadPromptHistory, saveDrafts, savePromptHistory } from '../lib/drafts';
 import { MAX_UNSENT_MESSAGES } from '../lib/sendRecovery';
 import { FOLLOWUPS_STORAGE_KEY, loadQueueStore, markPromptRecall, MAX_QUEUE_ITEMS, type QueuedPrompt } from '../lib/followups';
 import { setFieldValue } from '../lib/fieldEdit';
+import * as revisions from '../lib/reviewCommentRevision';
 import { NEW_THREAD_DRAFT_STORAGE_KEY } from '../lib/newThreadDraft';
 import { WORKSPACE_DRAFTS_KEY, draftAt, loadWorkspaceDrafts, saveWorkspaceDrafts } from '../lib/workspaceDrafts';
 import { model, session, snapshot, SESSION_ID, SESSION_ID_2 } from './fixtures';
@@ -215,6 +216,120 @@ describe('unsent draft edits across saved tabs', () => {
     await act(async () => { input().focus(); input().dispatchEvent(event); });
     return event.defaultPrevented;
   }
+
+  it.each([false, true])('keeps unrelated saved, changed and removed drafts with a storage event %s', async notify => {
+    const current = 'session:' + SESSION_ID;
+    const peer = 'session:' + SESSION_ID_2;
+    saveDrafts({ [peer]: 'Before deletion', 'session:third': 'Before edit' });
+    await open();
+    await type('Local');
+    const field = input();
+    const foreign = { 'session:third': 'Newer words', 'session:fourth': 'New chat' };
+    saveDrafts({ [current]: 'Local', ...foreign });
+    if (notify) await act(async () => {
+      window.dispatchEvent(new StorageEvent('storage', {
+        key: DRAFTS_STORAGE_KEY, newValue: localStorage.getItem(DRAFTS_STORAGE_KEY),
+      }));
+    });
+    expect(input()).toBe(field);
+    await edit('Local change');
+    expect(loadDrafts()).toEqual({ ...foreign, [current]: 'Local change' });
+    await edit('', 0);
+    expect(loadDrafts()).toEqual(foreign);
+    expect(input().value).toBe('');
+    expectNoSideEffects();
+  });
+
+  it('preserves a newer saved version of the active draft without installing it over local typing', async () => {
+    await open();
+    await type('Initial');
+    const field = input();
+    const changed = { ['session:' + SESSION_ID]: 'Other window', ['session:' + SESSION_ID_2]: 'Other chat' };
+    saveDrafts(changed);
+    await edit('Local text', 0);
+    await edit('Local text continued');
+    expect(input()).toBe(field);
+    expect(input().value).toBe('Local text continued');
+    expect(loadDrafts()).toEqual(changed);
+    expect(container.textContent?.match(/The saved chat draft changed/g)).toHaveLength(1);
+    await edit('', 0);
+    expect(loadDrafts()).toEqual(changed);
+    expectNoSideEffects();
+  });
+
+  it('preserves the last acknowledgement after a quota failure while another draft changes', async () => {
+    await open();
+    await type('Saved');
+    const original = Storage.prototype.setItem;
+    const spy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function(this: Storage, key, value) {
+      if (key === DRAFTS_STORAGE_KEY) throw new Error('quota');
+      original.call(this, key, value);
+    });
+    try {
+      await edit('In memory');
+      expect(input().value).toBe('In memory');
+      expect(loadDrafts()['session:' + SESSION_ID]).toBe('Saved');
+    } finally {
+      spy.mockRestore();
+    }
+    const peer = { ['session:' + SESSION_ID_2]: 'Revised' };
+    saveDrafts({ ...peer, ['session:' + SESSION_ID]: 'Saved' });
+    await edit('In memory and on disk');
+    expect(loadDrafts()).toEqual({ ...peer, ['session:' + SESSION_ID]: 'In memory and on disk' });
+    expectNoSideEffects();
+  });
+
+  it.each(['send', 'queue', 'changed', 'switch', 'send conflict', 'queue conflict'])(
+    'keeps typing immediate while a pending named write precedes %s', async action => {
+      await open();
+      vi.stubGlobal('indexedDB', {});
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      let revision: string | undefined;
+      const history: string[] = [];
+      const spy = vi.spyOn(revisions, 'withReviewRevision').mockImplementation(async (_signal, visit) => {
+        await gate;
+        visit({ observed: revision, advance: value => { revision = value; } });
+        history.push(loadDrafts()['session:' + SESSION_ID] ?? '');
+      });
+      try {
+        await type('First');
+        await edit('Second', 0);
+        await edit('Third', 0);
+        expect(input().value).toBe('Third');
+        expect(loadDrafts()).toEqual({});
+        if (action === 'switch') await click(row(SESSION_ID_2));
+        else await enter(action.startsWith('queue'));
+        if (action === 'changed') await edit('Newer', 0);
+        if (action.endsWith('conflict')) saveDrafts({ ['session:' + SESSION_ID]: 'Peer text' });
+        expect(bridge.send).not.toHaveBeenCalled();
+        expect(loadQueueStore()).toEqual({});
+        await act(async () => release());
+        if (action === 'switch') {
+          expect(loadDrafts()).toEqual({ ['session:' + SESSION_ID]: 'Third' });
+          expect(input().value).toBe('');
+          expectNoSideEffects();
+        } else if (action.endsWith('conflict')) {
+          expect(input().value).toBe('Third');
+          expect(loadDrafts()).toEqual({ ['session:' + SESSION_ID]: 'Peer text' });
+          expect(loadQueueStore()).toEqual({});
+          expectNoSideEffects();
+        } else if (action === 'changed') {
+          expect(input().value).toBe('Newer');
+          expect(loadDrafts()).toEqual({ ['session:' + SESSION_ID]: 'Newer' });
+          expectNoSideEffects();
+        } else {
+          expect(history.slice(0, 2)).toEqual(['First', 'Third']);
+          expect(bridge.send).toHaveBeenCalledTimes(1);
+          expect(input().value).toBe('');
+          expect(loadDrafts()).toEqual({});
+        }
+      } finally {
+        release();
+        spy.mockRestore();
+      }
+    },
+  );
 
   it('keeps native typing, restores the exact prior backward selection and scopes redo to the editor', async () => {
     await open();
@@ -1016,6 +1131,24 @@ describe('pending project drafts', () => {
     expect(loadAccessModes()).toEqual({ [SESSION_ID]: 'acceptEdits' });
     expect(draftAt(loadWorkspaceDrafts(), alpha)).toBeUndefined();
     expect(draftAt(loadWorkspaceDrafts(), bravo)).toEqual({ workspace: bravo, text: 'Other project', queue });
+  });
+
+  it.each([false, true])('migrates only the confirmed draft, guarding a late same-chat writer %s', async conflict => {
+    let admit!: () => void;
+    bridge.send.mockImplementationOnce(() => new Promise(resolve => {
+      admit = () => resolve({ session_id: SESSION_ID, created_workspace: alpha, created_session_at: 100 });
+    }));
+    await mount();
+    await type('First prompt');
+    await enter();
+    await type('Keep this follow-up');
+    const peer = { ['session:' + SESSION_ID_2]: 'Changed during send', new: 'Pending elsewhere' };
+    const key = 'session:' + SESSION_ID;
+    saveDrafts(conflict ? { ...peer, [key]: 'Other writer' } : peer);
+    await act(async () => admit());
+    expect(input().value).toBe('Keep this follow-up');
+    expect(loadDrafts()).toEqual({ ...peer, [key]: conflict ? 'Other writer' : 'Keep this follow-up' });
+    expect(bridge.send).toHaveBeenCalledTimes(1);
   });
 
   it('keeps the focused follow-up editor, composition and selection through a verified first send', async () => {

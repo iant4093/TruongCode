@@ -209,3 +209,40 @@ fn the_last_slot_prefers_an_executable_tool_to_an_unusable_menu() {
     assert!(menu.reply(json!({"names":["read"]})).is_ok());
     assert!(menu.released(&middle.tools, 0) == 0);
 }
+
+#[test]
+fn large_windows_project_only_when_the_inventory_itself_crowds_out_the_reply() {
+    let mut state = Selection::default();
+    for limit in [32_769, 65_536, 128_000] {
+        let route = model(limit);
+        let mut ongoing = request();
+        ongoing.messages[0]
+            .parts
+            .push(MessagePart::text("x".repeat(limit as usize * 4)));
+        let before = ongoing.tools.clone();
+        assert!(state.project(&route, &mut ongoing).is_none());
+        assert_eq!(ongoing.tools, before);
+
+        let mut overloaded = request();
+        overloaded.tools[0].parameters =
+            json!({"type":"object","description":"schema".repeat(limit as usize)});
+        let mut signed = overloaded.clone();
+        signed.messages.push(Message::new(
+            signed.messages[0].session_id,
+            Role::Assistant,
+            vec![MessagePart::Reasoning {
+                text: "previous thought".into(),
+                signature: Some("retained".into()),
+            }],
+            0,
+        ));
+        assert!(state.project(&route, &mut signed).is_none());
+        assert_eq!(signed.tools, overloaded.tools);
+        let menu = state.project(&route, &mut overloaded).unwrap();
+        assert!(overloaded.tools.iter().any(|t| t.name == NAME));
+        assert!(overloaded.tools.iter().any(|t| t.name == "grep"));
+        assert!(!overloaded.tools.iter().any(|t| t.name == "read"));
+        assert!(menu.reply(json!({"names":["read"]})).is_err());
+        assert!(budget::ContextEstimate::header(&overloaded).total() + 1024 < u64::from(limit));
+    }
+}

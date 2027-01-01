@@ -179,3 +179,33 @@ fn middle_mcp_insertion_keeps_trailing_helpers_and_the_single_cache_marker() {
         "mcp_earlier"
     );
 }
+
+#[test]
+fn a_separate_tool_free_summary_leaves_the_primary_declarations_unchanged() {
+    let provider = native();
+    let mut req = request(MODEL);
+    let initial = encode(&send(&provider, &req));
+    advance(&mut req, &["glob"]);
+    let before = encode(&send(&provider, &req));
+
+    let mut summary = req.clone();
+    summary.system_prompt = "summarize this history".into();
+    summary.tools.clear();
+    let mut prepared = provider.prepare(&summary, false).unwrap().0;
+    let expected = encode(&prepared);
+    assert!(provider
+        .stage_tool_additions(&summary, &mut prepared)
+        .is_none());
+    assert_eq!(encode(&prepared), expected);
+    assert!(prepared.body.tools.is_empty());
+    assert!(prepared.betas().is_none());
+
+    advance(&mut req, &["grep"]);
+    let next = encode(&send(&provider, &req));
+    assert_eq!(next["tools"], initial["tools"]);
+    assert_eq!(next["messages"][3], before["messages"][3]);
+    assert_eq!(
+        next["messages"][6]["content"][0]["tool"]["definition"]["name"],
+        "grep"
+    );
+}

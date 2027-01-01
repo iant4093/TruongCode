@@ -39,6 +39,10 @@ const tick = (ms: number) => act(async () => vi.advanceTimersByTimeAsync(ms).the
 const notice = (value: unknown = null, index = -1) =>
   act(async () => host.subscribe.mock.calls.at(index)![0].onmessage(value));
 const focus = () => act(async () => { window.dispatchEvent(new Event('focus')); });
+const hide = (hidden: boolean) => act(async () => {
+  vi.spyOn(document, 'hidden', 'get').mockReturnValue(hidden);
+  document.dispatchEvent(new Event('visibilitychange'));
+});
 const mount = async () => {
   await act(async () => root.render(createElement(StrictMode, {}, createElement(ChatWindow))));
   expect(host.subscribe).toHaveBeenCalledOnce();
@@ -167,6 +171,93 @@ it('fetches a finishing reply even after the last busy signal and stops polling 
   expect(container.textContent).toContain('Review');
   await tick(10_000);
   expect(host.read).toHaveBeenCalledTimes(1);
+});
+
+it.each(['notice', 'heartbeat'])('pauses a pending %s while hidden and still updates a visible unfocused reader', async pending => {
+  vi.spyOn(document, 'hasFocus').mockReturnValue(false);
+  host.subscribe.mockResolvedValueOnce({ ...data, busy: true, messages: [] });
+  await mount();
+  if (pending === 'notice') await notice();
+  await hide(true);
+  await tick(5000);
+  await notice();
+  await notice();
+  await focus();
+  await tick(60_000);
+  expect(host.read).not.toHaveBeenCalled();
+  await hide(false);
+  await hide(false);
+  expect(container.textContent).toContain('Review');
+  await tick(5000);
+  expect(host.read).toHaveBeenCalledOnce();
+  host.read.mockResolvedValueOnce({ ...data, title: 'Side by side' });
+  await notice();
+  await tick(300);
+  expect(one('h1').textContent).toBe('Side by side');
+  expect(host.read).toHaveBeenCalledTimes(2);
+  expect(host.subscribe).toHaveBeenCalledOnce();
+});
+
+it.each(['subscribe', 'refresh'])('discards an in-flight %s across hide and coalesces focus while revalidating', async action => {
+  let late!: (value: ChatWindowSnapshot) => void;
+  let fresh!: (value: ChatWindowSnapshot) => void;
+  host[action === 'subscribe' ? 'subscribe' : 'read'].mockReturnValueOnce(
+    new Promise<ChatWindowSnapshot>(resolve => { late = resolve; }),
+  );
+  await mount();
+  if (action === 'refresh') await focus();
+  const initial = host.read.mock.calls.length;
+  host.read.mockReturnValueOnce(new Promise<ChatWindowSnapshot>(resolve => { fresh = resolve; }));
+  await hide(true);
+  await notice();
+  await hide(false);
+  expect(host.read).toHaveBeenCalledTimes(initial);
+  await act(async () => late({ ...data, title: 'Outdated', send_token: SESSION_ID_2 }));
+  expect(host.read).toHaveBeenCalledTimes(initial + 1);
+  expect(container.textContent).not.toContain('Outdated');
+  expect(one('textarea')).toBeNull();
+  await focus();
+  await act(async () => fresh({ ...data, title: 'Fresh' }));
+  await tick(5000);
+  expect(one('h1').textContent).toBe('Fresh');
+  expect(host.read).toHaveBeenCalledTimes(initial + 1);
+});
+
+it('subscribes even when initially hidden and never revives a disposed observation', async () => {
+  await hide(true);
+  await mount();
+  expect(container.textContent).toContain('Opening chat');
+  await notice();
+  await tick(60_000);
+  expect(host.read).not.toHaveBeenCalled();
+  await hide(false);
+  expect(host.read).toHaveBeenCalledOnce();
+  expect(container.textContent).toContain('Review');
+  await hide(true);
+  await act(async () => root.render(null));
+  await notice();
+  await hide(false);
+  await focus();
+  await tick(5000);
+  expect(host.read).toHaveBeenCalledOnce();
+});
+
+it('still rejects a replaced chat or a malformed notice while hidden', async () => {
+  await mount();
+  let late!: (value: ChatWindowSnapshot) => void;
+  host.read.mockReturnValueOnce(new Promise<ChatWindowSnapshot>(resolve => { late = resolve; }));
+  await focus();
+  await hide(true);
+  await act(async () => late({ ...data, created_at: NOW + 1 }));
+  expect(container.textContent).toContain('Chat unavailable');
+  await hide(false);
+  await retry();
+  await hide(true);
+  await notice('invalid');
+  expect(container.textContent).not.toContain('Review');
+  await hide(false);
+  await tick(4000);
+  expect(host.read).toHaveBeenCalledOnce();
 });
 
 it('drops the transcript and private host details on failure, pins identity across retries and ignores the old channel', async () => {

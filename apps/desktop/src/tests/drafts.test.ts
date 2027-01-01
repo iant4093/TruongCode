@@ -20,7 +20,11 @@ import {
   parseDrafts,
   parsePromptHistory,
   recordPrompt,
+  removeSavedDrafts,
+  replaceSavedDraft,
+  retireLegacyDraft,
   saveDrafts,
+  saveNamedDraft,
   savePromptHistory,
   setDraftEntry,
   type ComposerStorage,
@@ -51,6 +55,93 @@ describe('draft storage keys', () => {
     expect(draftForSessionId({ new: 'new draft', 'session:a': 'a draft' }, null)).toBe('new draft');
     expect(draftForSessionId({ new: 'new draft', 'session:a': 'a draft' }, 'a')).toBe('a draft');
     expect(draftForSessionId({ new: 'new draft' }, 'a')).toBe('');
+  });
+});
+
+describe('named draft writes across windows', () => {
+  const owner = 'session:one';
+  const peer = 'session:two';
+  const local = { [owner]: 'Original', [peer]: 'Cached' };
+
+  function changing(at: number, next: Record<string, string>) {
+    const storage = memoryStorage();
+    saveDrafts(local, storage);
+    let reads = 0;
+    let writes = 0;
+    return {
+      getItem(key: string) {
+        if (++reads === at) saveDrafts(next, storage);
+        return storage.getItem(key);
+      },
+      setItem(key: string, value: string) {
+        writes++;
+        storage.setItem(key, value);
+      },
+      writes: () => writes,
+    };
+  }
+
+  it('rechecks before ordinary writes and permanent deletes, leaving unrelated and pending data intact', () => {
+    const changed = { [owner]: 'Original', [peer]: 'Revised', new: 'Legacy' };
+    const edit = changing(2, changed);
+    expect(saveNamedDraft('one', 'Original', 'Typed', local, edit)).toBe(true);
+    expect(loadDrafts(edit)).toEqual({ ...changed, [owner]: 'Typed' });
+    expect(edit.writes()).toBe(1);
+    const deletion = changing(2, changed);
+    expect(removeSavedDrafts(new Set(['one', '', 'new']), deletion)).toBe(true);
+    expect(loadDrafts(deletion)).toEqual({ [peer]: 'Revised', new: 'Legacy' });
+    expect(deletion.writes()).toBe(1);
+    const admission = changing(2, changed);
+    expect(replaceSavedDraft('one', 'Original', 'Reviewed', admission)).toBeNull();
+    expect(admission.writes()).toBe(0);
+  });
+
+  it('refuses changed or missing active entries, late readback mismatches and changed legacy text', () => {
+    for (const at of [1, 2, 3]) for (const update of ['', 'Another editor']) {
+      const changed: Record<string, string> = update ? { [owner]: update, [peer]: 'Edited' } : { [peer]: 'Edited' };
+      const edit = changing(at, changed);
+      expect(saveNamedDraft('one', 'Original', 'Typed', local, edit)).toBe(false);
+      expect(loadDrafts(edit)).toEqual(changed);
+      expect(edit.writes()).toBe(at === 3 ? 1 : 0);
+    }
+    const storage = memoryStorage();
+    saveDrafts({ [owner]: 'Revised', new: 'Newer' }, storage);
+    expect(retireLegacyDraft('Legacy', storage)).toBe(false);
+    expect(loadDrafts(storage).new).toBe('Newer');
+    expect(retireLegacyDraft('Newer', storage)).toBe(true);
+    expect(loadDrafts(storage)).toEqual({ [owner]: 'Revised' });
+  });
+
+  it('prunes only an already known oldest chat and never the legacy bucket', () => {
+    const full = Object.fromEntries(Array.from({ length: MAX_DRAFT_ENTRIES }, (_, i) => ['session:' + i, 'Saved ' + i]));
+    const storage = memoryStorage();
+    saveDrafts(full, storage);
+    expect(saveNamedDraft('one', '', 'Typed', {}, storage)).toBe(false);
+    expect(saveNamedDraft('one', '', 'Typed', { ...full, 'session:0': 'Old' }, storage)).toBe(false);
+    expect(loadDrafts(storage)).toEqual(full);
+    expect(saveNamedDraft('one', '', 'Typed', full, storage)).toBe(true);
+    expect(loadDrafts(storage)).toEqual({ ...clearDraftEntry(full, 'session:0'), [owner]: 'Typed' });
+    const legacy = { new: 'Pending', ...clearDraftEntry(full, 'session:0') };
+    saveDrafts(legacy, storage);
+    expect(saveNamedDraft('one', '', 'Typed', legacy, storage)).toBe(false);
+    expect(loadDrafts(storage)).toEqual(legacy);
+  });
+
+  it('rejects invalid editors, private input, malformed stores and unavailable storage', () => {
+    const storage = memoryStorage();
+    for (const id of ['', ' one', 'one ']) expect(saveNamedDraft(id, '', 'Typed', {}, storage)).toBe(false);
+    for (const text of ['/btw question', '/secret variable', '/connect', '/goal test', 'x'.repeat(MAX_DRAFT_LENGTH + 1)]) {
+      expect(saveNamedDraft('one', '', text, {}, storage)).toBe(false);
+    }
+    expect(storage.data.size).toBe(0);
+    for (const raw of ['{', '{}', '{"version":1,"drafts":{"new":123}}']) {
+      storage.setItem(DRAFTS_STORAGE_KEY, raw);
+      expect(saveNamedDraft('one', '', 'Typed', {}, storage)).toBe(false);
+      expect(removeSavedDrafts(new Set(['two']), storage)).toBe(false);
+      expect(storage.getItem(DRAFTS_STORAGE_KEY)).toBe(raw);
+    }
+    expect(saveNamedDraft('one', '', 'Typed', {}, null)).toBe(false);
+    expect(saveNamedDraft('one', '', 'Typed', {}, { getItem: () => null, setItem: () => { throw new Error(); } })).toBe(false);
   });
 });
 

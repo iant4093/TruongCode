@@ -179,3 +179,32 @@ fn new_sorted_mcp_functions_do_not_reorder_the_existing_grammar_and_helpers() {
     assert_eq!(last["input"][6]["tools"][0]["name"], "mcp_az");
     assert_eq!(last, step(&provider, &req));
 }
+
+#[test]
+fn a_separate_tool_free_title_keeps_the_primary_response_prefix() {
+    let provider = client("openai", URL);
+    let mut req = request(MODEL);
+    let first = step(&provider, &req);
+    advance(&mut req, &["glob"]);
+    let previous = step(&provider, &req);
+
+    let mut title = req.clone();
+    title.system_prompt = "give this conversation a title".into();
+    title.tools.clear();
+    title.messages.truncate(1);
+    let (url, _, mut body) = provider.prepare(&title, false).unwrap();
+    let original = body.clone();
+    assert!(provider
+        .stage_tool_additions(&url, &title, &mut body)
+        .is_none());
+    assert_eq!(body, original);
+    assert!(body
+        .get("tools")
+        .is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty)));
+
+    advance(&mut req, &["grep"]);
+    let next = step(&provider, &req);
+    assert_eq!(next["tools"], first["tools"]);
+    assert_eq!(next["input"][3], previous["input"][3]);
+    assert_eq!(next["input"][6]["tools"][0]["name"], "grep");
+}

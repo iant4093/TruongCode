@@ -562,3 +562,118 @@ it('stops from the workbench, clears on a project switch and never revives data 
   expect(button('Start recording')).toBeDefined();
   expect(slider()).toBeNull();
 });
+
+async function localReplay(history: DiagnosticHistory, desktop = true) {
+  vi.stubGlobal('__TAURI_INTERNALS__', {});
+  const capture = desktop ? initial : { ...initial, runtime: 'preview' as const };
+  const onRecord = (resume: boolean) => resume ? history.resume(() => capture) : history.start(() => capture);
+  await act(async () => root.render(createElement(StrictMode, null, createElement(DiagnosticsDialog, {
+    action: 'inspect', replay: true, capture, recording: { history, onRecord }, onRefresh: () => capture, onClose: vi.fn(),
+  }))));
+}
+
+function openedReplay() {
+  return { format: 'truongcode.replay.v1', frames: [
+    { offsetMs: 0, capture: { ...initial, version: '8.8.8' } },
+    { offsetMs: 500, capture: { ...initial, agents: 9, version: '8.8.8' } },
+  ] };
+}
+
+it('exports only stopped status frames and plays a read-only file without replacing the local recording', async () => {
+  const history = new DiagnosticHistory();
+  await localReplay(history);
+  expect(button('Save replay…')).toBeUndefined();
+  expect(host.invoke).not.toHaveBeenCalled();
+  await click('Start recording');
+  await tick(250);
+  act(() => history.observeRetry(429));
+  expect(button('Open replay…')).toBeUndefined();
+  await click('Pause recording');
+  expect(button('Open replay…')).toBeUndefined();
+  expect(button('Save replay…')).toBeUndefined();
+  await click('Stop recording');
+  expect(dialog().textContent).toContain('Saves 2 snapshots');
+  expect(dialog().textContent).toContain('Retry notices stay in memory');
+  const source = history.snapshot();
+  expect(source.retries?.notices.length).toBe(1);
+  host.invoke.mockResolvedValueOnce(true);
+  await click('Save replay…');
+  expect(host.invoke.mock.calls).toEqual([['save_diagnostics_replay', {
+    replay: JSON.stringify({ format: 'truongcode.replay.v1', frames: source.frames }),
+  }]]);
+  expect(dialog().textContent).toContain('Replay saved.');
+  expect(document.activeElement).toBe(button('Save replay…'));
+  host.invoke.mockResolvedValueOnce(openedReplay());
+  await click('Open replay…');
+  expect(host.invoke.mock.calls[1]).toEqual(['open_diagnostics_replay']);
+  expect(dialog().textContent).toContain('Saved replay');
+  expect(dialog().textContent).toContain('8.8.8');
+  expect(dialog().textContent).not.toContain('Provider retries');
+  for (const action of ['Save replay…', 'Clear recording', 'Start recording', 'Open replay…']) {
+    expect(button(action)).toBeUndefined();
+  }
+  expect(document.activeElement).toBe(slider());
+  await key(slider(), 'Home');
+  await key(slider(), ' ');
+  await tick(499);
+  expect(slider().value).toBe('0');
+  await tick(1);
+  expect(slider().value).toBe('1');
+  await click('Close file');
+  expect(history.snapshot()).toBe(source);
+  expect(document.activeElement).toBe(button('Open replay…'));
+  expect(dialog().textContent).not.toContain('8.8.8');
+  expect(button('Clear recording')).toBeDefined();
+  expect(host.copy).not.toHaveBeenCalled();
+});
+
+it('drops late files after a batched start and clear, a view change or a history replacement', async () => {
+  const history = new DiagnosticHistory();
+  await localReplay(history);
+  for (const action of ['clear', 'switch', 'owner']) {
+    let finish!: (value: unknown) => void;
+    host.invoke.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    await click('Open replay…');
+    expect(button('Start recording').disabled).toBe(true);
+    expect(button('Open replay…').disabled).toBe(true);
+    if (action === 'clear') act(() => { history.start(() => initial); history.clear(); });
+    if (action === 'switch') {
+      await click('Snapshot');
+      await click('Replay');
+    }
+    if (action === 'owner') await localReplay(new DiagnosticHistory());
+    await act(async () => finish(openedReplay()));
+    expect(button('Start recording').disabled).toBe(false);
+    expect(button('Close file')).toBeUndefined();
+    expect(dialog().textContent).not.toContain('8.8.8');
+  }
+  expect(host.invoke).toHaveBeenCalledTimes(3);
+});
+
+it('keeps cancellations, invalid input and save failures local and never prints native details', async () => {
+  const history = new DiagnosticHistory();
+  await localReplay(history);
+  host.invoke.mockResolvedValueOnce(null);
+  await click('Open replay…');
+  expect(dialog().querySelector('[role=alert]')).toBeNull();
+  host.invoke.mockResolvedValueOnce({ ...openedReplay(), path: 'PRIVATE' });
+  await click('Open replay…');
+  expect(dialog().querySelector('[role=alert]')?.textContent).toContain('.tcreplay');
+  expect(dialog().textContent).not.toContain('PRIVATE');
+  expect(history.snapshot().status).toBe('empty');
+  await click('Start recording');
+  await click('Stop recording');
+  const snapshot = history.snapshot();
+  host.invoke.mockResolvedValueOnce(false);
+  await click('Save replay…');
+  expect(dialog().textContent).not.toContain('Replay saved.');
+  host.invoke.mockRejectedValueOnce(new Error('PRIVATE'));
+  await click('Save replay…');
+  expect(dialog().querySelector('[role=alert]')?.textContent).toContain('Existing files are kept.');
+  expect(dialog().textContent).not.toContain('PRIVATE');
+  expect(history.snapshot()).toBe(snapshot);
+  await localReplay(history, false);
+  expect(button('Save replay…')).toBeUndefined();
+  expect(button('Open replay…')).toBeUndefined();
+  expect(host.copy).not.toHaveBeenCalled();
+});

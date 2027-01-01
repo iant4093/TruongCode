@@ -1,11 +1,13 @@
 import { useLayoutEffect, useRef, type RefObject } from 'react';
-import { Copy, TextSelect } from 'lucide-react';
+import { Copy, Quote, TextSelect } from 'lucide-react';
 import type { WorkspaceFileContent } from '../contract';
 import { getContextMenuRequest, hideContextMenu, showContextMenu } from '../components/ContextMenu';
 import { copyToClipboard } from './clipboard';
 import { pointFromElement } from './fieldEdit';
 import { previewKindByExtension } from './fileKind';
 import { completeFileText } from './filePathCopy';
+import { clusterAt, graphemes } from './grapheme';
+import { MAX_FILE_CONTEXT_CHARS } from './messageQuotes';
 import { sourceRow } from './sourceRanges';
 import { emitToast } from './toastBus';
 import { watchVisibility, windowVisible } from './visibility';
@@ -61,12 +63,37 @@ function selectedText(lines: readonly string[], { first, last }: Span) {
     lines[last.line - 1].slice(0, last.offset)].join('\n');
 }
 
+function exactSourceQuote(code: HTMLElement, lines: readonly string[], span: Span, text: string) {
+  const selection = code.ownerDocument.getSelection();
+  if (!selection || !text.trim() || text.length > MAX_FILE_CONTEXT_CHARS * 2 ||
+      Array.from(text).length > MAX_FILE_CONTEXT_CHARS) return;
+  const { anchorNode, anchorOffset, focusNode, focusOffset } = selection;
+  if (!anchorNode || !focusNode) return;
+  const { first, last } = span;
+  for (const { line, offset } of [first, last]) {
+    const row = lines[line - 1];
+    if (offset && offset !== row.length &&
+        (graphemes ? clusterAt(graphemes.segment(row), row, offset)?.index !== offset : /[^\x00-\x7f]/.test(row))) return;
+  }
+  return {
+    text, first: first.line, last: last.offset === 0 && last.line > first.line ? last.line - 1 : last.line,
+    current: () => selection.anchorNode === anchorNode && selection.anchorOffset === anchorOffset &&
+      selection.focusNode === focusNode && selection.focusOffset === focusOffset &&
+      [anchorNode, focusNode].every(node => {
+        const el = node instanceof Element ? node : node.parentElement;
+        return el && code.contains(el) && !el.closest('[hidden], [inert], [aria-hidden="true"]') &&
+          el.checkVisibility?.({ checkVisibilityCSS: true }) !== false;
+      }),
+  };
+}
+
 interface SelectionOptions {
   root: RefObject<HTMLDivElement | null>;
   file: WorkspaceFileContent;
   lines: readonly string[];
   blocked: boolean;
   current: () => boolean;
+  quote?: (first: number, last: number, text: string) => void;
   gutter: (row: HTMLElement) => string | null;
 }
 
@@ -148,6 +175,11 @@ export function useSourceSelection(options: SelectionOptions) {
       const gutter = () => document.getSelection()?.isCollapsed ? latest.current.gutter(target) : null;
       const exact = all?.() && selection?.full && completeFileText(file, previewKindByExtension(file));
       const value = selection ? exact || selectedText(lines, selection) : gutter();
+      const quote = latest.current.quote;
+      // Full Copy may include the file's final newline. A quotation
+      // always stops at the displayed cursor.
+      const passage = selection && quote && !truncated && value
+        ? exactSourceQuote(code, lines, selection, exact ? selectedText(lines, selection) : value) : undefined;
       const sameSelection = () => {
         if (!selection) return gutter() === value;
         const now = sourceTextSelection(code, lines);
@@ -172,22 +204,30 @@ export function useSourceSelection(options: SelectionOptions) {
         active() && displayedSource(code, lines);
       const current = (area?: HTMLTextAreaElement) => active() && document.activeElement === (area ?? anchor) &&
         displayedSource(code, lines) && (!!area || !!sameSelection());
-      const prepareCopy = () => {
+      const prepareSelection = () => {
         if (!value || !dispatch() || !sameSelection()) return;
         focus();
         return current() ? value : undefined;
       };
       const id = menu = showContextMenu({
         ...point, anchor, label: 'Source actions', menuId: 'source-selection-menu', testId: 'source-selection',
-        textActions: { selectAll: 'source-select-all', copy: 'source-copy', nativeCopy: prepareCopy },
-        width: 190, estimatedHeight: 88, restoreFocus: focus, focusItem,
+        textActions: { selectAll: 'source-select-all', copy: 'source-copy', nativeCopy: prepareSelection },
+        width: passage ? 220 : 190, estimatedHeight: passage ? 124 : 88, restoreFocus: focus, focusItem,
         sections: [{ id: 'source', items: [
           { id: 'source-copy', label: 'Copy', icon: Copy, enabled: !!value, onSelect: async () => {
-            const text = prepareCopy();
+            const text = prepareSelection();
             if (!text) return;
             const ok = await copyToClipboard(text, current, anchor, { exact: true });
             if (!ok && current()) emitToast('error', 'Could not copy the selected text.');
           } },
+          ...(quote && passage?.current() ? [{
+            id: 'source-quote-selection', label: 'Quote selected text', icon: Quote, enabled: true,
+            onSelect: () => {
+              if (passage.current() && prepareSelection() && passage.current() && latest.current.quote) {
+                quote(passage.first, passage.last, passage.text);
+              }
+            },
+          }] : []),
           { id: 'source-select-all', label: 'Select all', icon: TextSelect, enabled: !!content,
             description: 'Select all displayed source text', onSelect: () => {
               if (!dispatch()) return;

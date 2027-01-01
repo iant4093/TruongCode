@@ -594,7 +594,7 @@ import {
   type QuoteCommentAction,
   type QuoteDraft,
 } from './lib/messageQuotes';
-import { clearTranscriptSelection } from './lib/messageQuotesDom';
+import { captureReviewPaletteSelection, captureTranscriptPaletteSelection, clearTranscriptSelection } from './lib/messageQuotesDom';
 import {
   countDiagnostics,
   currentPermission,
@@ -864,13 +864,15 @@ import {
   loadDrafts,
   loadPromptHistory,
   recordPrompt,
+  removeSavedDrafts,
   replaceSavedDraft,
-  saveDrafts,
+  retireLegacyDraft,
   savePromptHistory,
   setDraftEntry,
   type DraftMap,
   type HistoryDirection,
 } from './lib/drafts';
+import { DraftWrites, type DraftStorage } from './lib/draftSync';
 import {
   buildInboxModel,
   cycleUnseenId,
@@ -2890,7 +2892,16 @@ export function App() {
   const pendingDraft = useRef<DraftDelivery | undefined>(undefined);
   const unsavedBook = useRef<DraftBook | undefined>(undefined);
   const [draftStorageFailed, setDraftStorageFailed] = useState(false);
-  useEffect(() => { migrateWorkspaceDrafts(draftBookRef.current); }, []);
+  const [draftWrites] = useState(() => new DraftWrites());
+  useEffect(() => {
+    migrateWorkspaceDrafts(draftBookRef.current, undefined, text => {
+      draftWrites.run(storage => retireLegacyDraft(text, storage), result => {
+        if ((!result.ok || !result.value) && queueClient.current.mounted) {
+          pushToast('warning', 'A previous draft may still be saved on this device. Review it before sending.');
+        }
+      });
+    });
+  }, [draftWrites]);
 
   function commitDraftBook(next: DraftBook, saved: boolean) {
     if (next === draftBookRef.current) return;
@@ -3438,6 +3449,9 @@ export function App() {
       }
       lastSessionKeyRef.current = null;
       promptFolds.reconcile(next.board);
+      if (next.phase === 'ready' && next.view === 'workbench' && !next.setupReconfigure &&
+          next.preferences.rememberTranscriptPosition && next.board.turns.length >= MIN_STAGED_TURNS &&
+          isWindowsPlatform()) transcriptPlaces.prepareMount(next.board);
     } else {
       // A jump to the last prompt or Send may leave a prompt announcement
       // active. The end pin still takes precedence over a saved position.
@@ -4174,6 +4188,23 @@ export function App() {
     promptHistoryRef.current = loadPromptHistory();
   }
 
+  function saveLocalDraft(id: string, value: string, before: DraftMap, newlyCreated = false) {
+    draftWrites.edit(id, value, before, newlyCreated, () => {
+      if (queueClient.current.mounted) {
+        pushToast('warning', 'The saved chat draft changed or could not be updated. Check your text before closing this window.');
+      }
+    });
+  }
+
+  // A successful guarded move or recovery proves this chat's text only.
+  // Do not also install other windows' drafts over our local editors.
+  function acceptNamedDraft(id: string, text: string) {
+    const current = draftsRef.current;
+    const next = setDraftEntry(withoutPending(current), draftStorageKey(id), text);
+    draftsRef.current = projectPending(next, current.new);
+    draftWrites.forget(id);
+  }
+
   /** Save/clear the draft for one session (`null` = the new-thread bucket). */
   function persistDraftForSession(sessionId: string | null, value: string): void {
     if (value.length > MAX_DRAFT_LENGTH || isPrivateCommand(value)) return;
@@ -4189,7 +4220,7 @@ export function App() {
       composerScroll.forget(ref.current.board.workspacePath, sessionId);
       composerUndo.retain((owner, text) => draftForSessionId(next, owner.chat) === text);
       draftsRef.current = projectPending(next, current.new);
-      saveDrafts(next);
+      saveLocalDraft(sessionId, value, named);
     }
     setDraftsRevision((revision) => revision + 1);
   }
@@ -4365,8 +4396,11 @@ export function App() {
     if (movedDraft !== draftsRef.current) {
       composerScroll.forget(current.board.workspacePath, sessionId);
       composerUndo.forget(sessionId);
+      const before = withoutPending(draftsRef.current);
       draftsRef.current = movedDraft;
-      saveDrafts(withoutPending(movedDraft));
+      if (draftToKeep && movedDraft[toDraftKey] === draftToKeep) {
+        saveLocalDraft(sessionId, draftToKeep, before, true);
+      }
       setDraftsRevision((revision) => revision + 1);
     }
     const previous = queuesRef.current;
@@ -5759,6 +5793,19 @@ export function App() {
       !now.secretRequests.pending.length && !now.questions.pending.length;
   }
 
+  async function waitForDraft(start: AppState) {
+    const ticket = focusReturnTicket.current;
+    await draftWrites.pending;
+    if (!queueClient.current.mounted || ticket !== focusReturnTicket.current || !validSubmission(start) ||
+        start.preferences.activeTabId !== ref.current.preferences.activeTabId ||
+        start.selectionRevision !== ref.current.selectionRevision || streamDocumentHidden()) return false;
+    if (start.board.activeSessionId && draftWrites.unsavedFor(start.board.activeSessionId)) {
+      pushToast('warning', 'Could not verify the saved draft. Nothing was sent or queued. Review your text before trying again.');
+      return false;
+    }
+    return true;
+  }
+
   /**
    * Queue the composer draft as a follow-up (busy Enter, Alt+Enter, or the
    * Queue button). The draft is cleared only after a successful enqueue and
@@ -5815,6 +5862,7 @@ export function App() {
       return true;
     };
     if (noSpace() || !reviewedSourceQuotes(cur)) return;
+    if (sessionId && draftWrites.pending && !await waitForDraft(cur)) return;
     // T57: queue the expanded MCP prompt text (arguments validated first); on
     // error the raw command draft, quotes and queue stay untouched.
     const expanded = prepared === undefined ? await expandCommandDraft(cur.draft) : prepared;
@@ -5949,6 +5997,7 @@ export function App() {
     if (!reviewedSourceQuotes(cur)) return;
     // T57: steer carries the expanded MCP prompt text. On a validation
     // or transport error the original command remains in the editor.
+    if (cur.board.activeSessionId && draftWrites.pending && !await waitForDraft(cur)) return;
     const expanded = await expandCommandDraft(cur.draft);
     if (!validSubmission(cur) || !reviewedSourceQuotes(ref.current)) return;
     if (cur.preferences.activeTabId !== ref.current.preferences.activeTabId ||
@@ -6028,7 +6077,8 @@ export function App() {
     const now = ref.current;
     const clearing = target && activeSteer(now.board) === target && sameSubmission(cur, now) &&
       now.preferences.activeTabId === cur.preferences.activeTabId;
-    const saved = !target || (clearing && saveSteerDraft(target, cur.draft, ''));
+    const saved = !target || (clearing && await saveSteerDraft(target, cur.draft, '', () =>
+      activeSteer(ref.current.board) === target && sameSubmission(cur, ref.current)));
     if (clearing && !saved) {
       pushToast('warning', 'Steer accepted. The saved draft changed or could not be cleared. Check the chat before resending.');
     }
@@ -6066,18 +6116,37 @@ export function App() {
     }
   }
 
-  function saveSteerDraft({ turn }: ActiveSteer, expected: string, next: string) {
-    return saveMatchingDraft(turn.workspace_path, turn.session_id, expected, next);
+  function saveSteerDraft({ turn }: ActiveSteer, expected: string, next: string, valid: () => boolean) {
+    return saveMatchingDraft(turn.workspace_path, turn.session_id, expected, next, valid);
   }
 
-  function saveMatchingDraft(workspace: string, id: string, expected: string, next: string) {
-    const disk = replaceSavedDraft(id, expected, next);
-    if (!disk) return false;
-    draftsRef.current = projectPending(withoutPending(disk), draftsRef.current.new);
-    composerScroll.forget(workspace, id);
-    composerUndo.forget(id);
-    setDraftsRevision(n => n + 1);
-    return true;
+  function saveMatchingDraft(
+    workspace: string, id: string, expected: string, next: string, valid: (written: boolean) => boolean,
+    accepted?: () => void,
+  ): Promise<boolean> {
+    const start = ref.current;
+    const ticket = focusReturnTicket.current;
+    return new Promise(resolve => {
+      draftWrites.replace(id, expected, next, written => {
+        const now = ref.current;
+        return queueClient.current.mounted && ticket === focusReturnTicket.current &&
+          now.preferences.activeTabId === start.preferences.activeTabId && sameSubmission(start, now) &&
+          now.selectionRevision === start.selectionRevision && now.board.workspacePath === workspace &&
+          now.board.activeSessionId === id && now.draft === expected && draftForSession(id) === expected &&
+          valid(written);
+      }, saved => {
+        if (saved) {
+          acceptNamedDraft(id, next);
+          composerScroll.forget(workspace, id);
+          composerUndo.forget(id);
+          setDraftsRevision(n => n + 1);
+          // Publish any receipt-dependent UI in this same task. A blur or
+          // native hide immediately afterwards must retire its consent.
+          accepted?.();
+        }
+        resolve(saved);
+      });
+    });
   }
 
   function pauseSessionQueue(id: string | null) {
@@ -6280,7 +6349,7 @@ export function App() {
     if (action === 'restore') {
       const draft = entry.restore;
       if (!draft || !canRestoreSteer(ref.current, entry)) return;
-      if (!saveSteerDraft(entry.target, '', draft.draft)) {
+      if (!await saveSteerDraft(entry.target, '', draft.draft, () => current() && canRestoreSteer(ref.current, entry))) {
         pushToast('warning', 'A saved draft changed or could not be written. The steer is still available here.');
         return;
       }
@@ -6472,7 +6541,7 @@ export function App() {
       (!s.draft || !!s.authoredDraft || s.composerRevision === movedDraftRevision.current);
   }
 
-  function returnQueuedDraft(item: QueuedPrompt, owner: QueueTarget, revision: number) {
+  function returnQueuedDraft(item: QueuedPrompt, owner: QueueTarget, revision: number, storage?: DraftStorage) {
     const cur = ref.current;
     const field = composeInput.target.current?.field;
     const session = cur.board.activeSessionId;
@@ -6485,8 +6554,28 @@ export function App() {
         draftForSession(session) !== cur.draft || document.querySelector(
           '.dictation-status, .composer-popup, .prompt-history, [data-queue-lifted], [aria-modal="true"], [role="menu"]',
         )) return;
-    const result = moveToDraft(owner, item, queuesRef.current, cur.draft, draftBookRef.current, draftQueues);
     const key = queueStorageKey(session);
+    if (owner.kind === 'chat' && !storage) {
+      const queue = queuesRef.current;
+      const ticket = focusReturnTicket.current;
+      // Keep the reservation, draft save, exact read-back and potential
+      // queue rollback in one synchronous transaction after acquisition.
+      draftWrites.run(driver => {
+        const now = ref.current;
+        if (ticket === focusReturnTicket.current && sameSubmission(cur, now) && queuesRef.current === queue &&
+            cur.preferences.activeTabId === now.preferences.activeTabId && cur.selectionRevision === now.selectionRevision &&
+            field === composeInput.target.current?.field) {
+          returnQueuedDraft(item, owner, revision, driver);
+        }
+      }, outcome => {
+        if (!outcome.ok && queueClient.current.mounted) {
+          heldQueuesRef.current.add(key);
+          pushToast('warning', 'Could not verify the saved draft and queue. Check both before sending.');
+        }
+      });
+      return;
+    }
+    const result = moveToDraft(owner, item, queuesRef.current, cur.draft, draftBookRef.current, draftQueues, storage);
     if (typeof result === 'string') {
       if (result === 'review') heldQueuesRef.current.add(key);
       pushToast('warning', result === 'too-long' ? 'The combined draft is too long. Shorten it first.' :
@@ -6498,8 +6587,10 @@ export function App() {
       commitDraftBook(result.book, true);
       draftsRef.current = projectPending(draftsRef.current, result.text);
     } else {
-      draftsRef.current = projectPending(withoutPending(result.drafts), draftsRef.current.new);
-      if (session) composerUndo.forget(session);
+      if (session) {
+        acceptNamedDraft(session, result.text);
+        composerUndo.forget(session);
+      }
     }
     composerScroll.forget(owner.workspace, session);
     setDraftsRevision(n => n + 1);
@@ -7358,6 +7449,10 @@ export function App() {
   const movedChats = useRef(new Set<string>());
   /** Element focused before the command palette opened (restored on dismiss). */
   const paletteReturnFocusRef = useRef<HTMLElement | null>(null);
+  const paletteSelectionRef = useRef<(() => void) | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (state.paletteOpen) return () => { paletteSelectionRef.current = undefined; };
+  }, [state.paletteOpen, state.composerOwner, state.preferences.activeTabId, state.view]);
   const workspaceReturnFocusRef = useRef<HTMLElement | null>(null);
   async function refreshHomeOverview(force: boolean | 'startup' = false): Promise<void> {
     if (ref.current.phase !== 'ready') return;
@@ -10987,19 +11082,25 @@ export function App() {
       original.quotes = cards;
     }
     const files = heldFiles(s);
-    if (!files || !visibleForHold(id) || draftForSession(id) !== s.draft ||
-        !saveMatchingDraft(s.board.workspacePath, id, s.draft, '')) {
+    const eligible = () => {
+      const now = ref.current;
+      return heldRevision.current === heldVersion && !!currentHoldEditor(now) && offerAttachmentHold(now) &&
+        now.rejected === s.rejected && now.board.streamingTurnId === s.board.streamingTurnId &&
+        visibleForHold(id) && (!s.quotes.length || sameQuoteSources(s.quotes, s.board, now.board)) &&
+        (!queue || (offerFileQueue(now) === queue && canAppendSavedQueue(withoutPending(queuesRef.current))));
+    };
+    if (!files || !eligible() || !await saveMatchingDraft(s.board.workspacePath, id, s.draft, '', eligible, () => {
+      const held: UnsentMessage = Object.freeze({
+        ...original, pendingAttachments: files, heldForReview: true, sequence: ++rejectionSequence.current,
+      });
+      update(cur => {
+        const next = { ...cur, rejected: [held, ...cur.rejected], draft: '', pendingAttachments: [], quotes: [],
+          historyDraft: '', focusSignal: cur.focusSignal + 1 };
+        return queue ? { ...next, queuedFiles: queueFiles(next, held, queue) } : next;
+      });
+    })) {
       pushToast('warning', 'Could not hold this message. Your draft and attachments are unchanged.');
-      return;
     }
-    const held: UnsentMessage = Object.freeze({
-      ...original, pendingAttachments: files, heldForReview: true, sequence: ++rejectionSequence.current,
-    });
-    update(cur => {
-      const next = { ...cur, rejected: [held, ...cur.rejected], draft: '', pendingAttachments: [], quotes: [],
-        historyDraft: '', focusSignal: cur.focusSignal + 1 };
-      return queue ? { ...next, queuedFiles: queueFiles(next, held, queue) } : next;
-    });
   }
 
   function heldEditorAvailable(s: AppState) {
@@ -11122,12 +11223,24 @@ export function App() {
         }
         content = { ...failed, draft, pendingAttachments };
       }
-      if (!visibleForHold(id) || draftForSession(id) !== now.draft ||
-          !saveMatchingDraft(now.board.workspacePath, id, now.draft, content.draft)) {
-        pushToast('warning', 'Could not restore over the saved draft. Your message is still held.');
-        return false;
-      }
-      update(s => restoreDraft(s, failed, content));
+      const eligible = () => {
+        const s = ref.current;
+        return heldRevision.current === heldVersion && s.rejected === cur.rejected && !heldEdits.current(failed) &&
+          (!origin || (origin.isConnected && !origin.disabled)) && !currentParkedFiles(s) &&
+          !!currentHoldEditor(s) && ownsHeldFollowUp(s, failed) && s.queuedFiles?.held !== failed &&
+          snapshotAllowed(s) && !queueControlsLocked(s) && s.historyCursor === null &&
+          !runningSessionIdsOf(s.board).includes(id) && visibleForHold(id) &&
+          (!failed.quotes.length || sameQuoteSources(failed.quotes, cur.board, s.board)) &&
+          (append ? !pendingDraft.current && heldAppendText(s, failed) === content.draft &&
+            !document.querySelector('.dictation-status, .composer-popup, .prompt-history, [data-queue-lifted], [aria-modal="true"], [role="menu"]')
+            : canRestoreDraft(s, failed));
+      };
+      void saveMatchingDraft(now.board.workspacePath, id, now.draft, content.draft, eligible,
+        () => update(s => restoreDraft(s, failed, content))).then(saved => {
+        if (!saved && queueClient.current.mounted) {
+          pushToast('warning', 'Could not restore over the saved draft. Your message is still held.');
+        }
+      });
       return true;
     };
     if (!failed.quotes.length) return apply(cur);
@@ -11290,6 +11403,10 @@ export function App() {
     // sends — and therefore cannot upload the same image twice.
     if (sendInFlightRef.current) return;
     sendInFlightRef.current = true;
+    if (cur.board.activeSessionId && draftWrites.pending && !await waitForDraft(cur)) {
+      sendInFlightRef.current = false;
+      return;
+    }
     const restored = cur.quotes.filter(isHeldQuote);
     const ticket = focusReturnTicket.current;
     const review = heldRevision.current;
@@ -12219,6 +12336,24 @@ export function App() {
       if (ref.current.pendingSessionId === sessionId) update((s) => ({ ...s, pendingSessionId: null }));
       return true;
     };
+    // Parking verifies the saved text synchronously. A fast local switch
+    // must not outrun the save and silently drop the staged files or quotes.
+    const origin = cur.board.activeSessionId;
+    if (origin && (cur.pendingAttachments.length || cur.quotes.length) &&
+        (draftWrites.pending || draftWrites.unsavedFor(origin))) {
+      // Setting pendingSessionId itself advances the editor revision.
+      const pending = ref.current;
+      if (draftWrites.pending) await draftWrites.pending;
+      const now = ref.current;
+      if (!queueClient.current.mounted || now.pendingSessionId !== sessionId || releaseStaleLink()) return;
+      const text = cur.historyCursor === null ? cur.draft : cur.historyDraft;
+      if (!sameSubmission(pending, now) || draftWrites.unsavedFor(origin) || draftForSession(origin) !== text ||
+          !replaceSavedDraft(origin, text, text)) {
+        update(s => ({ ...s, pendingSessionId: null }));
+        pushToast('warning', 'Could not verify this draft. Review its files and quotes before switching chats.');
+        return;
+      }
+    }
     const beforeAdmission = handoffRevision.current;
     try {
       let detail = fork
@@ -13127,7 +13262,8 @@ export function App() {
     if (cur.retainedSubmission || (active && cur.unverifiedDraft?.sessionId === active)) {
       return 'Wait for this chat to be verified before forking.';
     }
-    if (verifyDraft && active && draftForSession(active) !== draftForSessionId(loadDrafts(), active)) {
+    if (verifyDraft && active && !draftWrites.pending &&
+        (draftWrites.unsavedFor(active) || draftForSession(active) !== draftForSessionId(loadDrafts(), active))) {
       return 'Could not verify the saved draft. Check your text before forking.';
     }
     return historySwitchBlocked(cur) ?? (cur.historyCursor !== null || cur.historyDraft || cur.fast ||
@@ -13200,6 +13336,9 @@ export function App() {
     ) {
       // Cross-workspace Home/Search row: open its workspace first so
       // fork_session targets the right runtime, then fork that thread.
+      if (cur.board.activeSessionId && draftWrites.pending) {
+        return pushToast('info', 'Wait for this draft to finish saving before switching projects.');
+      }
       if (cur.board.busy || cur.board.cancelling) {
         pushToast('info', 'Turn is running.');
         return;
@@ -13298,10 +13437,24 @@ export function App() {
         now.composerOwner === origin.composerOwner && now.composerRevision === origin.composerRevision &&
         now.preferences.activeTabId === origin.preferences.activeTabId && sameComposerOrigin(origin.board, now.board) &&
         now.board.activeSession?.created_at === origin.board.activeSession?.created_at &&
-        !!ownsSource(now) && (reviewed ? now.board.turns === origin.board.turns && !forkPromptBlocked(unlocked, true)
+        (!now.board.activeSessionId || !draftWrites.pending) && !!ownsSource(now) &&
+        (reviewed ? now.board.turns === origin.board.turns && !forkPromptBlocked(unlocked, true)
           : !forkInputBlocked(unlocked, sessionId, true));
     }
     try {
+      // A local edit may be waiting on another window's storage transaction.
+      // Keep the editor and the chosen row locked until that exact write
+      // settles, then recheck ownership and the saved text before dispatch.
+      if (origin.board.activeSessionId && draftWrites.pending) {
+        await draftWrites.pending;
+        if (!current() || origin.selectionRevision !== ref.current.selectionRevision) {
+          if (reviewed) void discardSessionFork(reviewed.review.ticket).catch(() => {});
+          if (mount === replyMount.current && ref.current.forkRequest === token) {
+            pushToast('warning', 'The chat or draft changed. Check your text before forking.');
+          }
+          return;
+        }
+      }
       let snapshot = reviewed ? await confirmSessionFork(reviewed.review.ticket)
         : messageId !== undefined ? await forkSessionFromMessage(sessionId, messageId) : await forkSession(sessionId);
       if (!current()) return;
@@ -13677,7 +13830,12 @@ export function App() {
       const consumed = target.typedCommand && mode && current.composerRevision === target.revision &&
         current.draft === now.draft && turnCommand(current.draft) === mode &&
         current.historyCursor === null && !current.historyDraft && !current.pendingAttachments.length &&
-        !current.quotes.length && saveMatchingDraft(target.workspace, sessionId, current.draft, '');
+        !current.quotes.length && await saveMatchingDraft(target.workspace, sessionId, current.draft, '',
+          () => rewindMounted.current && ref.current.rewindTarget === target && ownsRewind(ref.current, target, true));
+      if (!rewindMounted.current || ref.current.rewindTarget !== target) {
+        if (returned !== ref.current.turnRedo?.preview.ticket) discardRedo(returned);
+        return;
+      }
       const staged = returnPrompt && (!target.typedCommand || consumed) ? redo?.request : undefined;
       update(s => ({
         ...s,
@@ -13928,11 +14086,12 @@ export function App() {
         setDraftsRevision((revision) => revision + 1);
       }
       // Another view can have changed an unrelated draft during the undo window.
-      const disk = loadDrafts();
-      const keep = clearSessionDrafts(disk, removedIds);
-      if (keep !== disk && !saveDrafts(keep)) {
-        pushToast('error', 'The chat was deleted, but its saved draft could not be removed from this device.');
-      }
+      draftWrites.run(storage => removeSavedDrafts(removedIds, storage), result => {
+        for (const id of removedIds) draftWrites.forget(id);
+        if ((!result.ok || !result.value) && queueClient.current.mounted) {
+          pushToast('error', 'The chat was deleted, but its saved draft could not be removed from this device.');
+        }
+      });
       // T23: a deleted tree's queued follow-ups must never linger or send.
       let cleanedQueues = queuesRef.current;
       for (const removedId of removed) {
@@ -15464,6 +15623,9 @@ export function App() {
     const transcriptAvailable = !usageBlocked(cur) && !streamDocumentHidden() && !dockCoversWorkbench(cur.workspaceDock);
     if (transcriptAvailable) transcriptTurns.current?.finish();
     if (ref.current !== cur) return;
+    const reader = paletteReturnFocusRef.current;
+    paletteSelectionRef.current = reader === scrollerRef.current && transcriptAvailable
+      ? captureTranscriptPaletteSelection(reader) : captureReviewPaletteSelection(reader);
     const undo = latestUndoMessage(cur.board);
     const undoAnchor = undo && rewindTarget(cur, undo);
     const keepFiles = !!undoAnchor && !!keepTurnRequest(cur, { ...undoAnchor, mode: 'undo' });
@@ -15503,15 +15665,23 @@ export function App() {
     openPalette('closed', anchor);
   }, []);
 
-  /** Close the palette; restore the remembered focus on dismiss (not on run). */
-  function closePalette(restoreFocus = true) {
+  // Some commands return focus too. Only cancellation can resume reading
+  // a selection that was displaced by the palette's search field.
+  function dismissPalette() {
+    closePalette(true, paletteSelectionRef.current);
+  }
+
+  function closePalette(restoreFocus = true, restoreSelection?: () => void) {
     if (!ref.current.paletteOpen) return;
     const anchor = paletteReturnFocusRef.current;
     paletteReturnFocusRef.current = null;
     update((s) => ({ ...s, paletteOpen: false }));
     if (restoreFocus && anchor) {
       deferShellFocus(anchor, () => {
-        if (anchor.isConnected && !anchor.closest('[inert]')) anchor.focus();
+        if (anchor.isConnected && !anchor.closest('[inert]')) {
+          anchor.focus();
+          if (document.activeElement === anchor) restoreSelection?.();
+        }
       });
     }
   }
@@ -17586,7 +17756,7 @@ export function App() {
     const { workspace, session_id: id } = entry.target.chat;
     // Check the primary editor as it would be after closing just this
     // dialog. The rest of the window stays inert until the write succeeds.
-    const blocked = () => {
+    const blocked = (savedText = '') => {
       const cur = ref.current;
       if (cur.sideQuestion !== entry || cur.preferences.activeTabId !== entry.tab ||
           cur.composerOwner !== entry.generation || cur.composerEditor !== state.composerEditor ||
@@ -17614,7 +17784,7 @@ export function App() {
       }
       // An equal replacement checks the exact on-disk contents without
       // writing. The final save also refuses to evict another chat.
-      const saved = replaceSavedDraft(id, '', '');
+      const saved = replaceSavedDraft(id, savedText, savedText);
       if (!saved || Object.entries(withoutPending(draftsRef.current)).some(([key, text]) => saved[key] !== text) ||
           !canAppendSavedQueue(withoutPending(queuesRef.current))) {
         return 'Check your saved drafts and queued messages before trying again.';
@@ -17622,12 +17792,12 @@ export function App() {
     };
     return blocked() ?? {
       current: () => !blocked(),
-      insert(text) {
-        if (blocked() || !saveMatchingDraft(workspace, id, '', text)) return false;
-        update(s => ({
-          ...s, sideQuestion: null, draft: text, authoredDraft: undefined, focusSignal: s.focusSignal + 1,
-        }));
-        return true;
+      insert(text, reviewed) {
+        if (blocked()) return false;
+        return saveMatchingDraft(workspace, id, '', text, written => reviewed() && !blocked(written ? text : ''),
+          () => update(s => ({
+            ...s, sideQuestion: null, draft: text, authoredDraft: undefined, focusSignal: s.focusSignal + 1,
+          })));
       },
     };
   }
@@ -21385,11 +21555,15 @@ export function App() {
         return;
       }
       const draft = '/' + command.name;
-      if (!saveMatchingDraft(cur.board.workspacePath, id, cur.draft, draft)) {
-        pushToast('info', 'Your saved draft changed. Check it before completing the command.');
-        return;
-      }
-      update(s => ({ ...s, draft, focusSignal: s.focusSignal + 1 }));
+      const current = () => workbenchInputAvailable(ref.current) && ref.current.composerMenu === cur.composerMenu &&
+        field === composeInput.target.current?.field && field.isConnected && !field.disabled && !field.readOnly &&
+        field.value === cur.draft && !field.dataset.composing && !field.closest('[inert]') && !getContextMenuRequest();
+      void saveMatchingDraft(cur.board.workspacePath, id, cur.draft, draft, current,
+        () => update(s => ({ ...s, draft, focusSignal: s.focusSignal + 1 }))).then(saved => {
+        if (!saved && queueClient.current.mounted) {
+          pushToast('info', 'Your saved draft changed. Check it before completing the command.');
+        }
+      });
       return;
     }
     if (command.builtin && command.name === 'goal') {
@@ -21435,6 +21609,14 @@ export function App() {
       if (command.name === 'fork') {
         // The slash menu can be opened by a bare '/' while an earlier
         // draft is parked. Leave that draft alone if the switch is blocked.
+        if (cur.board.activeSessionId && draftWrites.pending) {
+          void waitForDraft(cur).then(saved => {
+            if (saved && !draftWrites.pending && cur.composerMenu === ref.current.composerMenu) {
+              handleComposerCommand(command, words);
+            }
+          });
+          return;
+        }
         const blocked = forkInputBlocked({ ...cur, draft: '', fast: null }, cur.board.activeSessionId, true);
         if (blocked) return pushToast('info', blocked);
       }
@@ -22404,7 +22586,7 @@ export function App() {
       }
       if (event.key === 'Escape' && !mod && !event.altKey && !event.shiftKey) {
         event.preventDefault();
-        closePalette(true);
+        dismissPalette();
       }
       return;
     }
@@ -26823,6 +27005,7 @@ export function App() {
       }
     };
     const onBlur = () => {
+      paletteSelectionRef.current = undefined;
       retireWorktreeDraft();
       retireTranscriptCommands();
       focusReturnTicket.current += 1;
@@ -26837,6 +27020,7 @@ export function App() {
       }
     };
     const onVisibility = () => {
+      paletteSelectionRef.current = undefined;
       const hidden = streamDocumentHidden();
       if (hidden) retireTranscriptCommands();
       if (hidden) retireWorktreeDraft();
@@ -28518,9 +28702,9 @@ export function App() {
                   <div className="view-content transcript-content" ref={scrollContentRef}>
                     <TranscriptTurns key={stageHistory ? state.composerOwner : undefined} ref={transcriptTurns}
                       finding={state.findOpen} following={state.followLatest} scroller={scrollerRef}
-                      stage={stageHistory && turns.length >= MIN_STAGED_TURNS && !readingKeys && !state.preferences.rememberTranscriptPosition &&
+                      stage={stageHistory && turns.length >= MIN_STAGED_TURNS && !readingKeys &&
                         !state.messageNavSession && !state.messageNavAnnouncement && !state.paletteOpen &&
-                        !toolSelected && transcriptPlaces.mayMountTail(board) ? turns : undefined}
+                        !toolSelected && transcriptPlaces.mayMountTail(board, state.preferences.rememberTranscriptPosition) ? turns : undefined}
                     >
                       {turns.map((turn, index) => (
                         <TurnCard
@@ -29818,7 +30002,7 @@ export function App() {
             else handleSelectProject(path);
           }}
           pinnedIds={state.sessionUi.pinned}
-          onDismiss={() => closePalette(true)}
+          onDismiss={dismissPalette}
           onCommand={runPaletteCommand}
           onOpenFile={handlePaletteOpenFile}
           onOpenSession={(sessionId) => {

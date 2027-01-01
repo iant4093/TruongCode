@@ -666,13 +666,16 @@ export function FileSource({
   const start = selection ? Math.min(selection.anchor, selection.focus) : 0;
   const end = selection ? Math.max(selection.anchor, selection.focus) : 0;
   const label = start === end ? String(start) : start + '–' + end;
+  const textSelected = !!selection && !selection.gutterFile;
+  const exactSelection = textSelected && !file.truncated;
   const text = useMemo(() => start ? lines.slice(start - 1, end).join('\n') : '', [lines, start, end]);
   const incomplete = file.truncated && end === lines.length && !file.content.endsWith('\n');
   const problem = !selection ? null
     : incomplete ? 'The last line is incomplete. Select earlier lines.'
     : !text.trim() ? 'Select lines containing text to add to chat.'
     : text.length > MAX_FILE_CONTEXT_CHARS * 2 || Array.from(text).length > MAX_FILE_CONTEXT_CHARS
-      ? 'Select up to 12,000 characters to add to chat.'
+      ? exactSelection ? 'Whole lines exceed the limit. Select up to 12,000 characters and press Shift+F10.'
+        : 'Select up to 12,000 characters to add to chat.'
     : null;
   const interactive = context !== undefined;
   const canAdd = Boolean(interactive && selection && !problem && !suspended && !refreshing && commentsReady?.() !== false);
@@ -696,10 +699,10 @@ export function FileSource({
     return activeRead.current?.id === read && activeRead.current.available();
   }
   const activeSelection = useRef<SourceRange | null>(null);
-  const selectionOwner = useRef<{ read: symbol; current?: () => boolean } | null>(null);
+  const selectionOwner = useRef<{ selection: SourceRange; read: symbol; current?: () => boolean } | null>(null);
   useLayoutEffect(() => {
     // A replacement snapshot can have the same path, text and line numbers.
-    selectionOwner.current = selection ? { read, current: currentSource } : null;
+    selectionOwner.current = selection ? { selection, read, current: currentSource } : null;
   }, [selection]);
   const previousRead = useRef(read);
   useLayoutEffect(() => {
@@ -1041,6 +1044,12 @@ export function FileSource({
     root, file, lines, blocked: !!suspended || editingComment,
     current: () => !composing.current && currentSource?.() === true && commentsReady?.() !== false &&
       context?.comments?.project?.current() !== false,
+    // A short passage may fit even when its surrounding line would exceed
+    // the context limit. Keep the same read and selection ownership checks.
+    quote: context && exactSelection && !refreshing ? (first, last, text) => {
+      if (first !== start || last !== end || !ownsSelection()) return;
+      context.onAdd({ role: 'file', detail: fileQuoteDetail(file.path, first, last), text, turnId: '', messageId: null });
+    } : undefined,
     gutter: target => {
       const row = target.closest<HTMLElement>('.file-viewer-line[data-selected]');
       if (!row || selection?.gutterFile !== file || start < 1 || end > complete ||
@@ -1079,9 +1088,12 @@ export function FileSource({
   }, [interactive, suspended, editingComment, selection, file, start, end, complete, cursor,
     currentSource, commentsReady, context]);
 
+  function ownsSelection() {
+    const owner = selectionOwner.current;
+    return !!owner && owner.selection === selection && currentRead() && owner.read === read && owner.current?.() !== false;
+  }
   function currentSelection() {
-    return !!selection && activeSelection.current === selection && currentRead() &&
-      selectionOwner.current?.read === read && selectionOwner.current.current?.() !== false;
+    return activeSelection.current === selection && ownsSelection();
   }
   function add() {
     if (!canAdd || !context || !currentSelection()) return;
@@ -1144,6 +1156,13 @@ export function FileSource({
     return () => window.removeEventListener('keydown', onKey, true);
   });
 
+  const rangeLabel = (start === end ? 'Line ' : 'Lines ') + label +
+    (textSelected ? (start === end ? ' · whole line' : ' · whole lines') : '');
+  const addTitle = canAdd ? [
+    'Add complete lines to chat.',
+    exactSelection && 'For highlighted text only, use the selection menu (Shift+F10).',
+    context?.commands?.shortcut && 'Find “Add selection to chat” in Commands (' + context.commands.shortcut + ')',
+  ].filter(Boolean).join(' ') : undefined;
   return (
     <>
       {requestedLine !== undefined && requestedLine > complete && (
@@ -1189,11 +1208,10 @@ export function FileSource({
           {context && !editingComment && (
             <>
               <span role="status">
-                {problem ?? reference ?? (selection ? (start === end ? 'Line ' : 'Lines ') + label : 'Select text or Shift-click line numbers')}
+                {problem ?? reference ?? (selection ? rangeLabel : 'Select text or Shift-click line numbers')}
               </span>
               <button key={readRevision} className="button button-quiet" type="button" disabled={!canAdd}
-                title={canAdd && context.commands?.shortcut
-                  ? 'Find “Add selection to chat” in Commands (' + context.commands.shortcut + ')' : undefined}
+                title={addTitle}
                 aria-keyshortcuts={context.ariaShortcut} onClick={() => { if (sourceReady()) add(); }}>
                 Add to chat {context.shortcut && <kbd>{context.shortcut}</kbd>}
               </button>

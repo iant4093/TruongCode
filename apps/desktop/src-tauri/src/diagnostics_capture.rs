@@ -1,7 +1,9 @@
 //! On-demand, offline diagnostic snapshots. Files never supply paths, logs,
-//! labels, nested data, or content to render. Only a new file chosen in a native
-//! dialog can be written. Keep the flat schema in sync with lib/diagnostics.ts.
+//! labels, or content to render. A replay wraps these same flat snapshots
+//! with elapsed milliseconds. Only a new file chosen in a native dialog
+//! can be written. Keep the scalar schema in sync with lib/diagnostics.ts.
 
+pub(crate) mod replay;
 pub(crate) mod support;
 
 use std::fs::{self, Metadata, OpenOptions};
@@ -134,7 +136,7 @@ fn local_file(path: &Path, extension: &str) -> bool {
     true
 }
 
-fn small_file(metadata: &Metadata) -> bool {
+fn small_file(metadata: &Metadata, limit: u64) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -143,11 +145,18 @@ fn small_file(metadata: &Metadata) -> bool {
             return false;
         }
     }
-    metadata.is_file() && metadata.len() <= MAX_BYTES
+    metadata.is_file() && metadata.len() <= limit
 }
 
 fn read_capture(path: &Path) -> Result<DiagnosticCapture, &'static str> {
-    if !valid_path(path) || !small_file(&fs::symlink_metadata(path).map_err(|_| INVALID)?) {
+    let bytes = read_local(path, "tcdiag", MAX_BYTES)?;
+    decode(&bytes)
+}
+
+fn read_local(path: &Path, extension: &str, limit: u64) -> Result<Vec<u8>, &'static str> {
+    if !local_file(path, extension)
+        || !small_file(&fs::symlink_metadata(path).map_err(|_| INVALID)?, limit)
+    {
         return Err(INVALID);
     }
     let mut options = OpenOptions::new();
@@ -164,14 +173,17 @@ fn read_capture(path: &Path) -> Result<DiagnosticCapture, &'static str> {
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = options.open(path).map_err(|_| INVALID)?;
-    if !small_file(&file.metadata().map_err(|_| INVALID)?) {
+    if !small_file(&file.metadata().map_err(|_| INVALID)?, limit) {
         return Err(INVALID);
     }
     let mut data = Vec::new();
-    file.take(MAX_BYTES + 1)
+    file.take(limit + 1)
         .read_to_end(&mut data)
         .map_err(|_| INVALID)?;
-    decode(&data)
+    if data.len() as u64 > limit {
+        return Err(INVALID);
+    }
+    Ok(data)
 }
 
 fn write_capture(path: &Path, data: &DiagnosticCapture) -> Result<(), &'static str> {
@@ -184,7 +196,11 @@ fn write_capture(path: &Path, data: &DiagnosticCapture) -> Result<(), &'static s
 }
 
 fn persist_private(path: &Path, bytes: &[u8]) -> Result<(), &'static str> {
-    if bytes.len() as u64 > MAX_BYTES {
+    persist_bounded(path, bytes, MAX_BYTES)
+}
+
+fn persist_bounded(path: &Path, bytes: &[u8], limit: u64) -> Result<(), &'static str> {
+    if bytes.len() as u64 > limit {
         return Err(SAVE_FAILED);
     }
     let parent = path.parent().ok_or(SAVE_FAILED)?;
@@ -373,6 +389,8 @@ mod tests {
         for command in [
             "save_diagnostics_capture",
             "open_diagnostics_capture",
+            "save_diagnostics_replay",
+            "open_diagnostics_replay",
             "preview_support_log",
         ] {
             assert_eq!(
@@ -380,6 +398,14 @@ mod tests {
                 Err(json!(MAIN_ONLY))
             );
         }
+        assert_eq!(
+            invoke_ipc(
+                &main,
+                "save_diagnostics_replay",
+                json!({"replay":sample().to_string()})
+            ),
+            Err(json!(replay::INVALID_REPLAY))
+        );
         let preview = invoke_ipc(&main, "preview_support_log", args.clone()).unwrap();
         let ticket = json!({"ticket":preview["ticket"]});
         for command in ["save_support_log", "discard_support_log"] {

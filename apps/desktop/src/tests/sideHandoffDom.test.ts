@@ -92,7 +92,11 @@ it('requires reaching the end and a fresh action, then accepts only one check an
   expect(insert).not.toHaveBeenCalled();
   await act(async () => { save.click(); save.click(); });
   expect(native.asideHandoff).toHaveBeenCalledTimes(2);
-  expect(insert).toHaveBeenCalledExactlyOnceWith(text);
+  expect(insert).toHaveBeenCalledExactlyOnceWith(text, expect.any(Function));
+  const reviewed = insert.mock.calls[0][1];
+  expect(reviewed()).toBe(true);
+  await act(async () => { if (document.activeElement instanceof HTMLElement) document.activeElement.blur(); });
+  expect(reviewed()).toBe(false);
 });
 
 it.each(['owner', 'body', 'hidden', 'focus', 'storage', 'hide', 'back', 'error'])(

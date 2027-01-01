@@ -1,5 +1,5 @@
 import { captureFindPosition, restoreFindPosition, type FindPosition } from './findPosition';
-import { TranscriptPlaceStore, type ReadingPosition } from './transcriptPlaceStore';
+import { TranscriptPlaceStore, type ReadingPosition, type ReadingVisit } from './transcriptPlaceStore';
 import { normalizeSessionId } from './sessionMentions';
 import type { TurnView } from './ledger';
 import type { WorkbenchState } from './workbench';
@@ -63,25 +63,39 @@ export class TranscriptPlaces {
   private stop?: () => void;
   private jump?: { scroller: HTMLElement; cancel: () => void };
   private readonly store = new TranscriptPlaceStore();
+  private entering?: { owner: Owner; visit: ReadingVisit | null };
   private pending?: { timer: number; deadline: number; read: ReadView };
 
   prepare(workspace: string) { return this.store.prepare(workspace); }
 
-  // Restoration needs the full list on the very first commit. Restart
-  // bookmarks use the eager path as well, without another storage read.
-  mayMountTail(board: Board) {
+  // Only inspect a new display, after saving the previous reader. Leave
+  // recording closed until that same display actually commits.
+  prepareMount(board: Board) {
     const next = owner(board);
-    return !!next && next.parent === null && !this.saved.has(next.key);
+    if (!next || this.saved.has(next.key) || !primary(board)) return;
+    this.entering = { owner: next, visit: this.store.inspect(board.workspacePath, board.activeSessionId!, next.created) };
+  }
+
+  // During staging, renders must not reopen storage. Before commit consult
+  // the incoming visit. After commit use the same book opened by enter().
+  mayMountTail(board: Board, remember = false) {
+    const next = owner(board);
+    if (!next || next.parent !== null || this.saved.has(next.key)) return false;
+    if (!remember) return true;
+    if (this.entering) return sameOwner(this.entering.owner, next) && !!this.entering.visit &&
+      !this.entering.visit.row && primary(board);
+    return sameOwner(this.displayed, next) && this.store.empty;
   }
 
   // Enabling the setting mid-chat starts recording at this position.
   // It must never move a reader who is already using the chat.
   attach(board: Board) {
-    if (this.store.recording || !sameOwner(this.displayed, owner(board)) || !primary(board)) return;
+    if (this.store.checked || !sameOwner(this.displayed, owner(board)) || !primary(board)) return;
     this.store.open(board.workspacePath, board.activeSessionId!, board.activeSession!.created_at);
   }
 
   disable() {
+    this.entering = undefined;
     this.stopSaving();
     return this.store.disable();
   }
@@ -176,6 +190,7 @@ export class TranscriptPlaces {
     for (const id of ids) {
       const address = key(workspace, id);
       this.saved.delete(address);
+      if (this.entering?.owner.key === address) this.entering = undefined;
       if (this.displayed?.key === address) {
         this.cancel();
         this.stopSaving();
@@ -189,6 +204,7 @@ export class TranscriptPlaces {
    * painted during a fast round trip cannot inherit someone else's place.
    * Return true if the next transcript needs a fresh scroll container. */
   leave(board: Board, scroller: HTMLElement | null, following: boolean): boolean {
+    this.entering = undefined;
     const jumping = this.jump?.scroller === scroller;
     this.stopSaving();
     this.cancel();
@@ -233,14 +249,17 @@ export class TranscriptPlaces {
   /** Consume once, before the new transcript paints. An explicit destination
    * always supersedes a remembered one, including if it later goes missing. */
   enter(board: Board, scroller: HTMLElement | null, explicit: boolean, current: () => Board, remember = false) {
+    const entering = this.entering;
+    this.entering = undefined;
     this.cancel();
     this.stopSaving();
     this.store.close();
     const displayed = owner(board);
     this.displayed = displayed;
     if (!displayed) return false;
+    const visit = sameOwner(entering?.owner, displayed) ? entering?.visit : undefined;
     const stored = remember && primary(board)
-      ? this.store.open(board.workspacePath, board.activeSessionId!, displayed.created) : undefined;
+      ? this.store.open(board.workspacePath, board.activeSessionId!, displayed.created, visit) : undefined;
     const place = this.saved.get(displayed.key) ?? (stored && { ...stored, ...displayed });
     this.saved.delete(displayed.key);
     if (!explicit && scroller && place && sameOwner(displayed, place) &&

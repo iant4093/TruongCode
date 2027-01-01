@@ -97,7 +97,7 @@ impl Selection {
     ) -> Option<Arc<Catalog>> {
         self.set_mode(mode);
         if config.provider.name() != "openai_compat"
-            || !matches!(config.model.input_window(), 1..=32_768)
+            || config.model.input_window() == 0
             || config.tools.iter().any(|t| t.name() == NAME)
         {
             return None;
@@ -143,6 +143,23 @@ impl Selection {
         let reply = (input / 8).min(1024);
         let space = u64::from(budget::input_after_reserve(model, reply));
         let header = budget::ContextEstimate::header(request);
+        let envelopes = (request.tools.len() as u64).saturating_mul(ENVELOPE);
+        let fixed = header
+            .instructions
+            .saturating_add(self.answer_schema)
+            .saturating_add(48);
+        // External schemas can exceed a large input cap before the first
+        // message. Leave the full inventory intact when only the chat is
+        // long. Compaction can shorten history, never the current schemas.
+        if window > 32_768
+            && fixed
+                .saturating_add(header.tool_definitions)
+                .saturating_add(envelopes)
+                <= space
+        {
+            self.names.clear();
+            return None;
+        }
         let prompt = request
             .messages
             .iter()
@@ -158,12 +175,7 @@ impl Selection {
                         total.saturating_add(budget::messages(std::slice::from_ref(m)))
                     })
             });
-        let occupied = header
-            .instructions
-            .saturating_add(self.answer_schema)
-            .saturating_add(prompt)
-            .saturating_add(48);
-        let envelopes = (request.tools.len() as u64).saturating_mul(ENVELOPE);
+        let occupied = fixed.saturating_add(prompt);
         // The budget stays stable from the latest user message through
         // the tool steps that answer it.
         let fits = |definitions| {
@@ -382,7 +394,7 @@ impl Tool for Catalog {
         NAME
     }
     fn definition(&self) -> ToolDefinition {
-        let mut description="Small context. List available tools with {} or query by name. Pass names to prioritize up to five tools for the next step. This never executes them. Only call tools listed in this step.".to_owned();
+        let mut description="Limited space. List available tools with {} or query by name. Pass names to prioritize up to five tools for the next step. This never executes them. Only call tools listed in this step.".to_owned();
         if !self.hint.is_empty() {
             description.push_str(" Other capabilities: ");
             description.push_str(&self.hint);

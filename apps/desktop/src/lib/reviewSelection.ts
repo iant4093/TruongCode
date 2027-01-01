@@ -3,7 +3,7 @@ import { Copy, TextSelect } from 'lucide-react';
 import { getContextMenuRequest, hideContextMenu, showContextMenu } from '../components/ContextMenu';
 import { copyToClipboard } from './clipboard';
 import { pointFromElement } from './fieldEdit';
-import { copyReviewPassage } from './messageQuotesDom';
+import { copyReviewPassage, registerReviewPaletteSelection } from './messageQuotesDom';
 import { reviewTextSelection } from './reviewKeys';
 import { emitToast } from './toastBus';
 import { watchVisibility, windowVisible } from './visibility';
@@ -18,6 +18,17 @@ function sideAt(node: Node | null): Side | undefined {
   const element = node instanceof Element ? node : node?.parentElement;
   const side = element?.closest<HTMLElement>('[data-review-column]')?.dataset.reviewColumn;
   return side === 'old' || side === 'new' ? side : undefined;
+}
+
+function paletteEndpoint(node: Node, body: HTMLElement) {
+  const element = node instanceof Element ? node : node.parentElement;
+  const cell = element?.closest<HTMLElement>(cells);
+  if (!cell || !body.contains(cell)) return;
+  const { reviewOldLine, reviewNewLine, reviewColumn } = cell.dataset;
+  return () => body.contains(cell) && cell.contains(node) &&
+    cell.dataset.reviewOldLine === reviewOldLine && cell.dataset.reviewNewLine === reviewNewLine &&
+    cell.dataset.reviewColumn === reviewColumn && !cell.closest('[data-review-comment-ui], [inert], [hidden]') &&
+    cell.checkVisibility?.({ checkVisibilityCSS: true }) !== false;
 }
 
 /** A range in one mounted diff, separate from the raw Copy patch action.
@@ -79,6 +90,7 @@ export function useReviewSelection(ref: RefObject<HTMLElement | null>, owner: sy
     let pressed = false;
     let column: Side | undefined;
     let all: ReturnType<typeof snapshot>;
+    let generation = 0;
     const owns = (node: EventTarget | null): node is Element =>
       node instanceof Element && pane.contains(node) && !node.closest(excluded);
     const available = () => active && ready && !!body && pane.isConnected && ref.current === pane &&
@@ -91,6 +103,7 @@ export function useReviewSelection(ref: RefObject<HTMLElement | null>, owner: sy
       body?.removeAttribute('data-review-select-all');
     };
     const clear = () => {
+      generation++;
       if (all?.same()) doc.getSelection()?.removeAllRanges();
       release();
       column = undefined;
@@ -98,6 +111,42 @@ export function useReviewSelection(ref: RefObject<HTMLElement | null>, owner: sy
       if (getContextMenuRequest()?.id === menu) hideContextMenu();
       menu = 0;
     };
+    const unregister = registerReviewPaletteSelection(pane, () => {
+      if (!body || doc.activeElement !== pane || pressed || !available()) return;
+      const saved = snapshot(pane);
+      if (!saved) return;
+      const range = doc.getSelection()!.getRangeAt(0).cloneRange();
+      const { startContainer, startOffset, endContainer, endOffset } = range;
+      const side = sideAt(startContainer);
+      if (split && (!side || sideAt(endContainer) !== side)) return;
+      const from = paletteEndpoint(startContainer, body);
+      const to = paletteEndpoint(endContainer, body);
+      if (!from?.() || !to?.()) return;
+      const path = pane.dataset.reviewPath;
+      const { reviewOldPath, reviewNewPath } = body.dataset;
+      const text = copyReviewPassage(range);
+      if (!text) return;
+      const full = all?.same();
+      const ticket = ++generation;
+      return () => {
+        if (ticket !== generation) return;
+        generation++;
+        // A live Range can slide to a different token as syntax, a note
+        // or the diff changes. Never restore it on text equality alone.
+        if (doc.activeElement !== pane || !doc.getSelection()?.isCollapsed || pressed || !available() ||
+            pane.dataset.reviewPath !== path || range.startContainer !== startContainer ||
+            range.startOffset !== startOffset || range.endContainer !== endContainer || range.endOffset !== endOffset ||
+            !from() || !to() || body.dataset.reviewOldPath !== reviewOldPath || body.dataset.reviewNewPath !== reviewNewPath ||
+            copyReviewPassage(range) !== text) return;
+        saved.restore();
+        if (!saved.same()) return;
+        if (side) body.dataset.selecting = side;
+        if (full) {
+          all = saved;
+          body.setAttribute('data-review-select-all', '');
+        }
+      };
+    });
     const side = (target: Node) => split ? sideAt(target) ?? snapshot(pane)?.side ?? column : undefined;
     const select = (chosen?: Side) => {
       if (!available() || !owns(doc.activeElement)) return;
@@ -251,6 +300,7 @@ export function useReviewSelection(ref: RefObject<HTMLElement | null>, owner: sy
     doc.addEventListener('copy', copy, true);
     return () => {
       active = false;
+      unregister();
       clear();
       stop();
       pane.removeEventListener('keydown', key);

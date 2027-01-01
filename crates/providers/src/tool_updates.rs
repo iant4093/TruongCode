@@ -42,7 +42,12 @@ fn digest<T: serde::Serialize + ?Sized>(value: &T) -> Option<Hash> {
 }
 
 impl Plan {
-    fn review(req: &CompletionRequest, input: usize, prior: Option<Self>) -> Option<Self> {
+    fn review(
+        req: &CompletionRequest,
+        input: usize,
+        scope: Hash,
+        prior: Option<Self>,
+    ) -> Option<Self> {
         let last = req.messages.last()?;
         let owner = last.session_id;
         if input == 0
@@ -75,6 +80,34 @@ impl Plan {
             }
             serde_json::to_writer(&mut transcript, m).ok()?;
             transcript.write_all(b"\n").ok()?;
+            // Live tool files have no saved representation. Bind their
+            // positions and content to this prefix without serializing
+            // their bytes or retaining an attachment.
+            for (slot, part) in m.parts.iter().enumerate() {
+                let MessagePart::ToolResult {
+                    documents,
+                    recordings,
+                    ..
+                } = part
+                else {
+                    continue;
+                };
+                let pdfs = documents
+                    .iter()
+                    .map(|d| ("pdf", &d.media_type, &d.name, &d.data));
+                let clips = recordings
+                    .iter()
+                    .map(|r| ("clip", &r.media_type, &r.name, &r.data));
+                for (kind, mime, name, data) in pdfs.chain(clips) {
+                    let content = blake3::hash(data.as_bytes());
+                    serde_json::to_writer(
+                        &mut transcript,
+                        &(slot, kind, mime, name, content.as_bytes()),
+                    )
+                    .ok()?;
+                    transcript.write_all(b"\n").ok()?;
+                }
+            }
         }
         transcript.flush().ok()?;
         let mut names = HashSet::new();
@@ -93,7 +126,7 @@ impl Plan {
             owner,
             input,
             tools,
-            scope: digest(&(&req.model_id, &req.system_prompt))?,
+            scope,
             messages: req.messages.len(),
             transcript: transcript.get_ref().finalize(),
             additions: Vec::new(),
@@ -194,14 +227,21 @@ impl History {
     /// send never borrows an unconfirmed prefix.
     pub(crate) fn prepare(&self, req: &CompletionRequest, input: usize) -> Option<Plan> {
         let owner = req.messages.last()?.session_id;
+        let scope = digest(&(&req.model_id, &req.system_prompt))?;
         let prior = {
             let mut recent = self.0.lock().ok()?;
             recent
                 .iter()
-                .position(|item| item.owner == owner)
+                // A title, summary or goal check runs under its own
+                // instructions with no tools. Leave the interactive
+                // prefix in place. Withdrawing all tools under the same
+                // instructions still retires that prefix.
+                .position(|item| {
+                    item.owner == owner && (!req.tools.is_empty() || item.scope == scope)
+                })
                 .and_then(|index| recent.remove(index))
         };
-        Plan::review(req, input, prior)
+        Plan::review(req, input, scope, prior)
     }
 
     /// The network may reject a request after returning HTTP 200. Only a

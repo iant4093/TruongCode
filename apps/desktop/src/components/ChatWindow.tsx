@@ -17,6 +17,7 @@ import { FindPositionInput } from './FindPositionInput';
 import { useChatMessageNav } from './ChatMessageNav';
 import { useChatWindowClose, type CloseRequests } from './ChatWindowClose';
 import { nextInterfaceZoom, useWheelZoom } from '../lib/wheelZoom';
+import { watchVisibility, windowVisible } from '../lib/visibility';
 import type { ZoomPercent } from '../lib/preferences';
 
 type Control = Parameters<typeof chatWindowControl>[0];
@@ -410,6 +411,9 @@ function ChatPrompt({ data, refreshing, send, closeRequests, onError, field, zoo
   const token = data?.send_token;
   const issue = useMemo(() => chatPromptError(draft), [draft]);
   const close = useChatWindowClose(closeRequests, field, draft, composing, submitting, onError);
+  // A restored chat may keep its token. Retire a press synchronously,
+  // even when React batches suspension and recovery into one render.
+  useLayoutEffect(() => watchVisibility(() => { pressed.current = null; }), []);
   useLayoutEffect(() => {
     const input = field.current;
     if (!input) {
@@ -600,7 +604,7 @@ export function ChatWindow() {
   async function send(token: string, text: string) {
     // Reserve the exact displayed route synchronously. Never retry a failed
     // request automatically or substitute a newer token for a stale click.
-    if (token !== ready.current) return false;
+    if (token !== ready.current || !windowVisible()) return false;
     ready.current = null;
     try {
       await chatWindowPrompt(token, text);

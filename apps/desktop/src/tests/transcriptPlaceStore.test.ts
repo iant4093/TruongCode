@@ -202,6 +202,74 @@ async function display(options: { child?: boolean; expired?: boolean; duplicate?
   return { scroller, places, board, read, enter };
 }
 
+it.each(['absent', 'other', 'exact', 'malformed', 'blocked'] as const)(
+  'checks one %s book on entry and stages only a confirmed empty position', async kind => {
+    const { places, board, enter, scroller } = await display();
+    if (kind === 'exact' || kind === 'other') {
+      const savedElsewhere = await prepare();
+      savedElsewhere.open(path, kind === 'exact' ? SESSION_ID : SESSION_ID_2, board.activeSession.created_at);
+      savedElsewhere.save(anchor);
+    } else if (kind === 'malformed') localStorage.setItem(TRANSCRIPT_PLACES_KEY, '{');
+    const read = Storage.prototype.getItem;
+    let reads = 0;
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, key) {
+      if (key === TRANSCRIPT_PLACES_KEY) {
+        reads++;
+        if (kind === 'blocked') throw Error('Storage unavailable');
+      }
+      return read.call(this, key);
+    });
+    const stage = kind === 'absent' || kind === 'other';
+    expect(places.mayMountTail(board, true)).toBe(false);
+    places.prepareMount(board);
+    expect(places.mayMountTail(board, true)).toBe(stage);
+    expect(places.mayMountTail(board, true)).toBe(stage);
+    expect(enter()).toBe(kind === 'exact');
+    places.attach(board);
+    expect(scroller.scrollTop).toBe(kind === 'exact' ? 14 : 0);
+    expect(places.mayMountTail(board, true)).toBe(stage);
+    expect(reads).toBe(1);
+  },
+);
+
+it('binds an incoming visit to its exact display and keeps newer writes from another window', async () => {
+  const { places, board, enter, scroller } = await display();
+  places.prepareMount(board);
+  expect(places.mayMountTail(board, true)).toBe(true);
+  expect(places.mayMountTail({ ...board, workspacePath: '/other' }, true)).toBe(false);
+  expect(places.mayMountTail({ ...board, sessions: [] }, true)).toBe(false);
+  expect(places.mayMountTail({ ...board, sessions: [...board.sessions, board.activeSession] }, true)).toBe(false);
+  const later = await prepare();
+  later.open(path, SESSION_ID, board.activeSession.created_at);
+  later.save(anchor);
+  expect(enter()).toBe(false);
+  scroller.scrollTop = 140;
+  places.leave(board, scroller, false);
+  expect(saved().rows[0]?.offset).toBe(anchor.offset);
+  places.prepareMount(board);
+  expect(places.mayMountTail(board, true)).toBe(false);
+  scroller.scrollTop = 0;
+  expect(enter()).toBe(true);
+  expect(scroller.scrollTop).toBe(140);
+});
+
+it('retires a skipped display and never stages a replacement chat against its older visit', async () => {
+  const { places, board, enter, scroller } = await display();
+  places.prepareMount(board);
+  const newer = await prepare();
+  newer.open(path, SESSION_ID, board.activeSession.created_at + 1);
+  newer.save(anchor);
+  board.activeSession.created_at++;
+  expect(places.mayMountTail(board, true)).toBe(false);
+  expect(enter()).toBe(true);
+  expect(scroller.scrollTop).toBe(14);
+  places.leave(board, scroller, true);
+  places.prepareMount(board);
+  expect(places.mayMountTail(board, true)).toBe(true);
+  places.leave(board, null, true);
+  expect(places.mayMountTail(board, true)).toBe(false);
+});
+
 it('restores a paused turn after switching away during the initial history mount', async () => {
   const { places, board, scroller } = await display();
   const start = () => places.enter(board, scroller, false, () => board);

@@ -6,6 +6,7 @@ import { goalCommand, isSetupCommand, sideCommand } from './secretCommands';
 import { compileLiteralSearch } from './textSearch';
 import { startsBackgroundReport } from './backgroundReport';
 import { validAccessWorkspace } from './workspaceAccess';
+import { watchVisibility, windowVisible } from './visibility';
 
 const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 const MAX_TEXT = 64 * 1024;
@@ -167,7 +168,8 @@ const READ_TIMEOUT = 12000;
 /** One subscription per attempt. Only one read may run at once. Notices
  * arriving during a read cause exactly one follow-up. A busy fallback
  * catches the final transition even if the native turn registry emptied
- * after its last notification. Idle windows never poll. */
+ * after its last notification. Idle and hidden windows never poll.
+ * Keep the subscription live for native close requests while hidden. */
 export function watchChatWindow(
   identity: { current: ChatIdentity | null },
   deliver: (snapshot: ChatWindowSnapshot | null, fresh: boolean) => void,
@@ -176,18 +178,26 @@ export function watchChatWindow(
 ) {
   let active = true;
   let disposed = false;
-  let reading = false;
+  let visible = windowVisible();
+  let reading: 'subscribe' | 'refresh' | 'resume' | 'stale' | undefined;
+  let unwatch: (() => void) | undefined;
   let dirty = false;
   let delayed: number | undefined;
   let busy: number | undefined;
   let timeout: number | undefined;
 
+  function clearRefresh() {
+    window.clearTimeout(delayed);
+    delayed = undefined;
+    window.clearTimeout(busy);
+  }
+
   function stopReading() {
     active = false;
-    window.clearTimeout(delayed);
-    window.clearTimeout(busy);
+    clearRefresh();
     window.clearTimeout(timeout);
-    window.removeEventListener('focus', refresh);
+    window.removeEventListener('focus', focus);
+    unwatch?.();
   }
 
   function unavailable() {
@@ -208,7 +218,7 @@ export function watchChatWindow(
   }
 
   function schedule() {
-    if (!active) return;
+    if (!active || !visible) return;
     suspend();
     dirty = true;
     if (reading || delayed !== undefined) return;
@@ -217,27 +227,46 @@ export function watchChatWindow(
   }
 
   function refresh() {
-    if (active && !reading) void read(false);
+    if (active && visible && !reading) void read('refresh');
     else schedule();
   }
 
-  async function read(initial: boolean) {
+  function focus() {
+    // Restoring a minimized window can also fire focus during its read.
+    if (reading !== 'resume') refresh();
+  }
+
+  function visibilityChanged() {
+    const next = windowVisible();
+    if (!active || next === visible) return;
+    visible = next;
+    if (!visible) {
+      suspend();
+      clearRefresh();
+      if (reading) reading = 'stale';
+    } else if (!reading) void read('resume');
+  }
+
+  async function read(reason: 'subscribe' | 'refresh' | 'resume') {
     suspend();
-    reading = true;
+    reading = visible ? reason : 'stale';
     dirty = false;
-    window.clearTimeout(busy);
-    window.clearTimeout(delayed);
-    delayed = undefined;
+    clearRefresh();
     timeout = window.setTimeout(unavailable, READ_TIMEOUT);
     try {
-      const result = initial
+      const result = reason === 'subscribe'
         ? await subscribeChatWindow(receive)
         : await readChatWindow();
       if (!active) return;
       window.clearTimeout(timeout);
       if (!validChatSnapshot(result, identity.current)) return unavailable();
       identity.current ??= { session_id: result.session_id, created_at: result.created_at };
-      reading = false;
+      // Check identity even for a stale subscription. Never display a read
+      // from before the hide or let it authorize a send after returning.
+      const stale = reading === 'stale';
+      reading = undefined;
+      if (!visible) return;
+      if (stale) return void read('resume');
       deliver(result, !dirty);
       if (dirty) schedule();
       else if (result.busy) busy = window.setTimeout(refresh, BUSY_FALLBACK);
@@ -250,8 +279,10 @@ export function watchChatWindow(
   // live native channel with an already abandoned subscription.
   queueMicrotask(() => {
     if (!active) return;
-    window.addEventListener('focus', refresh);
-    void read(true);
+    visible = windowVisible();
+    unwatch = watchVisibility(visibilityChanged);
+    window.addEventListener('focus', focus);
+    void read('subscribe');
   });
   return { stop: () => { disposed = true; stopReading(); }, refresh };
 }

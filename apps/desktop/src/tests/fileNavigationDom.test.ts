@@ -2775,6 +2775,121 @@ it('uses native Edit Copy inside the source menu and rejects its callback after 
   expect(bridge.read).toHaveBeenCalledTimes(2);
 });
 
+async function selectedSourceMenu(content: string, start: number, line: number, end: number, truncated = false) {
+  const key = sourceKeyFixture();
+  const { rows } = await sourceCopyRows(content, truncated);
+  const code = rows[0].closest<HTMLElement>('.file-viewer-code')!;
+  const endpoint = (index: number, offset: number): [Node, number] => {
+    const cell = rows[index].nextElementSibling!;
+    const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const length = node.textContent!.length;
+      if (offset <= length) return [node, offset];
+      offset -= length;
+    }
+    throw Error('Missing selection endpoint');
+  };
+  const selection = document.getSelection()!;
+  await act(async () => {
+    code.focus();
+    selection.setBaseAndExtent(...endpoint(line, end), ...endpoint(0, start));
+    document.dispatchEvent(new Event('selectionchange'));
+  });
+  await key(code, 'F10', { shiftKey: true });
+  const menu = getContextMenuRequest()!;
+  expect(menu.textActions).toMatchObject({ copy: 'source-copy', selectAll: 'source-select-all' });
+  const item = menu.sections[0].items.find(row => row.id === 'source-quote-selection');
+  const choose = () => act(async () => {
+    document.querySelector<HTMLButtonElement>('[data-menu-item="source-quote-selection"]')!.click();
+  });
+  return { code, selection, endpoint, item, choose };
+}
+
+it.each([
+  ['before chosen after', 7, 0, 13, 'chosen', '1'],
+  ['chosen', 0, 0, 6, 'chosen', '1'],
+  ['head \tchosen 🦊  \r\n\r\n\tsuffix  neighbor', 5, 2, 9, '\tchosen 🦊  \n\n\tsuffix  ', '1-3'],
+  ['a chosen\nneighbor', 2, 1, 0, 'chosen\n', '1'],
+  ['chosen' + 'x'.repeat(12_001), 0, 0, 6, 'chosen', '1'],
+] as const)('quotes only the highlighted source range in case %#', async (content, first, line, end, text, detail) => {
+  const { item, choose } = await selectedSourceMenu(content, first, line, end);
+  expect(item?.label).toBe('Quote selected text');
+  if (content.length < 12_000) expect(container.querySelector('.file-context-bar [role=status]')?.textContent)
+    .toContain('whole line');
+  else expect(container.querySelector('.file-context-bar [role=status]')?.textContent).toContain('Shift+F10');
+  await choose();
+  expect(container.querySelector('.composer-quote-text')?.getAttribute('title')).toBe(text);
+  expect(container.querySelector<HTMLElement>('.composer-quote')?.dataset.quoteDetail).toBe(snapPath + ':' + detail);
+  expect(bridge.read).toHaveBeenCalledOnce();
+  expect(bridge.invoke.mock.calls.some(([name]) => name === 'send_prompt')).toBe(false);
+});
+
+it.each([
+  ['   text', 0, 3, false],
+  ['too long ' + 'z'.repeat(12_000), 0, 12_001, false],
+  ['preview\npartial', 0, 7, true],
+  ['x🦊y', 0, 2, false],
+  ['a\u0301b', 1, 3, false],
+  ['👩🏾‍💻', 0, 2, false],
+] as const)('omits unquotable exact source text in case %# without changing Copy', async (content, first, end, clipped) => {
+  const { item } = await selectedSourceMenu(content, first, 0, end, clipped);
+  expect(item).toBeUndefined();
+  expect(container.querySelector('.composer-quote')).toBeNull();
+});
+
+it.each(['cursor', 'reversed', 'hidden', 'replacement', 'identical refresh'])(
+  'rejects an exact source quote after %s changes the menu proof', async change => {
+    const content = 'same same';
+    const { item, selection, endpoint, code, choose } = await selectedSourceMenu(content, 0, 0, 4);
+    expect(item?.label).toBe('Quote selected text');
+    if (change === 'identical refresh') {
+      bridge.read.mockResolvedValueOnce({ ...source(snapPath), content, size: content.length });
+      await activate('[data-refresh-file]');
+      await act(async () => item!.onSelect());
+    } else {
+      if (change === 'cursor') selection.setBaseAndExtent(...endpoint(0, 9), ...endpoint(0, 5));
+      if (change === 'reversed') selection.setBaseAndExtent(...endpoint(0, 0), ...endpoint(0, 4));
+      if (change === 'hidden') code.hidden = true;
+      if (change === 'replacement') {
+        const node = endpoint(0, 0)[0] as Text;
+        node.replaceWith(node.cloneNode(true));
+        selection.setBaseAndExtent(...endpoint(0, 4), ...endpoint(0, 0));
+      }
+      await choose();
+    }
+    expect(container.querySelector('.composer-quote')).toBeNull();
+    expect(bridge.read).toHaveBeenCalledTimes(change === 'identical refresh' ? 2 : 1);
+  });
+
+it.each(['before', 'during'])('rechecks the file owner %s source focus returns from Quote', async timing => {
+  const { FileSource } = await import('../components/FileSource');
+  const { ContextMenuHost } = await import('../components/ContextMenu');
+  const press = sourceKeyFixture();
+  const onAdd = vi.fn();
+  let owner = 1;
+  const file = source(snapPath);
+  await act(async () => root.render(createElement('div', null, createElement(FileSource, {
+    file, currentSource: () => owner === 1, context: { onAdd, shortcut: '', matches: () => false },
+  }), createElement(ContextMenuHost))));
+  const code = container.querySelector<HTMLElement>('.file-viewer-code')!;
+  code.parentElement!.getBoundingClientRect = () => new DOMRect(0, 0, 420, 200);
+  const cell = code.querySelector<HTMLElement>('code.file-viewer-text')!;
+  await act(async () => {
+    code.focus();
+    document.getSelection()!.selectAllChildren(cell);
+    document.dispatchEvent(new Event('selectionchange'));
+  });
+  await press(code, 'F10', { shiftKey: true });
+  const action = document.querySelector<HTMLButtonElement>('[data-menu-item="source-quote-selection"]')!;
+  expect(action).not.toBeNull();
+  if (timing === 'before') owner = 2;
+  else code.addEventListener('focus', () => { owner = 2; }, { once: true });
+  await act(async () => action.click());
+  expect(owner).toBe(2);
+  expect(onAdd).not.toHaveBeenCalled();
+  expect(bridge.read).not.toHaveBeenCalled();
+});
+
 it('refuses stale source menu actions and hidden or untrusted selection triggers', async () => {
   const key = sourceKeyFixture();
   const { rows, copy } = await sourceCopyRows();

@@ -1,4 +1,5 @@
 import { historyKey } from './historyNamespace';
+import { DRAFT_REVISION } from './draftRevision';
 
 // WebKit can deliver a localStorage update to another tab *after* that tab
 // acquires the writer's Web Lock. Gate the synchronous change on one shared
@@ -13,12 +14,14 @@ const STORE = 'revisions';
 const KEY = 'current';
 
 export function withReviewRevision(
-  signal: AbortSignal, run: (revision: ReviewRevision) => void, scope: 'review' | 'source' = 'review',
+  signal: AbortSignal, run: (revision: ReviewRevision) => void, scope: 'review' | 'source' | 'draft' = 'review',
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) return reject();
-    const request = indexedDB.open(historyKey('truongcode.' + scope + '-comments'), 1);
-    const pattern = scope === 'review' ? /^rc-[a-z0-9-]{1,64}$/i : /^sc-[a-f0-9]{32}$/;
+    const name = scope === 'draft' ? 'truongcode.composer.draft-revisions.v1' : 'truongcode.' + scope + '-comments';
+    const request = indexedDB.open(historyKey(name), 1);
+    const pattern = scope === 'draft' ? DRAFT_REVISION :
+      scope === 'review' ? /^rc-[a-z0-9-]{1,64}$/i : /^sc-[a-f0-9]{32}$/;
     const cancel = () => reject();
     signal.addEventListener('abort', cancel, { once: true });
     const finished = (ok: boolean) => {

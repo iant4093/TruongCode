@@ -12,12 +12,14 @@
 //
 // No React/DOM/Tauri here so the logic is unit-testable in isolation.
 
+import { DRAFT_REVISION, newDraftRevision, type DraftReceipt } from './draftRevision';
 import { historyKey } from './historyNamespace';
 import { isPrivateCommand } from './secretCommands';
 
 export interface ComposerStorage {
   getItem: (key: string) => string | null;
   setItem: (key: string, value: string) => void;
+  draftReceipt?: DraftReceipt;
 }
 
 export const DRAFTS_STORAGE_KEY = historyKey('truongcode.composer.drafts.v1');
@@ -85,6 +87,7 @@ function cleanDrafts(source: Record<string, unknown>): DraftMap {
  */
 export function parseDrafts(raw: unknown): DraftMap {
   if (!isRecord(raw) || raw.version !== SCHEMA_VERSION || !isRecord(raw.drafts)) return {};
+  if ('revision' in raw && (typeof raw.revision !== 'string' || !DRAFT_REVISION.test(raw.revision))) return {};
   return cleanDrafts(raw.drafts);
 }
 
@@ -100,8 +103,70 @@ export function loadDrafts(storage: ComposerStorage | null = defaultStorage()): 
   }
 }
 
-function encodeDrafts(drafts: DraftMap) {
-  return JSON.stringify({ version: SCHEMA_VERSION, drafts: cleanDrafts(drafts) });
+function encodeDrafts(drafts: DraftMap, revision?: string) {
+  return JSON.stringify({ version: SCHEMA_VERSION, drafts: cleanDrafts(drafts), revision });
+}
+
+/** A missing key or canonical legacy map has no revision. Never normalize
+ * ambiguous bytes into an apparently empty, writable record. */
+export function draftRecord(raw: string | null): { drafts: DraftMap; revision?: string } | null {
+  if (raw === null) return { drafts: {} };
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (!isRecord(value)) return null;
+    const revision = value.revision;
+    if (revision !== undefined && (typeof revision !== 'string' || !DRAFT_REVISION.test(revision))) return null;
+    const drafts = parseDrafts(value);
+    return raw === encodeDrafts(drafts, revision) ? { drafts, revision } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Never publish an editor's cached map. Check the current wire image again
+ * before writing, and re-evaluate an ordinary edit at most once if it moved.
+ * Separate storage calls are not atomic across processes. */
+function updateDrafts(
+  storage: ComposerStorage | null, change: (disk: DraftMap) => DraftMap | null, retry = true,
+): DraftMap | null {
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(DRAFTS_STORAGE_KEY);
+    const record = draftRecord(raw);
+    const receipt = storage.draftReceipt;
+    if (!record || (receipt && !receipt.matches(raw))) return null;
+    const disk = record.drafts;
+    const next = change(disk);
+    if (!next || next === disk) return next;
+    if (record.revision && !receipt) return null;
+    const revision = receipt && newDraftRevision();
+    const encoded = encodeDrafts(next, revision);
+    if (storage.getItem(DRAFTS_STORAGE_KEY) !== raw) return retry ? updateDrafts(storage, change, false) : null;
+    storage.setItem(DRAFTS_STORAGE_KEY, encoded);
+    if (revision) receipt?.written(encoded, revision);
+    return storage.getItem(DRAFTS_STORAGE_KEY) === encoded ? next : null;
+  } catch {
+    return null;
+  }
+}
+
+function changeSavedDraft(
+  id: string, expected: string, value: string, storage: ComposerStorage | null, known?: DraftMap,
+): DraftMap | null {
+  if (!id || id.trim() !== id || value.length > MAX_DRAFT_LENGTH || isPrivateCommand(value)) return null;
+  const key = draftStorageKey(id);
+  return updateDrafts(storage, disk => {
+    if (draftForSessionId(disk, id) !== expected) return null;
+    if (expected === value) return disk;
+    const next = setDraftEntry(disk, key, value);
+    // Only ordinary typing may prune the oldest entry, and only when this
+    // window knows its current contents. The pending bucket is never ours.
+    for (const other of Object.keys(disk)) {
+      if (other === key || next[other] === disk[other]) continue;
+      if (other === NEW_THREAD_DRAFT_KEY || known?.[other] !== disk[other]) return null;
+    }
+    return draftForSessionId(next, id) === value ? next : null;
+  }, !!known);
 }
 
 /** A delayed admission or an explicit recovery must not replace a newer
@@ -109,23 +174,22 @@ function encodeDrafts(drafts: DraftMap) {
 export function replaceSavedDraft(
   id: string, expected: string, value: string, storage: ComposerStorage | null = defaultStorage(),
 ): DraftMap | null {
-  if (!storage || !id || id.trim() !== id || value.length > MAX_DRAFT_LENGTH || isPrivateCommand(value)) return null;
-  try {
-    const raw = storage.getItem(DRAFTS_STORAGE_KEY);
-    const disk = raw === null ? {} : parseDrafts(JSON.parse(raw));
-    if ((raw !== null && raw !== encodeDrafts(disk)) || draftForSessionId(disk, id) !== expected) return null;
-    if (expected === value) return disk;
-    const key = draftStorageKey(id);
-    const next = setDraftEntry(disk, key, value);
-    if (draftForSessionId(next, id) !== value ||
-        Object.keys(disk).some(other => other !== key && next[other] !== disk[other])) return null;
-    const encoded = encodeDrafts(next);
-    if (storage.getItem(DRAFTS_STORAGE_KEY) !== raw) return null;
-    storage.setItem(DRAFTS_STORAGE_KEY, encoded);
-    return storage.getItem(DRAFTS_STORAGE_KEY) === encoded ? next : null;
-  } catch {
-    return null;
-  }
+  return changeSavedDraft(id, expected, value, storage);
+}
+
+export function saveNamedDraft(
+  id: string, expected: string, value: string, known: DraftMap, storage: ComposerStorage | null = defaultStorage(),
+): boolean {
+  return !!changeSavedDraft(id, expected, value, storage, known);
+}
+
+export function removeSavedDrafts(removed: ReadonlySet<string>, storage = defaultStorage()): boolean {
+  return !!updateDrafts(storage, disk => clearSessionDrafts(disk, removed));
+}
+
+/** Only retire the exact legacy text already copied into the workspace book. */
+export function retireLegacyDraft(text: string, storage = defaultStorage()): boolean {
+  return !!updateDrafts(storage, disk => disk.new === text ? clearDraftEntry(disk, NEW_THREAD_DRAFT_KEY) : null);
 }
 
 /** Persist drafts; returns false when storage is unavailable or throws. */
@@ -135,6 +199,8 @@ export function saveDrafts(
 ): boolean {
   if (storage === null) return false;
   try {
+    const current = draftRecord(storage.getItem(DRAFTS_STORAGE_KEY));
+    if (storage.draftReceipt || !current || current.revision) return false;
     storage.setItem(DRAFTS_STORAGE_KEY, encodeDrafts(drafts));
     return true;
   } catch {

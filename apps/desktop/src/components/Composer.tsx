@@ -2871,7 +2871,7 @@ function ComposerImpl({
       event.stopPropagation();
       if (event.repeat) return;
       if (dictation.recording) dictation.finish();
-      else if (!reader.current) dictation.start();
+      else if (!reader.current) dictation.start(event.nativeEvent);
       return;
     }
     const binding = composerKey(event.nativeEvent, keymap);
@@ -3811,7 +3811,7 @@ function ComposerImpl({
             queueEdit && ariaKeyshortcutsForChord('Mod+ArrowUp', keymap.isMac),
             popupOpen && items.length > 0 && pickerAliases(keymap)].filter(Boolean).join(' ') || undefined}
           title={[queueReview || quoteOnlyHold ? busyHint : busy ? keys.promptBusy : keys.promptIdle,
-            voiceReady && voiceReady.label + ' dictates into this draft', historyCount > 0 && !popupOpen &&
+            voiceReady && voiceReady.label + ' · Tap to toggle dictation or hold to talk', historyCount > 0 && !popupOpen &&
             (historyCursor === null ? '↑ at the start recalls sent prompts' : '↑ or ↓ at either end moves through sent prompts'),
             canSearch && 'Shift+↑ searches sent prompts',
             queueEdit && formatChord('Mod+ArrowUp', keymap.isMac) + ' edits the first queued prompt'].filter(Boolean).join(' · ')}

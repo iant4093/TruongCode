@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Pause, Play } from 'lucide-react';
+import { useReplayFiles } from './DiagnosticReplayFiles';
 import type { DiagnosticCapture } from '../lib/diagnostics';
 import { MAX_RETRY_NOTICES, type DiagnosticHistory, type RecordedRetries } from '../lib/diagnosticHistory';
 import { recordingTime } from './RecordingIndicator';
@@ -95,11 +96,17 @@ function RetryNotices({ retries, live }: { retries: RecordedRetries; live: boole
 
 interface ReplayProps {
   history: DiagnosticHistory;
+  files?: boolean;
   onRecord: (resume: boolean) => void;
 }
 
-export function DiagnosticsReplay({ history, onRecord }: ReplayProps) {
-  const { status, frames, reason, retries } = useSyncExternalStore(history.subscribe, history.snapshot);
+export function DiagnosticsReplay({ history, onRecord, files = false }: ReplayProps) {
+  const current = useSyncExternalStore(history.subscribe, history.snapshot);
+  const { opened, controls, picking } = useReplayFiles(history, current, files);
+  const status = opened ? 'stopped' : current.status;
+  const frames = opened ?? current.frames;
+  const reason = opened ? undefined : current.reason;
+  const retries = opened ? undefined : current.retries;
   const [cursor, setCursor] = useState<number | null>(null);
   const [playing, setPlaying] = useState(false);
   const panel = useRef<HTMLDivElement>(null);
@@ -127,9 +134,18 @@ export function DiagnosticsReplay({ history, onRecord }: ReplayProps) {
     if (!advanceFocus.current) return;
     advanceFocus.current = false;
     panel.current?.querySelector<HTMLElement>('[data-replay-focus]:not([disabled])')?.focus();
-  }, [status]);
+  }, [status, opened]);
+
+  useLayoutEffect(() => {
+    setPlaying(false);
+    setCursor(null);
+  }, [opened]);
 
   useEffect(() => {
+    if (picking) {
+      setPlaying(false);
+      return;
+    }
     if (!playing || live || !frame || index >= last) return;
     const delay = frames[index + 1].offsetMs - frame.offsetMs;
     const timer = window.setTimeout(() => {
@@ -137,7 +153,7 @@ export function DiagnosticsReplay({ history, onRecord }: ReplayProps) {
       if (index + 1 === last) setPlaying(false);
     }, delay);
     return () => window.clearTimeout(timer);
-  }, [playing, live, frame, frames, index, last]);
+  }, [playing, live, frame, frames, index, last, picking]);
 
   function seek(value: number) {
     if (live || !Number.isFinite(value)) return;
@@ -146,7 +162,7 @@ export function DiagnosticsReplay({ history, onRecord }: ReplayProps) {
   }
 
   function togglePlayback() {
-    if (live || last < 1) return;
+    if (live || picking || last < 1) return;
     if (!playing && index === last) setCursor(0);
     setPlaying(!playing);
   }
@@ -169,12 +185,15 @@ export function DiagnosticsReplay({ history, onRecord }: ReplayProps) {
         For the chat in focus, Replay also keeps the latest {MAX_RETRY_NOTICES} provider retry notices.
         Only elapsed times and reason categories are kept. Background chats are excluded.
       </p>
-      <button type="button" className="button button-primary" data-replay-focus
-        onClick={() => transition(() => onRecord(false))}>Start recording</button>
+      <div className="diagnostic-controls">
+        <button type="button" className="button button-primary" data-replay-focus disabled={picking}
+          onClick={() => transition(() => onRecord(false))}>Start recording</button>
+        {controls}
+      </div>
     </> : <>
       <div className="diagnostic-controls">
         <strong role="status">
-          {live ? 'Recording' : status === 'paused' ? 'Paused' : 'Stopped'}
+          {opened ? 'Saved replay' : live ? 'Recording' : status === 'paused' ? 'Paused' : 'Stopped'}
         </strong>
         {live && <button type="button" className="button" data-replay-focus
           onClick={() => transition(() => history.pause())}>Pause recording</button>}
@@ -182,8 +201,10 @@ export function DiagnosticsReplay({ history, onRecord }: ReplayProps) {
           onClick={() => transition(() => onRecord(true))}>Resume recording</button>}
         {status !== 'stopped' && <button type="button" className="button"
           onClick={() => transition(() => history.stop())}>Stop recording</button>}
-        {!live && <button type="button" className="button button-quiet" data-replay-focus={last < 1 || undefined}
+        {!live && !opened && <button type="button" className="button button-quiet" disabled={picking}
+          data-replay-focus={last < 1 || undefined}
           onClick={() => transition(() => history.clear())}>Clear recording</button>}
+        {controls}
       </div>
       {reason === 'invalid' && <p role="alert">Recording stopped. A snapshot could not be validated.</p>}
       {reason === 'interrupted' && <p>Recording paused automatically. Resume when you’re ready.</p>}

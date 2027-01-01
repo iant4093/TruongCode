@@ -247,3 +247,91 @@ fn long_edited_text_and_distinct_boundaries_are_checked_after_buffer_flush() {
     req.messages[0].parts = vec![MessagePart::text(format!("{text}\n"))];
     assert!(accept(&history, &req).is_empty());
 }
+
+#[test]
+fn secondary_scopes_cannot_consume_or_seed_primary_tool_history() {
+    for change_model in [true, false] {
+        let history = History::default();
+        let mut primary = request("model");
+        assert!(accept(&history, &primary).is_empty());
+        let mut auxiliary = primary.clone();
+        auxiliary.tools.clear();
+        if change_model {
+            auxiliary.model_id = "summary-model".into();
+        } else {
+            auxiliary.system_prompt = "evaluate goal".into();
+        }
+        assert!(history.prepare(&auxiliary, 1).is_none());
+        advance(&mut primary, &["list"]);
+        assert_eq!(
+            accept(&history, &primary),
+            [Addition { after: 3, start: 1 }]
+        );
+
+        primary.tools.clear();
+        assert!(history.prepare(&primary, 3).is_none());
+        primary.tools.extend([tool("read"), tool("list")]);
+        assert!(accept(&history, &primary).is_empty());
+    }
+}
+
+#[test]
+fn transient_media_changes_reset_the_catalog_even_when_the_saved_receipt_is_identical() {
+    use opencode_core::agent::{DocumentAttachment, RecordingAttachment};
+
+    let mut base = request("one");
+    advance(&mut base, &[]);
+    base.messages[1].parts = vec![MessagePart::tool_call("a", "read", json!({}))];
+    let mut result = MessagePart::tool_result("a", "read", "receipt", false, false);
+    if let MessagePart::ToolResult {
+        documents,
+        recordings,
+        ..
+    } = &mut result
+    {
+        documents.push(DocumentAttachment {
+            media_type: "application/pdf".into(),
+            data: "QUFB".into(),
+            name: Some("a.pdf".into()),
+        });
+        recordings.push(RecordingAttachment {
+            media_type: "audio/wav".into(),
+            data: "QkJC".into(),
+            name: Some("a.wav".into()),
+        });
+    }
+    base.messages[2].role = Role::Tool;
+    base.messages[2].parts = vec![result];
+    for change in 0..=6 {
+        let history = History::default();
+        assert!(accept(&history, &base).is_empty());
+        let mut next = base.clone();
+        let MessagePart::ToolResult {
+            documents,
+            recordings,
+            ..
+        } = &mut next.messages[2].parts[0]
+        else {
+            unreachable!()
+        };
+        match change {
+            0 => (),
+            1 => documents.clear(),
+            2 => recordings.clear(),
+            3 => documents[0].data = "QkJC".into(),
+            4 => recordings[0].data = "QUFB".into(),
+            5 => documents[0].name = None,
+            _ => recordings[0].media_type = "audio/mpeg".into(),
+        }
+        assert_eq!(
+            serde_json::to_vec(&base.messages).unwrap(),
+            serde_json::to_vec(&next.messages).unwrap()
+        );
+        advance(&mut next, &["grep"]);
+        assert_eq!(
+            accept(&history, &next).len(),
+            usize::from(change == 0),
+            "{change}"
+        );
+    }
+}

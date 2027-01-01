@@ -8,6 +8,7 @@ import { TurnCard } from '../components/TurnCard';
 import * as clipboard from '../lib/clipboard';
 import { buildTurnsFromMessages } from '../lib/ledger';
 import { addMessageQuote, composePromptWithQuotes, type MessageQuote } from '../lib/messageQuotes';
+import { captureTranscriptPaletteSelection } from '../lib/messageQuotesDom';
 import { holdQuotes, rememberQuoteOrigin } from '../lib/parkedQuotes';
 import { MESSAGE_ID, MESSAGE_ID_2, SESSION_ID_2, assistantMessage, session, textPart, userMessage } from './fixtures';
 
@@ -248,6 +249,144 @@ it.each(['cleared', 'moved', 'reloaded', 'during press'])(
       act(() => pop.unmount());
     }
   });
+
+it.each(['owner', 'different turn', 'message', 'body', 'node', 'source', 'hidden', 'folded', 'detached'])(
+  'never applies the previous palette range after a change to the %s', change => {
+    const draw = () => renderTurn(buildTurnsFromMessages([
+      userMessage(MESSAGE_ID, 'same same'), assistantMessage(SESSION_ID_2, [textPart('same same')]),
+    ])[0]!);
+    draw();
+    el.tabIndex = 0;
+    el.focus();
+    const target = change === 'folded' ? bubble() : el.querySelector<HTMLElement>('.turn-feed .md-body')!;
+    const node = document.createTreeWalker(target, NodeFilter.SHOW_TEXT).nextNode()! as Text;
+    const selection = document.getSelection()!;
+    selection.setBaseAndExtent(node, 9, node, 5);
+    const resume = captureTranscriptPaletteSelection(el);
+    expect(resume).toBeDefined();
+    selection.removeAllRanges();
+    if (change === 'owner') {
+      draw();
+      expect(target.contains(node)).toBe(true);
+    }
+    if (change === 'different turn') target.closest<HTMLElement>('.turn')!.dataset.turnId = 'other';
+    if (change === 'message') target.closest<HTMLElement>('.turn-feed')!.dataset.quoteMessageId = MESSAGE_ID_2;
+    if (change === 'body') target.dataset.findMessageId = MESSAGE_ID_2;
+    if (change === 'node') node.replaceWith(node.cloneNode(true));
+    if (change === 'source') node.replaceData(5, 4, 'else');
+    if (change === 'hidden') target.hidden = true;
+    if (change === 'folded') target.classList.add('is-folded');
+    if (change === 'detached') target.remove();
+    resume!();
+    expect(selection.isCollapsed).toBe(true);
+    expect(quote).not.toHaveBeenCalled();
+  });
+
+it('retains only the unchanged prompt during reply updates and restores it once', () => {
+  const build = (reply: string) => buildTurnsFromMessages([
+    userMessage(MESSAGE_ID, 'same same'), assistantMessage(SESSION_ID_2, [textPart(reply)]),
+  ])[0]!;
+  const before = build('First');
+  renderTurn(before);
+  el.tabIndex = 0;
+  el.focus();
+  const node = document.createTreeWalker(bubble(), NodeFilter.SHOW_TEXT).nextNode()!;
+  const selection = document.getSelection()!;
+  selection.setBaseAndExtent(node, 9, node, 5);
+  const resume = captureTranscriptPaletteSelection(el);
+  expect(resume).toBeDefined();
+  selection.removeAllRanges();
+  renderTurn({ ...build('Next'), request: before.request });
+  resume!();
+  expect([selection.anchorNode, selection.anchorOffset, selection.focusNode, selection.focusOffset])
+    .toEqual([node, 9, node, 5]);
+  selection.removeAllRanges();
+  resume!();
+  expect(selection.isCollapsed).toBe(true);
+});
+
+function selectedMenu(reply: boolean) {
+  const turn = buildTurnsFromMessages([
+    userMessage(MESSAGE_ID, 'same same'), assistantMessage(SESSION_ID_2, [textPart('same same')]),
+  ])[0]!;
+  renderTurn(turn);
+  el.className = 'workbench-scroll';
+  el.tabIndex = 0;
+  const editor = el.appendChild(document.createElement('textarea'));
+  editor.className = 'composer-input';
+  editor.value = 'A separate draft';
+  editor.setSelectionRange(2, 6, 'backward');
+  const host = createRoot(el.appendChild(document.createElement('div')));
+  act(() => host.render(createElement(ContextMenuHost)));
+  const body = reply ? el.querySelector<HTMLElement>('.turn-feed .md-body p')! : bubble();
+  const node = document.createTreeWalker(body, NodeFilter.SHOW_TEXT).nextNode()!;
+  const selection = document.getSelection()!;
+  el.focus();
+  selection.setBaseAndExtent(node, 4, node, 0);
+  const request = requestFor(body);
+  const item = document.activeElement!;
+  expect(item.closest('#message-context-menu')).not.toBeNull();
+  const close = (key = 'Escape') => act(() => {
+    item.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+  });
+  return { body, node, selection, editor, request, close, cleanup: () => act(() => host.unmount()) };
+}
+
+it.each([[true, 'Escape'], [false, 'Escape'], [true, 'ArrowLeft'], [false, 'Tab']] as const)(
+  'returns the selected transcript on menu dismissal (reply %s, %s) without selecting an unrelated draft',
+  (reply, key) => {
+    const { node, selection, editor, close, cleanup } = selectedMenu(reply);
+    try {
+      close(key);
+      expect(getContextMenuRequest()).toBeNull();
+      expect(document.activeElement).toBe(el);
+      expect([selection.anchorNode, selection.anchorOffset, selection.focusNode, selection.focusOffset])
+        .toEqual([node, 4, node, 0]);
+      expect([editor.value, editor.selectionStart, editor.selectionEnd, editor.selectionDirection])
+        .toEqual(['A separate draft', 2, 6, 'backward']);
+      expect(quote).not.toHaveBeenCalled();
+    } finally { cleanup(); }
+  });
+
+it.each(['moved', 'hidden', 'replaced', 'focus', 'dismissed'])(
+  'does not refocus or revive a %s transcript selection from an old menu', change => {
+    const { body, node, selection, editor, request, close, cleanup } = selectedMenu(false);
+    try {
+      if (change === 'moved') selection.setBaseAndExtent(node, 9, node, 5);
+      if (change === 'hidden') body.hidden = true;
+      if (change === 'replaced') {
+        show('same same');
+        expect(bubble()).toBe(body);
+      }
+      if (change === 'focus') act(() => editor.focus());
+      if (change === 'dismissed') act(() => hideContextMenu());
+      if (getContextMenuRequest()) close();
+      const previous = document.activeElement;
+      expect(previous).not.toBe(el);
+      if (change === 'focus') expect(previous).toBe(editor);
+      else expect(previous).not.toBe(editor);
+      request.restoreFocus?.();
+      expect(document.activeElement).toBe(previous);
+      if (change === 'moved') expect([selection.anchorOffset, selection.focusOffset]).toEqual([9, 5]);
+      expect(quote).not.toHaveBeenCalled();
+    } finally { cleanup(); }
+  });
+
+it('keeps the composer fallback for a deliberate quote action and an unselected message', async () => {
+  const { body, selection, editor, cleanup } = selectedMenu(false);
+  try {
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-menu-item="quote-selection"]')!.click());
+    expect(quote).toHaveBeenCalledOnce();
+    expect(document.activeElement).toBe(editor);
+    el.focus();
+    selection.removeAllRanges();
+    requestFor(body);
+    act(() => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(document.activeElement).toBe(editor);
+  } finally { cleanup(); }
+});
 
 it('retires a menu on identical history replacement or focus loss, even with the same DOM node', async () => {
   show(words);

@@ -112,7 +112,7 @@ export function DiagnosticsDialog({ action, capture, onRefresh, onClose, replay,
       <header>
         <Activity size={17} aria-hidden="true" />
         <h3 id="diagnostics-title">Diagnostics</h3>
-        <Badge tone="muted">{support ? 'Since launch' : checking ? 'Local check' : review ? 'In memory' : (shown.fromFile ? 'Saved file' : 'This window') + ' · v1'}</Badge>
+        <Badge tone="muted">{support ? 'Since launch' : checking ? 'Local check' : review ? 'Local replay' : (shown.fromFile ? 'Saved file' : 'This window') + ' · v1'}</Badge>
         <button ref={close} type="button" tabIndex={0} className="icon-button" aria-label="Close diagnostics"
           title="Close (Esc)" onClick={onClose}><X size={16} aria-hidden="true" /></button>
       </header>
@@ -131,13 +131,13 @@ export function DiagnosticsDialog({ action, capture, onRefresh, onClose, replay,
           ? 'Includes app details, a current window snapshot and event counts across chats since launch. No paths, prompts, keys or raw logs. Nothing is uploaded.'
           : checking
           ? 'Reads local settings for the selected model. No provider request or key test. Excluded from snapshots and replay.'
-          : review ? 'Replay stays in memory. No prompts, paths, keys or logs are stored. Nothing is uploaded.'
+          : review ? 'Recordings stay in memory until you save a replay. No prompts, paths, keys or logs are stored. Nothing is uploaded.'
           : 'This snapshot excludes prompts, logs, paths, names and credentials. Nothing is uploaded.'}
       </p>
       {support ? <SupportLog captureNow={onRefresh} /> : checking ? <ProviderDiagnostics
         report={view.owner === provider.owner ? view.report : { status: 'changed' }}
         onRefresh={inspectProvider}
-      /> : review && recording ? <DiagnosticsReplay {...recording} /> : <>
+      /> : review && recording ? <DiagnosticsReplay {...recording} files={files} /> : <>
         <DiagnosticSummary data={shown.data} />
         <div className="diagnostics-notice muted" role={notice?.error ? 'alert' : 'status'}>
           {pending ? pendingText[pending] : notice?.text ?? (files

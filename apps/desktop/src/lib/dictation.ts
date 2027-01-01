@@ -2,6 +2,7 @@ import { watchVisibility, windowVisible } from './visibility';
 import { useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { beginDictation, endDictation, type DictationEvent } from '../contract';
 import { isPrivateCommand, isPrivatePrefix } from './secretCommands';
+import { trackDictationHold } from './dictationHold';
 
 export type DictationStatus =
   | { phase: 'preparing' | 'finishing' }
@@ -127,7 +128,7 @@ export function useDictation(
     };
   }, [recording, fieldRef, owns]);
 
-  function start() {
+  function start(shortcut?: KeyboardEvent) {
     const field = fieldRef.current;
     if (!field || !available || active.current || !owns?.() || !editable(field) || field.value !== draft) return;
     const range = { start: field.selectionStart, end: field.selectionEnd };
@@ -136,6 +137,7 @@ export function useDictation(
     let ready = false;
     let finishing = false;
     let timer: number;
+    let stopTracking: (() => void) | undefined;
     const request: Recording = {
       current: () => active.current === request && owns() && field === fieldRef.current && editable(field) &&
         field.value === draft && field.selectionStart === range.start && field.selectionEnd === range.end,
@@ -143,6 +145,7 @@ export function useDictation(
       finish() {
         if (!ready || finishing || active.current !== request) return;
         if (!request.current()) return cancel();
+        stopTracking?.();
         finishing = true;
         setStatus({ phase: 'finishing' });
         // The native recognizer has a ten-second finalization limit.
@@ -157,6 +160,7 @@ export function useDictation(
       },
     };
     function close() {
+      stopTracking?.();
       window.clearTimeout(timer);
       active.current = null;
     }
@@ -205,6 +209,15 @@ export function useDictation(
     };
 
     active.current = request;
+    if (shortcut) {
+      // Start tracking before either the first render or a native reply.
+      // Releasing a long hold before readiness discards this request.
+      const discard = () => { if (active.current === request) cancel(); };
+      stopTracking = trackDictationHold(shortcut, () => {
+        if (ready) request.finish();
+        else if (active.current === request) cancel(true);
+      }, discard);
+    }
     setStatus({ phase: 'preparing' });
     deadline(45_000, 'Voice input took too long to start. Check microphone permissions.');
     void open();

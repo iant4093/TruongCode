@@ -42,6 +42,10 @@ const enter = (options: KeyboardEventInit = {}) => act(async () => {
 const dirty = () => act(async () => host.subscribe.mock.calls.at(-1)![0].onmessage(null));
 const tick = () => act(async () => { await vi.advanceTimersByTimeAsync(300); });
 const refresh = () => act(async () => { window.dispatchEvent(new Event('focus')); });
+const visibility = (state: DocumentVisibilityState) => act(async () => {
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue(state);
+  document.dispatchEvent(new Event('visibilitychange'));
+});
 const click = (el: HTMLElement) => act(async () => el.click());
 
 beforeEach(() => {
@@ -434,5 +438,66 @@ it('keeps a draft but drops the transcript across reader, busy and mismatched re
   expect(el.value).toBe('Stay here');
   expect([el.selectionStart, el.selectionEnd]).toEqual([1, 3]);
   expect(send().disabled).toBe(false);
+  expect(host.prompt).not.toHaveBeenCalled();
+});
+
+it('keeps typing and the exact selection while hidden and requires a new gesture even on the same offer', async () => {
+  await mount();
+  await change('Take this draft');
+  const original = field();
+  send().dispatchEvent(new Event('pointerdown', { bubbles: true }));
+  await visibility('hidden');
+  expect(send().disabled).toBe(true);
+  await enter();
+  let reply!: (snapshot: ChatWindowSnapshot) => void;
+  host.read.mockReturnValueOnce(new Promise<ChatWindowSnapshot>(resolve => { reply = resolve; }));
+  await visibility('visible');
+  await change('Take this draft with edits');
+  original.setSelectionRange(5, 9, 'backward');
+  await enter();
+  await act(async () => reply(data));
+  expect(field()).toBe(original);
+  expect([original.selectionStart, original.selectionEnd, original.selectionDirection]).toEqual([5, 9, 'backward']);
+  expect(send().disabled).toBe(false);
+  await act(async () => { send().dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 })); });
+  expect(host.prompt).not.toHaveBeenCalled();
+  await enter();
+  expect(host.prompt.mock.calls).toEqual([[{ token: MESSAGE_ID, text: 'Take this draft with edits' }]]);
+});
+
+it('retires a send press even when a fast hide and return share a React commit', async () => {
+  await mount();
+  await change('Hold this draft');
+  const hidden = vi.spyOn(document, 'hidden', 'get');
+  await act(async () => {
+    send().dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    for (const value of [true, false]) {
+      hidden.mockReturnValue(value);
+      document.dispatchEvent(new Event('visibilitychange'));
+    }
+  });
+  expect(host.read).toHaveBeenCalledOnce();
+  expect(send().disabled).toBe(false);
+  await act(async () => { send().dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 })); });
+  expect(host.prompt).not.toHaveBeenCalled();
+  expect(field().value).toBe('Hold this draft');
+});
+
+it('keeps a private draft but suspends submission after the workspace changed while hidden', async () => {
+  await mount();
+  await change('Review this draft');
+  await visibility('hidden');
+  await dirty();
+  await tick();
+  expect(host.read).not.toHaveBeenCalled();
+  host.read.mockResolvedValueOnce({ ...data, send_token: null });
+  await visibility('visible');
+  expect(field().readOnly).toBe(true);
+  expect(field().value).toBe('Review this draft');
+  await enter();
+  expect(host.prompt).not.toHaveBeenCalled();
+  host.read.mockResolvedValueOnce(next);
+  await refresh();
+  expect(container.textContent).toContain('Chat changed');
   expect(host.prompt).not.toHaveBeenCalled();
 });

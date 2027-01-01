@@ -5,8 +5,9 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { getContextMenuRequest, hideContextMenu } from '../components/ContextMenu';
 import * as recordings from '../lib/recordings';
+import * as revisions from '../lib/reviewCommentRevision';
 import type { AgentEvent, AsideTarget, QueuedFileRequest, WorkspaceSnapshot } from '../contract';
-import { DRAFTS_STORAGE_KEY, draftStorageKey, saveDrafts } from '../lib/drafts';
+import { DRAFTS_STORAGE_KEY, draftStorageKey, loadDrafts, saveDrafts } from '../lib/drafts';
 import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
 import {
   assistantMessage, MESSAGE_ID, MESSAGE_ID_2, model, session, snapshot, SESSION_ID_2,
@@ -208,6 +209,13 @@ it.each(['unchanged', 'different owner', 'external edit', 'failed load'])(
     } else {
       expect(restore()).toBeNull();
     }
+    if (change === 'external edit') {
+      expect(editor().value).toBe('Preserve this draft');
+      await type('New local text');
+      expect(editor().value).toBe('New local text');
+      expect(loadDrafts()[draftStorageKey(first.id)]).toBe('Changed elsewhere');
+      expect(restore()).toBeNull();
+    }
     expect(read).toEqual([photo]);
     expect(JSON.stringify(localStorage)).not.toContain(png);
   },
@@ -268,6 +276,37 @@ it('keeps an image-only draft out of empty-chat pruning after its last tab close
   await pick(first.id);
   expect(restore()).toBeTruthy();
   expect(tray()).toHaveLength(0);
+});
+
+it.each(['saved', 'unavailable'])('keeps the staged tray when switching during a delayed %s draft', async outcome => {
+  await attach();
+  vi.stubGlobal('indexedDB', {});
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let revision: string | undefined;
+  vi.spyOn(revisions, 'withReviewRevision').mockImplementation(async (_signal, visit) => {
+    await gate;
+    if (outcome === 'unavailable') throw new Error('blocked');
+    visit({ observed: revision, advance: value => { revision = value; } });
+  });
+  await type('Latest input');
+  await pick(other.id);
+  const loads = calls.filter(name => name === 'load_session');
+  await act(async () => release());
+  expect(loads).toEqual([]);
+  if (outcome === 'saved') {
+    expect(tray()).toHaveLength(0);
+    await pick(first.id);
+    expect(restore()).toBeTruthy();
+    await click(restore());
+  } else {
+    expect(calls.filter(name => name === 'load_session')).toEqual([]);
+    expect(loadDrafts()).toEqual({});
+  }
+  expect(editor().value).toBe('Latest input');
+  expect(tray()[0].querySelector('img')?.alt).toBe(photo);
+  expect(read).toEqual([photo]);
+  expect(JSON.stringify(localStorage)).not.toContain(png);
 });
 
 it.each(['edit', 'attachment', 'external', 'intervening', 'blur'])('rejects a stale restore after %s', async change => {
@@ -476,6 +515,33 @@ async function finishHeld(replace = false) {
     bridge.event!({ payload: { type: 'turn_finished', session_id: first.id, reason: 'cancelled', steps: 1 } });
   });
 }
+
+it.each(['admission', 'commit'])('keeps files and newer typing through a stale hold at %s', async point => {
+  await remount(true);
+  await attach();
+  await type('Original text');
+  vi.stubGlobal('indexedDB', {});
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let revision: string | undefined;
+  vi.spyOn(revisions, 'withReviewRevision').mockImplementation(async (_signal, visit) => {
+    if (point === 'admission') await gate;
+    visit({ observed: revision, advance: value => { revision = value; } });
+    if (point === 'commit') await gate;
+  });
+  await click(hold());
+  expect(editor().value).toBe('Original text');
+  expect(tray()).toHaveLength(1);
+  expect(loadDrafts()[draftStorageKey(first.id)]).toBe(point === 'admission' ? 'Original text' : undefined);
+  await type('Newer input');
+  await act(async () => release());
+  expect(editor().value).toBe('Newer input');
+  expect(loadDrafts()[draftStorageKey(first.id)]).toBe('Newer input');
+  expect(returnHeld()).toBeNull();
+  expect(tray()[0].querySelector('img')?.alt).toBe(photo);
+  expect(JSON.stringify(localStorage)).not.toContain(png);
+  expect(sent()).toEqual([]);
+});
 
 it('holds ordered files and linked mentions for idle review without persisting, sending or forgetting model checks', async () => {
   await remount(true);

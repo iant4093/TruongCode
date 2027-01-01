@@ -655,6 +655,58 @@ it('finds formatted reply text and refreshes immediately when the next key follo
   expect(get('.find-previews [role=option] span[dir]').textContent).toBe('Run other test. Run cargo test.');
 });
 
+it.each(['text_delta', 'reasoning_delta'] as const)(
+  'reserves one live response line and its actions through the first %s and changing tool status', async eventType => {
+    const { readFileSync } = await import('node:fs' as string) as { readFileSync(path: string, encoding: 'utf8'): string };
+    const { resolve } = await import('node:path' as string) as { resolve(...parts: string[]): string };
+    const css = readFileSync(resolve(expect.getState().testPath!, '../../styles/workbench.css'), 'utf8');
+    const style = document.createElement('style');
+    style.textContent = css.match(/^\.turn\.is-streaming > \.turn-response[^{}]*\{[^}]*\}/gm)?.join('\n') ?? '';
+    document.head.append(style);
+    try {
+      displayed = snapshot({
+        busy: true, running_session_id: SESSION_ID, running_session_ids: [SESSION_ID],
+        messages: [userMessage(MESSAGE_ID, 'Review the edits')],
+      });
+      localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ highReadability: true, reduceMotion: 'on' }));
+      await act(async () => root.render(createElement(App)));
+      const response = get('.turn.is-streaming > .turn-response');
+      const input = get('.composer-input') as HTMLTextAreaElement;
+      input.focus();
+      await type('.composer-input', 'Draft for later');
+      input.setSelectionRange(2, 5, 'backward');
+      const stop = get('.composer-stop');
+      expect(stop).toBeTruthy();
+      expect(response.querySelector('.thinking-row')?.textContent).toContain('Waiting for the first token');
+      expect(getComputedStyle(response).minHeight).toBe('54px');
+      const message = { session_id: SESSION_ID, message_id: MESSAGE_ID_2 };
+      await act(async () => {
+        bridge.agent?.({ payload: { type: eventType, ...message, delta: 'Notes' } });
+        await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+      });
+      expect(response.querySelector('.thinking-row')).toBeNull();
+      expect(response.querySelector(eventType === 'text_delta' ? '.turn-copy-button' : '.reasoning')).toBeTruthy();
+      for (const pending of [1, 0, 1, 0]) {
+        await act(async () => bridge.agent?.({ payload: {
+          type: 'tool_input_progress', ...message, pending_calls: pending, argument_bytes: pending * 32768,
+        } }));
+        const status = get('.composer-status');
+        expect(status.textContent).toContain(pending ? 'Preparing tool call · 32 KiB'
+          : eventType === 'text_delta' ? 'Responding' : 'Thinking');
+        expect(status.getAttribute('aria-live')).toBe('off');
+        expect(getComputedStyle(response).minHeight).toBe('54px');
+        expect(get('.composer-stop')).toBe(stop);
+        expect(document.activeElement).toBe(input);
+        expect(input.value).toBe('Draft for later');
+        expect([input.selectionStart, input.selectionEnd, input.selectionDirection]).toEqual([2, 5, 'backward']);
+      }
+      expect(getComputedStyle(response).maxHeight).not.toBe('54px');
+    } finally {
+      style.remove();
+    }
+  },
+);
+
 it('keeps the selected node through a send, delta and canonical saved turn id', async () => {
   await mount({}, { reply: 'Earlier response' });
   const invoke = bridge.invoke.getMockImplementation()!;
@@ -704,6 +756,70 @@ function holdFocusFrames() {
     for (const callback of frames.splice(0)) callback(performance.now());
   });
 }
+
+it.each(['user', 'assistant'])('returns a reverse %s selection after searching Commands', async role => {
+  await mount({ foldUserMessages: false }, { text: 'Select this prompt', reply: 'Select this reply' });
+  await type('.composer-input', 'Keep this draft');
+  const editor = get('.composer-input') as HTMLTextAreaElement;
+  editor.setSelectionRange(2, 7, 'backward');
+  const transcript = get('.workbench-scroll');
+  const body = get(role === 'user' ? '.turn-bubble-text' : '.turn-feed .md-body p');
+  const node = document.createTreeWalker(body, NodeFilter.SHOW_TEXT).nextNode()!;
+  const selection = document.getSelection()!;
+  const flush = holdFocusFrames();
+  act(() => {
+    transcript.focus();
+    selection.setBaseAndExtent(node, 6, node, 0);
+  });
+  const original = resolveQuoteSelection();
+  expect(original).toMatchObject({ text: 'Select', role });
+  await key('k', { ctrlKey: true, code: 'KeyK' }, transcript);
+  const palette = get('.palette-search-input');
+  act(() => {
+    palette.focus();
+    selection.removeAllRanges();
+  });
+  await type('.palette-search-input', 'file');
+  await key('Escape', {}, palette);
+  expect(get('.palette-search-input')).toBeNull();
+  flush();
+  expect(document.activeElement).toBe(transcript);
+  expect(selection.anchorNode).toBe(node);
+  expect(selection.anchorOffset).toBe(6);
+  expect(selection.focusNode).toBe(node);
+  expect(selection.focusOffset).toBe(0);
+  expect(resolveQuoteSelection()).toEqual(original);
+  expect([editor.value, editor.selectionStart, editor.selectionEnd, editor.selectionDirection])
+    .toEqual(['Keep this draft', 2, 7, 'backward']);
+  expect(bridge.invoke).not.toHaveBeenCalledWith('send_prompt', expect.anything());
+});
+
+it.each(['focus', 'selection', 'blur', 'hidden'])(
+  'drops the palette passage when %s supersedes its delayed return', async reason => {
+    await mount({}, { reply: 'Select another passage' });
+    const transcript = get('.workbench-scroll');
+    const node = get('.turn-feed .md-body p').firstChild!;
+    const selection = document.getSelection()!;
+    const flush = holdFocusFrames();
+    act(() => {
+      transcript.focus();
+      selection.setBaseAndExtent(node, 0, node, 6);
+    });
+    await key('k', { ctrlKey: true, code: 'KeyK' }, transcript);
+    const palette = get('.palette-search-input');
+    act(() => {
+      palette.focus();
+      selection.removeAllRanges();
+      if (reason === 'blur') window.dispatchEvent(new Event('blur'));
+      if (reason === 'hidden') window.dispatchEvent(new Event('truongcode-tray-visibility'));
+    });
+    await key('Escape', {}, palette);
+    if (reason === 'selection') selection.setBaseAndExtent(node, 7, node, 14);
+    if (reason === 'focus') act(() => get('.turn-copy-button').focus());
+    flush();
+    expect(selection.toString()).toBe(reason === 'selection' ? 'another' : '');
+    if (reason === 'focus') expect(document.activeElement).toBe(get('.turn-copy-button'));
+  });
 
 it.each([
   ['Find', 'f', 'KeyF', '.find-input'],
@@ -1273,6 +1389,39 @@ it.each(['compact', 'expanded'] as const)('restores only explicit %s disclosures
     expect(bridge.invoke.mock.calls.some(([cmd]) => cmd === 'send_prompt' || cmd === 'run_tool')).toBe(false);
   } finally {
     digest.mockRestore();
+  }
+});
+
+it('stages a new Windows reading visit through typing and completes it for keyboard navigation', async () => {
+  vi.stubGlobal('navigator', { platform: 'Win32', userAgent: 'Windows NT' });
+  vi.stubGlobal('requestAnimationFrame', vi.fn(() => 42));
+  vi.stubGlobal('cancelAnimationFrame', vi.fn());
+  const digests = vi.spyOn(crypto.subtle, 'digest');
+  const reads = vi.spyOn(Storage.prototype, 'getItem');
+  const chat = session();
+  const id = (i: number) => '11111111-1111-4111-8111-' + String(i).padStart(12, '0');
+  displayed = snapshot({ session: chat, sessions: [chat], messages: Array.from({ length: 192 }, (_, i) => [
+    userMessage(id(2 * i), 'Question ' + i, NOW + 2 * i),
+    assistantMessage(id(2 * i + 1), [textPart('Reply ' + i)], NOW + 2 * i + 1),
+  ]).flat() });
+  localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ rememberTranscriptPosition: true, screenReader: 'off' }));
+  try {
+    await act(async () => root.render(createElement(App)));
+    await act(async () => { await Promise.all(digests.mock.results.map(result => result.value)); });
+    const turns = get('.turns');
+    expect(turns.dataset.turnStart).toBe('160');
+    const last = turns.lastElementChild;
+    await type('textarea.composer-input', 'Draft stays here');
+    expect(turns.children).toHaveLength(32);
+    await key('Home', {}, get('.workbench-scroll'));
+    expect(turns.children).toHaveLength(192);
+    expect(turns.lastElementChild).toBe(last);
+    expect(turns.firstElementChild?.textContent).toContain('Question 0');
+    expect(get('textarea.composer-input')).toHaveProperty('value', 'Draft stays here');
+    expect(reads.mock.calls.filter(([name]) => name === TRANSCRIPT_PLACES_KEY)).toHaveLength(1);
+  } finally {
+    digests.mockRestore();
+    reads.mockRestore();
   }
 });
 

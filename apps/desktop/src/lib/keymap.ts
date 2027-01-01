@@ -2245,7 +2245,7 @@ const FIXED_SHORTCUT_ROWS: readonly FixedShortcutDef[] = [
     id: 'composerDictation',
     group: 'composer',
     label: 'Dictate into draft',
-    description: 'Start on-device dictation in the focused prompt or finish for review',
+    description: 'Tap to toggle on-device dictation or hold to talk. Review the words in the focused draft.',
     keys: { mac: ['⇧⌘M'], other: ['Ctrl+Shift+M'] },
   },
   {

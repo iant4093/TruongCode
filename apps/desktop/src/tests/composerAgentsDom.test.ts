@@ -88,6 +88,9 @@ describe('Composer — custom primary agent picker + @agents (T65)', () => {
     agent?: string;
     onAgent?: (agentId: string) => void;
     busy?: boolean;
+    statusText?: string;
+    todo?: boolean;
+    goal?: boolean;
     onBackgroundShells?: () => void;
     backgroundShellKey?: string;
     backgroundShellLaunch?: number | null;
@@ -117,7 +120,9 @@ describe('Composer — custom primary agent picker + @agents (T65)', () => {
       onChange,
       busy: options.busy ?? false,
       cancelling: false,
-      statusText: '',
+      statusText: options.statusText ?? '',
+      goalIndicator: options.goal && createElement('button', { className: 'goal-indicator' }, 'Goal'),
+      todoIndicator: options.todo && createElement('button', { className: 'todo-indicator' }, 'Tasks'),
       canSend: options.canSend ?? false,
       locked: options.locked ?? false,
       focusSignal: 0,
@@ -507,6 +512,59 @@ describe('Composer — custom primary agent picker + @agents (T65)', () => {
     expect(domOverlayOpen(document)).toBe(false);
     expect(document.activeElement).toBe(button);
     expect(onAgent).not.toHaveBeenCalled();
+  });
+
+  it('reserves the shortcut row through tool updates and delayed shell actions without hiding goal or task controls', async () => {
+    const { readFileSync } = await import('node:fs' as string) as { readFileSync(path: string, encoding: 'utf8'): string };
+    const { resolve } = await import('node:path' as string) as { resolve(...parts: string[]): string };
+    const css = readFileSync(resolve(expect.getState().testPath!, '../../styles/workbench.css'), 'utf8');
+    const style = document.createElement('style');
+    // jsdom has no container geometry. Apply the narrow layout to actual composer controls.
+    const layout = (width: number) => {
+      style.textContent = [...css.matchAll(/@container shell-status \(max-width: (\d+)px\) \{([\s\S]*?)\n\}/g)]
+        .filter(([, limit]) => width <= Number(limit)).map(([, , rules]) => rules).join('\n');
+    };
+    layout(390);
+    document.head.append(style);
+    const hint = () => container.querySelector<HTMLElement>('.composer-hint')!;
+    const status = () => container.querySelector<HTMLElement>('.composer-status')!;
+    try {
+      const value = 'Do not replace this draft';
+      for (const statusText of ['Thinking…', 'Preparing tool call · 32 KiB', '2 agents running', 'Responding…']) {
+        render({ value, busy: true, statusText });
+        expect(getComputedStyle(hint()).flexBasis).toBe('100%');
+        expect(hint().title).toBe(hint().textContent);
+        expect(status().textContent).toBe(statusText);
+        expect(status().querySelector('span:last-child')?.getAttribute('title')).toBe(statusText);
+        expect(container.querySelector('textarea')?.value).toBe(value);
+      }
+      const shell = { onBackgroundShells: noop, backgroundShellLaunch: Date.now() - 2000 };
+      render({ value, busy: true, ...shell });
+      expect(getComputedStyle(hint()).flexBasis).toBe('100%');
+      expect(container.querySelector('.background-shell-hint')?.getAttribute('aria-keyshortcuts')).toBe('Control+B');
+      for (const controls of [{}, shell]) {
+        render({ value, busy: true, todo: true, ...controls });
+        expect(getComputedStyle(container.querySelector('.todo-indicator')!).flexGrow).toBe('1');
+      }
+      for (const options of [{ todo: true }, { goal: true }, { todo: true, goal: true }]) {
+        render({ value, busy: true, ...options });
+        expect(getComputedStyle(hint()).flexBasis).not.toBe('100%');
+        expect(container.querySelectorAll('.goal-indicator, .todo-indicator, .background-shell-hint'))
+          .toHaveLength(options.goal && options.todo ? 2 : 1);
+      }
+      for (const backgroundShellShortcut of [true, false]) {
+        render({ value, busy: true, goal: true, todo: true, ...shell, backgroundShellShortcut });
+        expect(getComputedStyle(hint()).display).toBe('none');
+        const action = container.querySelector<HTMLElement>('.background-shell-hint')!;
+        expect(action.getAttribute('aria-label')).toBe('Move to background');
+        expect(action.querySelector('kbd')?.textContent).toBe(backgroundShellShortcut ? 'Ctrl+B' : undefined);
+        expect(container.querySelectorAll('.goal-indicator, .todo-indicator')).toHaveLength(2);
+        layout(300);
+        expect(getComputedStyle(action.querySelector(backgroundShellShortcut ? 'kbd' : 'svg')!).display).not.toBe('none');
+      }
+    } finally {
+      style.remove();
+    }
   });
 
   it('delays only the hint, preserves a live deadline and never reuses a retired gesture', () => {

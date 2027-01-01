@@ -89,6 +89,25 @@ it('answers the exact initial challenge once for a clean window and locks input 
   expect(dialog()).toBeNull();
 });
 
+it('keeps the native close challenge live during hidden updates and restores the reviewed draft', async () => {
+  await edit('draft to keep');
+  const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+  await notice(null);
+  await notice(challenge);
+  expect(choices()).toEqual(['review']);
+  expect(host.read).not.toHaveBeenCalled();
+  hidden.mockReturnValue(false);
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+  expect(host.read).toHaveBeenCalledOnce();
+  expect(document.activeElement).toBe(button('Keep editing'));
+  await key('Escape');
+  expect(choices()).toEqual(['review', 'keep']);
+  expect([field().value, field().selectionStart, field().selectionEnd, field().selectionDirection])
+    .toEqual(['draft to keep', 2, 7, 'backward']);
+  expect(host.send).not.toHaveBeenCalled();
+});
+
 it('keeps a private draft and selection on Escape including after repeated requests and a refresh', async () => {
   await edit('unsent local text');
   await key('w', { metaKey: true });

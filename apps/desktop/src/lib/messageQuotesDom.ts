@@ -62,7 +62,12 @@ export function sameTranscriptSelection(before: QuoteDraft, after: QuoteDraft): 
 export function currentTranscriptSelection(captured: QuoteDraft) {
   const current = resolveQuoteSelection();
   if (!current || !sameTranscriptSelection(captured, current)) return;
-  const proof = transcriptRanges.get(current)!;
+  return visibleTranscriptRange(current);
+}
+
+function visibleTranscriptRange(current: QuoteDraft) {
+  const proof = transcriptRanges.get(current);
+  if (!proof) return;
   if (!proof.article.isConnected || proof.body?.closest('details:not([open])')) return;
   if ([proof.anchor, proof.focus, proof.code].some(node => {
     if (!node) return false;
@@ -71,6 +76,48 @@ export function currentTranscriptSelection(captured: QuoteDraft) {
       el.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) === false;
   })) return;
   return proof;
+}
+
+/** Resume one selected question or answer on plain palette dismissal.
+ * Never search by text. A repeated passage in a refreshed turn is distinct. */
+export function captureTranscriptPaletteSelection(reader: HTMLElement | null) {
+  if (!reader || reader.ownerDocument.activeElement !== reader) return;
+  const doc = reader.ownerDocument;
+  const selection = doc.getSelection();
+  const quote = resolveQuoteSelection(selection);
+  if (!selection || !quote?.messageId || !doc.hasFocus()) return;
+  const proof = visibleTranscriptRange(quote);
+  if (!proof?.turn || !proof.owner || !reader.contains(proof.article)) return;
+  const { anchor, from, focus, to, article, container, turn } = proof;
+  const body = quote.role === 'user' ? elementForNode(anchor)?.closest<HTMLElement>('.turn-bubble-text') : proof.body;
+  if (!body || body.dataset.findMessageId !== quote.messageId || !body.contains(focus)) return;
+  const folded = body.classList.contains('is-folded');
+  const range = selection.getRangeAt(0).cloneRange();
+  const { startContainer, startOffset, endContainer, endOffset } = range;
+  // Browser selection text accounts for display whitespace. The DOM
+  // Range is used only to check that the underlying source stayed put.
+  const text = range.toString();
+  let used = false;
+  return () => {
+    if (used) return;
+    used = true;
+    if (doc.activeElement !== reader || !doc.hasFocus() || doc.hidden || !selection.isCollapsed ||
+        !reader.contains(article) || !article.contains(container) || !container.contains(body) ||
+        !body.contains(anchor) || !body.contains(focus) || body.dataset.findMessageId !== quote.messageId ||
+        body.classList.contains('is-folded') !== folded || !visibleTranscriptRange(quote)) return;
+    const owner = transcriptOwners.get(article);
+    if (!owner || owner.key !== proof.owner || (owner.turn !== turn &&
+        !(quote.role === 'user' && turn.request && owner.turn.request === turn.request))) return;
+    for (const node of [anchor, focus]) {
+      const source = resolveQuoteAnchor(elementForNode(node));
+      if (source?.container !== container || source.role !== quote.role ||
+          source.turnId !== quote.turnId || source.messageId !== quote.messageId) return;
+    }
+    if (range.startContainer !== startContainer || range.startOffset !== startOffset ||
+        range.endContainer !== endContainer || range.endOffset !== endOffset || range.toString() !== text) return;
+    try { selection.setBaseAndExtent(anchor, from, focus, to); }
+    catch { /* The browser discarded the range as the palette closed. */ }
+  };
 }
 
 /** Which message zone a right-click target belongs to (for Quote message). */
@@ -353,6 +400,21 @@ function reviewSelectionAnchorForNode(node: Node | null): ReviewSelectionAnchor 
   if (typeof pane.isConnected === 'boolean' && !pane.isConnected) return null;
   if (body.closest(REVIEW_QUOTE_SELECTOR) !== pane) return null;
   return { pane, body, chunk };
+}
+
+// Keep the diff, its key handlers and the renderer in the lazy Review
+// bundle. The shell asks only the focused, mounted pane for a return.
+const reviewRanges = new WeakMap<HTMLElement, () => (() => void) | undefined>();
+
+export function registerReviewPaletteSelection(pane: HTMLElement, capture: () => (() => void) | undefined) {
+  reviewRanges.set(pane, capture);
+  return () => {
+    if (reviewRanges.get(pane) === capture) reviewRanges.delete(pane);
+  };
+}
+
+export function captureReviewPaletteSelection(anchor: HTMLElement | null) {
+  return anchor ? reviewRanges.get(anchor)?.() : undefined;
 }
 
 // Only the on-screen actions own these identities. A quote sent to the

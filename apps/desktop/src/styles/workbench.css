@@ -1081,6 +1081,13 @@
   font-size: 12.5px;
 }
 
+/* Keep the prompt in place through waiting, collapsed reasoning and the
+   first line of text. Allow 24px for readable prose and 30px for Copy
+   and its spacing. Longer replies and expanded details still grow. */
+.turn.is-streaming > .turn-response:has(> .thinking-row:not(.image-sending-row), > .turn-feed) {
+  min-height: 54px;
+}
+
 .thinking-dots {
   display: inline-flex;
   align-items: center;
@@ -14735,6 +14742,7 @@ html:is([data-text-rendering='legibility'], [data-text-rendering='precision'])
   line-height: 1.45;
 }
 .diagnostic-replay p { margin: 0; }
+.diagnostic-controls .replay-detail { flex: 1 0 100%; min-width: 0; overflow-wrap: anywhere; }
 .diagnostic-replay > .button { justify-self: start; }
 .diagnostic-replay [role="alert"] { color: var(--danger-text); }
 
@@ -38248,20 +38256,29 @@ button.turn-document:focus-visible { outline: 2px solid var(--text-secondary); }
 }
 @keyframes shell-hint-in { from { opacity: 0; } }
 .shell-hint-compact { display: none; }
-/* Keep the existing two-line footer stable across a short launch and
-   a delayed hint, including while controls are enlarged by UI zoom. */
-@container shell-status (max-width: 270px) {
+/* Keep the queue shortcut on its own line when tool progress or a
+   delayed shell action would otherwise move the editor and Stop. */
+@container shell-status (max-width: 400px) {
   .composer-meta:not(:has(.todo-indicator, .goal-indicator)) .composer-hint { flex-basis: 100%; }
 }
-@container shell-status (270px < width <= 480px) {
+@container shell-status (400px < width <= 480px) {
   .composer-meta:has(.background-shell-hint) .composer-hint { display: none; }
 }
-@container shell-status (max-width: 320px) {
+@container shell-status (max-width: 480px) {
+  .composer-meta:has(.todo-indicator, .goal-indicator):has(.background-shell-hint) .composer-hint,
+  .composer-meta:has(.todo-indicator, .goal-indicator) .background-shell-hint > span { display: none; }
+  .composer-meta:has(.todo-indicator, .goal-indicator) .background-shell-hint > .shell-hint-compact { display: inline; }
+  /* Truncate the task title first, keeping the count and live status. */
+  .composer-meta:not(:has(.goal-indicator)) .todo-indicator { flex: 1 1 64px; }
+}
+@container shell-status (max-width: 360px) {
   .background-shell-hint > span { display: none; }
   .background-shell-hint > .shell-hint-compact { display: inline; }
 }
 @container shell-status (max-width: 230px) {
-  .composer-meta:not(:has(.todo-indicator, .goal-indicator)) .background-shell-hint:not(:has(kbd)) > svg,
+  .composer-meta:not(:has(.todo-indicator, .goal-indicator)) .background-shell-hint:not(:has(kbd)) > svg { display: none; }
+}
+@container shell-status (max-width: 320px) {
   .composer-meta:has(.todo-indicator, .goal-indicator) .background-shell-hint:has(kbd) > svg,
   .composer-meta:has(.todo-indicator, .goal-indicator) .background-shell-hint > .shell-hint-compact { display: none; }
 }

@@ -975,6 +975,9 @@ function TurnCardImpl({
     event.stopPropagation();
     const doc = card.ownerDocument;
     const originalFocus = doc.activeElement;
+    const transcript = selection && card.closest<HTMLElement>('.workbench-scroll');
+    const composer = composerFallback();
+    let quoting = false;
     let menuRoot: HTMLElement | null = null;
     const current = () => messageMenu.current?.id === id && card.isConnected && card.contains(target) &&
       windowVisible() && !getContextMenuRequest() && !target.closest('[hidden], [inert], [aria-hidden="true"]') &&
@@ -1030,12 +1033,14 @@ function TurnCardImpl({
       'quote-message': {
         restoreFocusOnSelect: true,
         onSelect: () => {
+          quoting = true;
           if (messageQuote !== null) onQuote(messageQuote);
         },
       },
       'quote-selection': {
         restoreFocusOnSelect: true,
         onSelect: () => {
+          quoting = true;
           if (selectionQuote && selectedQuote && dispatch() && currentTranscriptSelection(selectedQuote)) {
             onQuote(selectionQuote);
           }
@@ -1088,7 +1093,20 @@ function TurnCardImpl({
         if (selection) selection.focusItem(item, options);
         else item.focus(options);
       },
-      fallbackFocus: composerFallback(),
+      fallbackFocus: composer,
+      // A selected passage belongs to the reader. Focusing the editor
+      // on cancellation would replace it with the draft's own selection.
+      restoreFocus: selection && transcript && originalFocus === transcript ? () => {
+        if (!current() || !doc.hasFocus() || !transcript.contains(card)) return;
+        if (quoting) {
+          // A deliberate Quote still returns to the original composer.
+          if (composer?.isConnected && (doc.activeElement === doc.body || menuRoot?.contains(doc.activeElement))) {
+            composer.focus({ preventScroll: true });
+          }
+        } else if (menuRoot?.contains(doc.activeElement) && selection.current()) {
+          selection.focusItem(transcript, { preventScroll: true });
+        }
+      } : undefined,
       sections,
     });
     messageMenu.current = { id, owner: galleryOwner, source: isRequest && turn.request ? turn.request : turn };
