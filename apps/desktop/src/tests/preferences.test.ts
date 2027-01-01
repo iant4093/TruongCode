@@ -1071,25 +1071,45 @@ describe('document application: zoom, reduce motion, colour scheme', () => {
       .filter(([, , rules]) => /\bzoom:\s*var\(--ui-zoom,\s*1\);/.test(rules))
       .map(([, selector]) => selector.trim());
     const { window } = new JSDOM(`<html data-zoom="120"><body><main id="root">
-      <div class="app-window-frame" id="frame"><div class="modal-backdrop"><div class="side-question"></div></div></div>
+      <div class="app-window-frame" id="frame">
+        <div class="modal-backdrop"><div class="side-question"></div></div>
+        <div class="modal-backdrop"><div class="workspace-dialog"></div></div>
+        <div class="palette-backdrop"><div class="palette-panel message-nav queue-picker"></div></div>
+        <div class="palette-backdrop"><div class="palette-panel mcp-picker"></div></div>
+        <div class="palette-backdrop"><div class="palette-panel palette-worktrees"></div></div>
+      </div>
       <div class="palette-backdrop">
         <div class="palette-panel" id="command"></div>
         <div class="palette-panel quick-open-panel" id="files"></div>
         <div class="palette-panel message-nav" id="jump"></div>
-        <div class="palette-panel message-nav queue-picker"></div>
-        <div class="palette-panel mcp-picker"></div><div class="palette-panel palette-worktrees"></div>
+        <div class="palette-panel message-nav queue-picker" id="queue"></div>
+        <div class="palette-panel mcp-picker" id="mcp"></div>
+        <div class="palette-panel palette-worktrees" id="worktrees"></div>
       </div>
+      <div id="wrapper"><div class="palette-backdrop"><div class="palette-panel message-nav" id="fork"></div></div></div>
       <div class="model-picker-backdrop"><div class="model-picker-panel" id="models"></div></div>
       <div class="modal-backdrop">
         <div class="rename-dialog" id="rename"></div><div class="side-question" id="ask"></div>
         <div class="delete-dialog" id="delete" aria-labelledby="delete-session-title"></div>
         <div class="delete-dialog" aria-labelledby="command-delete-title"></div>
+        <div class="move-session-dialog" id="move"></div><div class="fork-review" id="review"></div>
+        <div class="workspace-dialog" id="workspace"><button class="workspace-browse"></button></div>
       </div>
       <div class="context-menu"></div><div class="toast-stack"></div>
-    </main><div class="palette-backdrop"><div class="palette-panel message-nav"></div></div></body></html>`);
+    </main><div class="palette-backdrop"><div class="palette-panel message-nav"></div></div>
+    <div class="modal-backdrop"><div class="workspace-dialog"></div></div></body></html>`);
     try {
-      const scaled = window.document.querySelectorAll(selectors.join(','));
-      expect([...scaled].map(element => element.id)).toEqual(['frame', 'command', 'files', 'jump', 'models', 'rename', 'ask', 'delete']);
+      const scaled = () => [...window.document.querySelectorAll(selectors.join(','))].map(element => element.id);
+      const visible = ['frame', 'command', 'files', 'jump', 'queue', 'mcp', 'worktrees', 'fork',
+        'models', 'rename', 'ask', 'delete', 'move', 'review', 'workspace'];
+      expect(scaled()).toEqual(visible);
+      const wrapper = window.document.getElementById('wrapper')!;
+      for (const state of ['hidden', 'inert', 'aria-hidden']) {
+        wrapper.setAttribute(state, 'true');
+        expect(scaled()).toEqual(visible.filter(id => id !== 'fork'));
+        wrapper.removeAttribute(state);
+        expect(scaled()).toEqual(visible);
+      }
     } finally {
       window.close();
     }

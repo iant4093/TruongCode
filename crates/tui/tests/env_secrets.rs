@@ -1564,3 +1564,6 @@ async fn invalid_credentials_withhold_even_short_results_without_data_in_errors(
     assert!(!message.contains("sample-secret"));
     assert!(!message.contains("private.txt"));
 }
+
+#[path = "env_secrets/edit_preflight.rs"]
+mod edit_preflight;

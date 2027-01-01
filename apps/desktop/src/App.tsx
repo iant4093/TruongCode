@@ -1656,7 +1656,7 @@ interface AppState {
   rewinding: boolean;
   rewindError: string | null;
   /** T89: session whose Move to workspace… dialog is open (null when closed). */
-  moveTarget: { sessionId: string; title: string; proposal?: ProposedMove } | null;
+  moveTarget: { sessionId: string; title: string; proposal?: ProposedMove; returnToPrompt?: () => void } | null;
   /** T89: move_session IPC in flight. */
   moving: boolean;
   /** T89: last move host failure, shown inline in the dialog. */
@@ -12775,7 +12775,7 @@ export function App() {
    * cross-project rows too (no project switch first). A running/starting
    * target is refused with the same hint the disabled menu item shows.
    */
-  function openMoveDialog(sessionId: string, title: string, proposal?: ProposedMove) {
+  function openMoveDialog(sessionId: string, title: string, proposal?: ProposedMove, anchor?: HTMLElement | null) {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure || isUpdateInFlight(cur.update.phase)) {
       return;
@@ -12787,9 +12787,10 @@ export function App() {
       pushToast('info', MOVE_BUSY_HINT);
       return;
     }
+    const returnToPrompt = proposal ? undefined : sessionActionReturn(anchor, sessionId);
     update((s) => ({
       ...s,
-      moveTarget: { sessionId, title, proposal },
+      moveTarget: { sessionId, title, proposal, returnToPrompt },
       moving: false,
       moveError: null,
       sessionMenu: null,
@@ -12819,15 +12820,13 @@ export function App() {
   }
 
   /** Close the Move session dialog unless a move is already in flight. */
-  function closeMoveDialog() {
-    if (ref.current.moving) return;
-    const proposal = ref.current.moveTarget?.proposal;
+  function closeMoveDialog(reason?: 'backdrop') {
+    const target = ref.current.moveTarget;
+    if (!target || target !== state.moveTarget || ref.current.moving) return;
+    const proposal = target.proposal;
     if (proposal) void discardSessionMove(proposal.request_id).catch(() => undefined);
-    update((s) =>
-      s.moveTarget === null && s.moveError === null && !s.moving
-        ? s
-        : { ...s, moveTarget: null, moving: false, moveError: null },
-    );
+    update((s) => ({ ...s, moveTarget: null, moving: false, moveError: null }));
+    if (reason !== 'backdrop') target.returnToPrompt?.();
   }
 
   /**
@@ -14018,14 +14017,7 @@ export function App() {
       pushToast('error', 'That session is no longer available. Refresh the session list.');
       return;
     }
-    // Only the command palette can carry the original composer through
-    // this confirmation. Its native selection survives while it is inert.
-    const revision = cur.composerRevision;
-    const returnToPrompt = anchor instanceof HTMLTextAreaElement && anchor.matches('.composer-input') &&
-      cur.view === 'workbench' && !cur.shellMode && cur.board.activeSessionId === sessionId
-      ? pickerFocusReturn(anchor, () => ref.current.composerRevision === revision &&
-          composeInput.target.current?.field === anchor && !anchor.readOnly && !anchor.dataset.composing)
-      : undefined;
+    const returnToPrompt = sessionActionReturn(anchor, sessionId);
     update((s) => ({
       ...s,
       deleteTarget: { id: session.id, title: sessionTitle(session), review, reviewId: null, returnToPrompt },
@@ -15120,6 +15112,18 @@ export function App() {
     const onRefused = pickerFocusReturn(paletteReturnFocusRef.current);
     closePalette(false);
     void handleOpenSession(row.id, { projectResult: { row, source }, restoreArchived: { onRefused } });
+  }
+
+  // Only the palette can carry the original composer through a Move or
+  // Delete confirmation. Its native selection survives while it is inert.
+  function sessionActionReturn(anchor: HTMLElement | null | undefined, sessionId: string) {
+    const cur = ref.current;
+    const revision = cur.composerRevision;
+    return anchor instanceof HTMLTextAreaElement && anchor.matches('.composer-input') &&
+      cur.view === 'workbench' && !cur.shellMode && cur.board.activeSessionId === sessionId
+      ? pickerFocusReturn(anchor, () => ref.current.composerRevision === revision &&
+          composeInput.target.current?.field === anchor && !anchor.readOnly && !anchor.dataset.composing)
+      : undefined;
   }
 
   // Returning from a refused action must not steal a later edit, selection,
@@ -19660,7 +19664,7 @@ export function App() {
       }
       case 'move-session':
         if (cur.board.activeSession && !cur.board.activeSession.parent_id) {
-          openMoveDialog(cur.board.activeSession.id, sessionTitle(cur.board.activeSession));
+          openMoveDialog(cur.board.activeSession.id, sessionTitle(cur.board.activeSession), undefined, paletteAnchor);
         }
         return;
       case 'toggle-sidebar':

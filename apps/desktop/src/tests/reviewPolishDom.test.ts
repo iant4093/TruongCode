@@ -628,14 +628,14 @@ describe('Review diff — Copy patch / Copy file patch', () => {
     expect(copyPatch.disabled).toBe(false);
     act(() => copyPatch.click());
     await flush();
-    expect(copyToClipboard).toHaveBeenLastCalledWith(APP_DIFF + UTIL_DIFF);
+    expect(copyToClipboard).toHaveBeenLastCalledWith(APP_DIFF + UTIL_DIFF, expect.any(Function), expect.any(HTMLElement), { exact: true });
     expect(toasts).toEqual([{ kind: 'success', text: 'Patch copied.' }]);
     // Per-file copy uses only the selected file's diff.
     const copyFile = byTestId('review-copy-file-patch');
     expect(copyFile.disabled).toBe(false);
     act(() => copyFile.click());
     await flush();
-    expect(copyToClipboard).toHaveBeenLastCalledWith(APP_DIFF);
+    expect(copyToClipboard).toHaveBeenLastCalledWith(APP_DIFF, expect.any(Function), expect.any(HTMLElement), { exact: true });
     expect(toasts).toEqual([
       { kind: 'success', text: 'Patch copied.' },
       { kind: 'success', text: 'Patch copied.' },
@@ -645,7 +645,7 @@ describe('Review diff — Copy patch / Copy file patch', () => {
     await flush();
     act(() => byTestId('review-copy-file-patch').click());
     await flush();
-    expect(copyToClipboard).toHaveBeenLastCalledWith(UTIL_DIFF);
+    expect(copyToClipboard).toHaveBeenLastCalledWith(UTIL_DIFF, expect.any(Function), expect.any(HTMLElement), { exact: true });
     // A failed clipboard write shows an honest error and never claims success.
     vi.mocked(copyToClipboard).mockResolvedValueOnce(false);
     act(() => byTestId('review-copy-patch').click());
@@ -663,14 +663,14 @@ describe('Review diff — Copy patch / Copy file patch', () => {
     expect(byTestId('review-copy-patch').disabled).toBe(false);
     act(() => byTestId('review-copy-patch').click());
     await flush();
-    expect(copyToClipboard).toHaveBeenLastCalledWith(BINARY_PATCH);
+    expect(copyToClipboard).toHaveBeenLastCalledWith(BINARY_PATCH, expect.any(Function), expect.any(HTMLElement), { exact: true });
     expect(toasts[toasts.length - 1]).toEqual({
       kind: 'success',
       text: 'Patch copied (1 binary file marked).',
     });
     act(() => byTestId('review-copy-file-patch').click());
     await flush();
-    expect(copyToClipboard).toHaveBeenLastCalledWith(BINARY_PATCH);
+    expect(copyToClipboard).toHaveBeenLastCalledWith(BINARY_PATCH, expect.any(Function), expect.any(HTMLElement), { exact: true });
 
     // Empty review → nothing to copy or export.
     act(() => root.unmount());
@@ -937,10 +937,10 @@ describe('Find in changes', () => {
     act(() => byTestId('review-copy-file-patch').click());
     await flush();
     const patch = 'diff --git a/src/value.ts b/src/value.ts\n' + file.diff;
-    expect(copyToClipboard).toHaveBeenLastCalledWith(patch);
+    expect(copyToClipboard).toHaveBeenLastCalledWith(patch, expect.any(Function), expect.any(HTMLElement), { exact: true });
     act(() => byTestId('review-copy-patch').click());
     await flush();
-    expect(copyToClipboard).toHaveBeenLastCalledWith(patch + UTIL_DIFF);
+    expect(copyToClipboard).toHaveBeenLastCalledWith(patch + UTIL_DIFF, expect.any(Function), expect.any(HTMLElement), { exact: true });
     search('@@');
     expect(status()).toBe('No matches');
     expect(current()).toBe('');
@@ -1038,7 +1038,7 @@ describe('Wrap diff lines', () => {
     });
     act(() => byTestId('review-copy-file-patch').click());
     await flush();
-    expect(copyToClipboard).toHaveBeenCalledExactlyOnceWith(APP_DIFF);
+    expect(copyToClipboard).toHaveBeenCalledExactlyOnceWith(APP_DIFF, expect.any(Function), expect.any(HTMLElement), { exact: true });
     expect(reviewChanges).toHaveBeenCalledTimes(1);
     expect(exportReviewPatch).not.toHaveBeenCalled();
   });

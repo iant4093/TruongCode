@@ -300,3 +300,37 @@ fn only_the_explicit_native_host_variable_selects_history_after_resolving_user_r
     }
     assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
 }
+
+#[test]
+fn exact_named_selection_survives_first_publication_without_creating_or_reading_history() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = roots(home.path());
+    let profile = "history/alpha.db";
+    let selected = choose(&paths, profile);
+    let file = selected.history_database_path();
+    let folder = file.parent().unwrap();
+    for dir in [paths.data_dir.parent().unwrap(), &paths.data_dir, folder] {
+        fs::create_dir(dir).unwrap();
+        assert_eq!(choose(&paths, profile), selected);
+        assert!(!file.exists());
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+    }
+    let pending = folder.join("pending");
+    fs::write(&pending, b"opaque marker").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&pending, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    fs::rename(&pending, &file).unwrap();
+    assert_eq!(choose(&paths, profile), selected);
+    assert_eq!(choose(&paths, &file), selected);
+    assert!(!selected.approval_database_path().exists());
+    assert_eq!(fs::read_dir(folder).unwrap().count(), 1);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert_eq!(fs::read(&file).unwrap(), b"opaque marker");
+}

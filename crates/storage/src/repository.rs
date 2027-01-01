@@ -39,6 +39,7 @@ use uuid::Uuid;
 
 use crate::migrations::{LATEST_SCHEMA_VERSION, MIGRATIONS};
 
+mod admission;
 mod approval_authority;
 pub(crate) mod approvals;
 mod chat_image;
@@ -333,84 +334,24 @@ impl SqliteRepository {
         expected: Option<(u64, u64)>,
         configure: impl FnOnce(Connection, (u64, u64)) -> Result<T, StorageError>,
     ) -> Result<Option<T>, StorageError> {
-        use approvals::readonly::{entry, parent_id};
         use rusqlite::OpenFlags;
 
         let path = existing_database_path(path)?;
-        let parent = path.parent().ok_or_else(invalid_history)?;
-        let directory = parent_id(parent).map_err(|_| invalid_history())?;
-        let files = |suffix: &str| {
-            let mut name = path.as_os_str().to_owned();
-            name.push(suffix);
-            entry(Path::new(&name), false).map_err(|_| invalid_history())
+        let Some(admission) = admission::check(&path, expected)? else {
+            return Ok(None);
         };
-        let main = files("")?;
-        let wal = files("-wal")?;
-        let shm = files("-shm")?;
-        let journal = files("-journal")?;
-        let Some((database, metadata)) = main else {
-            if wal.is_none()
-                && shm.is_none()
-                && journal.is_none()
-                && parent_id(parent).map_err(|_| invalid_history())? == directory
-                && files("")?.is_none()
-            {
-                return Ok(None);
-            }
-            return Err(invalid_history());
-        };
-        // A missing SHM is recoverable. Do not touch detached, linked or
-        // incomplete sidecars, or attempt to recover a hot rollback journal.
-        if expected.is_some_and(|id| id != database)
-            || directory.is_none()
-            || metadata.len() < 100
-            || journal.is_some_and(|(_, f)| f.len() != 0 || wal.is_some())
-            || wal
-                .as_ref()
-                .is_some_and(|(_, f)| (1..32).contains(&f.len()))
-            || shm.is_some_and(|(_, f)| wal.is_none() || f.len() == 0 || f.len() % 32768 != 0)
-        {
-            return Err(invalid_history());
-        }
-        if let Some((id, meta)) = wal.filter(|(_, f)| f.len() > 0) {
-            validate_pinned_wal(
-                &path,
-                directory.ok_or_else(invalid_history)?,
-                id,
-                meta.len(),
-                || {},
-            )?;
-        }
-        let verify = || {
-            if parent_id(parent).map_err(|_| invalid_history())? != directory
-                || files("")?.map(|(key, _)| key) != Some(database)
-            {
-                return Err(invalid_history());
-            }
-            Ok(())
-        };
-        verify()?;
-        // Require an intact, previously published profile *before*
-        // opening a writable handle or recovering a WAL index.
-        if history_profile::name(&path)?.is_some() {
-            let (snapshot, reader) =
-                crate::stats::snapshot::Snapshot::open(&path)?.ok_or_else(invalid_history)?;
-            validate_history(&reader)?;
-            snapshot.verify(&reader)?;
-            verify()?;
-        }
         let connection = Connection::open_with_flags(
             &path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
-        verify()?;
+        admission.verify(&path)?;
         history_profile::verify(&path, &connection)?;
         validate_history(&connection)?;
-        verify()?;
-        let result = configure(connection, database)?;
-        verify()?;
+        admission.verify(&path)?;
+        let result = configure(connection, admission.database)?;
+        admission.verify(&path)?;
         Ok(Some(result))
     }
 

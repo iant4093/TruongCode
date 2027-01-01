@@ -15093,12 +15093,14 @@ html[data-zoom] .app-window-frame {
   zoom: var(--ui-zoom, 1);
 }
 
-/* These panels are siblings of the frame through their fixed backdrops.
-   Scale only the panel so backdrop clicks and pointer menus stay in viewport
-   coordinates. Dialogs inside the frame already inherit its zoom. */
-html[data-zoom] #root > .palette-backdrop > .palette-panel:not(.queue-picker, .mcp-picker, .palette-worktrees),
+/* Scale the panel, keeping backdrops and pointer menus in viewport coordinates.
+   Fork keeps its picker mounted in a hideable wrapper during review. Pickers
+   inside the app frame already inherit its zoom. */
+html[data-zoom] #root > .palette-backdrop > .palette-panel,
+html[data-zoom] #root > div:not(.app-window-frame, [hidden], [inert], [aria-hidden="true"]) > .palette-backdrop > .message-nav,
 html[data-zoom] #root > .model-picker-backdrop > .model-picker-panel,
-html[data-zoom] #root > .modal-backdrop > :is(.rename-dialog, .delete-dialog[aria-labelledby="delete-session-title"], .side-question) {
+html[data-zoom] #root > .modal-backdrop > :is(.rename-dialog, .delete-dialog[aria-labelledby="delete-session-title"],
+    .side-question, .move-session-dialog, .fork-review, .workspace-dialog) {
   zoom: var(--ui-zoom, 1);
 }
 

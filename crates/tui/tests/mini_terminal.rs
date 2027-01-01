@@ -19770,3 +19770,107 @@ fn reviewed_terminal_keeps_commands_local_across_tabs_and_both_private_layouts()
         assert!(!String::from_utf8_lossy(&term.bytes).contains("private-provider-value"));
     }
 }
+
+#[test]
+fn simultaneous_history_launches_open_only_the_requested_chats() {
+    for mode in ["mini", "tui"] {
+        for named in [false, true] {
+            for resume in [false, true] {
+                paired_history_start(mode, named, resume);
+            }
+        }
+    }
+}
+
+fn paired_history_start(mode: &str, named: bool, resume: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let (template, _) = Pty::session_fixture(
+        root.path(),
+        "http://127.0.0.1:1",
+        &[mode],
+        None,
+        None,
+        None,
+        None,
+    );
+    let project = template.get_current_dir().unwrap();
+    // Reuse the isolated terminal settings, but give this pair a clean history.
+    let data = root.path().canonicalize().unwrap().join("pair");
+    let profile = "history/alpha.db";
+    let default = data.join("opencode-rs/opencode.db");
+    let path = if named {
+        data.join("opencode-rs").join(profile)
+    } else {
+        default.clone()
+    };
+    let command = || {
+        let mut cmd = Command::new(template.get_program());
+        cmd.current_dir(project)
+            .env_clear()
+            .envs(template.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
+            .env("XDG_DATA_HOME", &data)
+            .args(template.get_args());
+        if named {
+            cmd.env("OPENCODE_RS_DB", profile);
+        }
+        cmd
+    };
+    let mut commands = [command(), command()];
+    let mut expected = Vec::new();
+    let prompt = if mode == "mini" {
+        "Ask or type / for commands"
+    } else {
+        "Ask opencode-rs to build"
+    };
+    let mut frames = [prompt; 2];
+    if resume {
+        let db = SqliteRepository::open_history(&path).unwrap();
+        frames = ["PRIVATE_LEFT_REPLY", "PRIVATE_RIGHT_REPLY"];
+        for (cmd, reply) in commands.iter_mut().zip(frames) {
+            let chat = db
+                .create_session(&NewSession::new(normalize_path(project), "fixture"))
+                .unwrap();
+            let message = Message::text(chat.id, Role::Assistant, reply, chat.created_at);
+            db.append_message(&message).unwrap();
+            cmd.args(["-s", &chat.id.to_string()]);
+            expected.push(message);
+        }
+    } else {
+        let missing = command()
+            .args(["-s", &uuid::Uuid::new_v4().to_string()])
+            .output()
+            .unwrap();
+        assert!(!missing.status.success());
+        assert!(String::from_utf8_lossy(&missing.stderr).contains("was not found"));
+        assert!(!path.exists() && !default.exists());
+    }
+    // Spawn both processes before waiting for either to render. Keep the
+    // first open until both readers have an editable, idle frame.
+    let mut terms = commands.map(|cmd| Pty::attach(cmd, false));
+    for (term, frame) in terms.iter_mut().zip(frames) {
+        term.wait_for_draft_frame(frame);
+    }
+    for (i, term) in terms.iter_mut().enumerate() {
+        term.shutdown();
+        assert!(!Pty::primary(&term.bytes).contains("PRIVATE_"));
+        if resume {
+            assert!(!String::from_utf8_lossy(&term.bytes).contains(frames[1 - i]));
+        }
+    }
+    let db = SqliteRepository::open_existing(&path).unwrap().unwrap();
+    let chats = db.list_sessions().unwrap();
+    assert_eq!(chats.len(), 2);
+    for chat in chats {
+        let messages = db.load_messages(chat.id).unwrap();
+        if resume {
+            assert_eq!(messages.len(), 1);
+            assert!(expected.contains(&messages[0]));
+        } else {
+            assert!(messages.is_empty());
+        }
+    }
+    if named {
+        let authority = SqliteRepository::open_existing(default).unwrap().unwrap();
+        assert!(authority.list_sessions().unwrap().is_empty());
+    }
+}

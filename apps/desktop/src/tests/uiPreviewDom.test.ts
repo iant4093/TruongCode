@@ -61,7 +61,7 @@ it('draws an inert, selectable preview and copies the actual source, including b
   expect(selectedMarkdown(host)?.text).toBe('Activity');
   expect(get('pre').hidden).toBe(true);
   await act(async () => get('[data-code-copy]').click());
-  expect(copyToClipboard).toHaveBeenCalledWith(sketch + '\n');
+  expect(copyToClipboard).toHaveBeenCalledWith(sketch + '\n', expect.any(Function), expect.any(HTMLElement), { exact: true });
   const toggle = get('button.md-ui-toggle');
   toggle.focus();
   toggle.click();

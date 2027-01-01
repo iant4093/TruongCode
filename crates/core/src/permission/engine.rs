@@ -22,8 +22,8 @@
 //! 3. **No matching rule means `Ask`.**
 //! 4. Reading conversation history requires an exact allow for the requested
 //!    virtual path. A generic file read grant still prompts for consent.
-//! 5. Chat control and MCP skill reads require an interactive approval for
-//!    each request. Tool history summaries may also use an exact global grant.
+//! 5. Chat control, earlier compacted text and MCP skill reads require an
+//!    interactive decision each time. Tool categories may use an exact global grant.
 //!    For all [one-time consent](requires_one_time_consent) targets, any deny
 //!    takes precedence. Neither project grants nor automatic modes suffice.
 //! 6. Separately billed classifications require an exact grant for that
@@ -1092,6 +1092,9 @@ fn one_time_consent_description(action: PermissionAction, target: &str) -> Optio
                 "Load this MCP skill once and let its instructions guide this chat, including local commands under your existing permissions."
             })
         }
+        PermissionAction::Read if target == "history://earlier" => Some(
+            "Share earlier messages from this chat with the model once. Only text covered by the saved compaction is eligible. Tool calls and results stay private.",
+        ),
         PermissionAction::Read if target.starts_with("history://calls/") => {
             Some("Show tool categories from this session once. Arguments and results stay private.")
         }
@@ -1160,9 +1163,11 @@ fn evaluate_rules(
         }
     }
     // A saved target does not identify the active turn or connection.
-    // It cannot authorize chat control or remote instructions in a new context.
+    // It cannot authorize chat control, earlier messages or remote instructions in a new context.
     if once_only
-        && (action == PermissionAction::Subagent || normalized_target.starts_with("mcp-skill://"))
+        && (action == PermissionAction::Subagent
+            || normalized_target.starts_with("mcp-skill://")
+            || normalized_target == "history://earlier")
     {
         return PermissionEffect::Ask;
     }

@@ -351,6 +351,75 @@ it('restores a compact draft, expands and copies every character without moving 
   expect(send()).toHaveLength(0);
 });
 
+it.each(['selection', 'owner', 'edit', 'new copy'] as const)(
+  'retires the earlier full draft copy after a change to %s', async (change) => {
+    saveDrafts({ [draftStorageKey(SESSION_ID)]: medium, [draftStorageKey(SESSION_ID_2)]: medium });
+    await mount(false, false, true);
+    const control = '.composer-text-tools [title="Copy full text"]';
+    let finish!: (ok: boolean) => void;
+    const copy = vi.spyOn(clipboardApi, 'copyToClipboard')
+      .mockImplementationOnce(() => new Promise<boolean>(resolve => { finish = resolve; }))
+      .mockResolvedValue(true);
+    try {
+      field().focus();
+      field().setSelectionRange(5, 19, 'backward');
+      await click(control);
+      expect(copy).toHaveBeenCalledExactlyOnceWith(medium, expect.any(Function), field(), { exact: true });
+      const current = copy.mock.calls[0]![1]!;
+      expect(current()).toBe(true);
+      if (change === 'selection') field().setSelectionRange(5, 19, 'forward');
+      if (change === 'edit') {
+        await edit('different');
+        await edit(medium);
+      }
+      if (change === 'owner') {
+        await click('.session-row[data-session-id="' + SESSION_ID_2 + '"]');
+        expect(get('.session-row.is-active')?.dataset.sessionId).toBe(SESSION_ID_2);
+      }
+      if (change === 'new copy') await click(control);
+      expect(current()).toBe(false);
+      const focus = document.activeElement;
+      await act(async () => finish(change !== 'new copy'));
+      expect(document.activeElement).toBe(focus);
+      expect(get(control).getAttribute('aria-label')).toBe(change === 'new copy' ? 'Copied' : 'Copy full text');
+      expect(field().value).toBe(medium);
+      if (change === 'selection') expect(field().selectionDirection).toBe('forward');
+      expect(send()).toEqual([]);
+    } finally { copy.mockRestore(); }
+  },
+);
+
+it('retains original CRLF bytes for a pasted attachment and refuses a normalized fallback', async () => {
+  const write = vi.fn().mockRejectedValueOnce(new Error()).mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText: write }, userAgent: 'Windows', platform: 'Win32' });
+  await mount();
+  await edit('keep this draft');
+  expect(await dispatch('paste', clipboard(large))).toBe(true);
+  await click('.composer-context-button');
+  const control = '.composer-text-tools [title="Copy full text"]';
+  const command = Object.getOwnPropertyDescriptor(document, 'execCommand');
+  const local = vi.fn(() => true);
+  Object.defineProperty(document, 'execCommand', { configurable: true, value: local });
+  try {
+    const preview = get('.composer-context-preview pre');
+    preview.blur();
+    expect(document.activeElement).toBe(document.body);
+    await click(control);
+    expect(document.activeElement).toBe(preview);
+    expect(write).toHaveBeenCalledExactlyOnceWith(large);
+    expect(local).not.toHaveBeenCalled();
+    expect(get(control).getAttribute('aria-label')).toBe('Copy failed');
+    await click(control);
+    expect(write).toHaveBeenLastCalledWith(large);
+    expect(get(control).getAttribute('aria-label')).toBe('Copied');
+    expect(field().value).toBe('keep this draft');
+    expect(send()).toHaveLength(0);
+  } finally {
+    if (command) Object.defineProperty(document, 'execCommand', command);
+    else Reflect.deleteProperty(document, 'execCommand');
+  }
+});
+
 it('reveals a compact preview and its returning trigger without scrolling the draft', async () => {
   await mount();
   await edit('keep this draft');

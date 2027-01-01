@@ -2,6 +2,8 @@
 //! may request fixed tool categories alongside text. No argument, result,
 //! raw name, call ID, reasoning or media is selected from a tool part.
 
+mod earlier;
+pub use earlier::EarlierHistory;
 use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 
@@ -115,8 +117,10 @@ struct Scope<'a> {
     db: &'a Connection,
     workspace: &'a str,
     caller: String,
-    target: String,
+    target: Uuid,
     range: RecallRange,
+    // Set only by earlier_view after revalidating this chat's cutoff in the read transaction.
+    through: Option<i64>,
 }
 
 // Candidate discovery, paging and anchor resolution all recheck both
@@ -130,7 +134,17 @@ const AUTHORIZED: &str = "
 
 const TEXT: &str = "m.role IN ('user','assistant') AND p.kind IN ('text','compaction')";
 
-fn visible_query(suffix: &str) -> String {
+fn visible_query(suffix: &str, earlier: bool) -> String {
+    let authorized = if earlier {
+        // Earlier text never includes prior summaries, calls or the retained live tail.
+        "s.workspace_path=?1 AND s.id=?2 AND s.parent_id IS NULL
+         AND NOT ?3 AND NOT ?5 AND m.seq<=?8 AND p.kind='text'
+         AND CASE WHEN length(CAST(p.payload_json AS BLOB))>262144 THEN 1
+                  WHEN json_valid(p.payload_json) THEN json_extract(p.payload_json,'$.type')='text'
+                  ELSE 0 END"
+    } else {
+        AUTHORIZED
+    };
     format!("
     SELECT p.id, CASE WHEN p.kind='compaction' THEN 'summary'
                       WHEN p.kind='tool_call' THEN 'call' ELSE m.role END,
@@ -167,7 +181,7 @@ fn visible_query(suffix: &str) -> String {
            m.seq,p.seq,m.created_at
     FROM sessions s JOIN messages m ON m.session_id=s.id
     JOIN message_parts p ON p.message_id=m.id
-    WHERE {AUTHORIZED} AND s.id=?4 AND m.created_at BETWEEN ?6 AND ?7
+    WHERE {authorized} AND s.id=?4 AND m.created_at BETWEEN ?6 AND ?7
     AND (({TEXT}) OR (?5 AND m.role='assistant' AND p.kind='tool_call'))
     {suffix}")
 }
@@ -208,7 +222,8 @@ impl<'a> Scope<'a> {
             db,
             workspace,
             caller: caller.to_string(),
-            target: target.to_string(),
+            target,
+            through: None,
             subagents,
             calls,
             range,
@@ -244,19 +259,23 @@ impl<'a> Scope<'a> {
         };
         let (message, part) = boundary.unwrap_or((start, start));
         let (since, until) = self.range.bounds();
-        let sql = visible_query(&format!(
-            "AND (m.seq,p.seq) {comparison} (?8,?9)
-            ORDER BY m.seq {order},p.seq {order} LIMIT ?10 OFFSET ?11"
-        ));
+        let sql = visible_query(
+            &format!(
+                "AND (m.seq,p.seq) {comparison} (?9,?10)
+            ORDER BY m.seq {order},p.seq {order} LIMIT ?11 OFFSET ?12"
+            ),
+            self.through.is_some(),
+        );
         let mut statement = self.db.prepare_cached(&sql)?;
         let mut rows = statement.query(params![
             self.workspace,
             self.caller,
             self.subagents,
-            self.target,
+            self.target.to_string(),
             self.calls,
             since,
             until,
+            self.through,
             message,
             part,
             (limit + 1) as i64,
@@ -533,63 +552,78 @@ impl SqliteRepository {
         view: RecallView,
         subagents: bool,
     ) -> Result<RecallWindow, StorageError> {
-        let (limit, calls, range) = match view {
+        let (limit, calls, range) = view.settings();
+        let mut db = self.lock()?;
+        let tx = db.transaction()?;
+        let scope = Scope::new(&tx, workspace, caller, target, subagents, calls, range);
+        let page = scope.window(start, limit)?;
+        tx.commit()?;
+        Ok(page)
+    }
+}
+
+impl RecallView {
+    fn settings(self) -> (usize, bool, RecallRange) {
+        match self {
             RecallView::Text(n) => (n.clamp(1, 20), false, RecallRange::default()),
             RecallView::WithCalls(n) => (n.clamp(1, 20), true, RecallRange::default()),
             RecallView::Search => (500, false, RecallRange::default()),
             RecallView::SearchRange(range) => (500, false, range),
-        };
-        let mut db = self.lock()?;
-        let tx = db.transaction()?;
-        let scope = Scope::new(&tx, workspace, caller, target, subagents, calls, range);
+        }
+    }
+}
+
+impl Scope<'_> {
+    fn window(&self, start: RecallStart, limit: usize) -> Result<RecallWindow, StorageError> {
         let mut budget = READ_BUDGET;
         let mut page = RecallWindow::default();
         match start {
             RecallStart::Newest { skip } => {
-                page.older = scope.slice(None, false, skip, limit, &mut budget)?;
+                page.older = self.slice(None, false, skip, limit, &mut budget)?;
                 page.newer.more = skip > 0;
             }
-            RecallStart::Oldest => page.newer = scope.slice(None, true, 0, limit, &mut budget)?,
+            RecallStart::Oldest => page.newer = self.slice(None, true, 0, limit, &mut budget)?,
             RecallStart::Before(id) | RecallStart::After(id) | RecallStart::Around(id) => {
-                let (since, until) = range.bounds();
-                let sql = visible_query("AND p.id=?8");
-                let (entry, seq) = tx
+                let (since, until) = self.range.bounds();
+                let sql = visible_query("AND p.id=?9", self.through.is_some());
+                let (entry, seq) = self
+                    .db
                     .query_row(
                         &sql,
                         params![
-                            workspace,
-                            scope.caller,
-                            subagents,
-                            scope.target,
-                            calls,
+                            self.workspace,
+                            self.caller,
+                            self.subagents,
+                            self.target.to_string(),
+                            self.calls,
                             since,
                             until,
+                            self.through,
                             id.to_string()
                         ],
                         |row| Ok((decode(row)?, (row.get(3)?, row.get(4)?))),
                     )
                     .optional()?
-                    .ok_or(StorageError::SessionNotFound(target))?;
+                    .ok_or(StorageError::SessionNotFound(self.target))?;
                 match start {
                     RecallStart::Before(_) => {
-                        page.older = scope.slice(Some(seq), false, 0, limit, &mut budget)?;
+                        page.older = self.slice(Some(seq), false, 0, limit, &mut budget)?;
                         page.newer.more = true;
                     }
                     RecallStart::After(_) => {
-                        page.newer = scope.slice(Some(seq), true, 0, limit, &mut budget)?;
+                        page.newer = self.slice(Some(seq), true, 0, limit, &mut budget)?;
                         page.older.more = true;
                     }
                     _ => {
                         budget = budget.saturating_sub(entry.text.len());
                         page.focus = Some(entry);
                         page.older =
-                            scope.slice(Some(seq), false, 0, (limit - 1) / 2, &mut budget)?;
-                        page.newer = scope.slice(Some(seq), true, 0, limit / 2, &mut budget)?;
+                            self.slice(Some(seq), false, 0, (limit - 1) / 2, &mut budget)?;
+                        page.newer = self.slice(Some(seq), true, 0, limit / 2, &mut budget)?;
                     }
                 }
             }
         }
-        tx.commit()?;
         Ok(page)
     }
 }

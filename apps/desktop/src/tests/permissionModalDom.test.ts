@@ -656,6 +656,23 @@ describe('PermissionModal — T60 accept all in this chat', () => {
     expect(onDecide).toHaveBeenCalledExactlyOnceWith('deny');
   });
 
+  it('asks once before recalling compacted text even in a chat with Accept all', async () => {
+    const { onDecide, onAcceptAllInChat } = render({
+      accessMode: 'acceptAll',
+      request: {
+        ...REQUEST, action: 'read', target: 'history://earlier',
+        description: 'Share earlier messages from this chat with the model once.',
+      },
+    });
+    expect(decisionButtons().map((button) => button.dataset.decision)).toEqual(['allow', 'deny']);
+    expect(container.textContent).toContain('Share earlier messages from this chat with the model once.');
+    await act(async () => { key('a'); key('C'); });
+    expect(onDecide).not.toHaveBeenCalled();
+    expect(onAcceptAllInChat).not.toHaveBeenCalled();
+    await act(async () => key('Escape'));
+    expect(onDecide).toHaveBeenCalledExactlyOnceWith('deny');
+  });
+
   it('offers only explicit decisions for tool summaries even with Accept all enabled', async () => {
     const { onDecide, onAcceptAllInChat } = render({
       accessMode: 'acceptAll',

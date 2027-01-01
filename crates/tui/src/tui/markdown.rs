@@ -88,13 +88,20 @@ pub fn truncate_display(text: &str, max: usize) -> String {
     }
     let mut out = String::new();
     let mut used = 0usize;
-    for ch in text.chars() {
-        let width = char_display_width(ch);
-        if used + width + 1 > max {
-            break;
+    // Clip at the same cluster boundaries as the renderer. Ratatui
+    // excludes newlines from styled_graphemes, so keep them explicitly.
+    'rows: for (index, row) in text.split('\n').enumerate() {
+        if index > 0 {
+            out.push('\n');
         }
-        out.push(ch);
-        used += width;
+        for cluster in Span::raw(row).styled_graphemes(Style::new()) {
+            let width = unit_width(cluster.symbol);
+            if used + width + 1 > max {
+                break 'rows;
+            }
+            out.push_str(cluster.symbol);
+            used += width;
+        }
     }
     out.push('…');
     out
@@ -1803,6 +1810,24 @@ mod tests {
             let _ = render_diff("@@ -1 +1 @@\n-a\n+b", width, &theme);
             let _ = render_text_block("some text here", width, theme.base(), &[Span::raw("> ")]);
         }
+    }
+
+    #[test]
+    fn clipping_keeps_whole_emoji_and_combining_clusters_within_the_cell_budget() {
+        for cluster in ["🇨🇦", "e\u{301}", "👩‍💻", "👍🏽", "界", "✈️"] {
+            let width = Span::raw(cluster).width();
+            let input = format!("ab{cluster}cdef");
+            assert_eq!(truncate_display(&input, 2 + width), "ab…", "{cluster}");
+            assert_eq!(truncate_display(&input, 3 + width), format!("ab{cluster}…"));
+            for budget in 0..=Span::raw(&input).width() + 1 {
+                let clipped = truncate_display(&input, budget);
+                assert!(
+                    Span::raw(clipped.as_str()).width() <= budget,
+                    "{input} @ {budget}"
+                );
+            }
+        }
+        assert_eq!(truncate_display("a\nbcdef", 3), "a\nb…");
     }
 
     #[test]

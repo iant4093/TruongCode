@@ -116,10 +116,13 @@ impl Tool for ListTool {
                 .build();
 
             let mut entries = search::Ranked::new(page);
-            for entry in walker.flatten() {
+            for entry in walker {
                 if ctx.cancel.is_cancelled() {
                     return Err(ToolError::Cancelled);
                 }
+                let Some(entry) = search::walk_entry(entry, &root_display)? else {
+                    continue;
+                };
                 if entry.depth() == 0 {
                     continue;
                 }

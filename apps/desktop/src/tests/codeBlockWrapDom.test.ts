@@ -99,7 +99,7 @@ it('wraps only the selected overflowing fence and preserves source selection and
   expect(pre().querySelector('code')).toBe(code);
   expect(selection.toString()).toBe(source);
   await click(card().querySelector('[data-code-copy]')!);
-  expect(copy).toHaveBeenCalledExactlyOnceWith(source);
+  expect(copy).toHaveBeenCalledExactlyOnceWith(source, expect.any(Function), expect.any(HTMLElement), { exact: true });
 });
 
 it('applies chat defaults to both plain and highlighted blocks, with reversible overrides and no stale rows', async () => {
@@ -114,7 +114,7 @@ it('applies chat defaults to both plain and highlighted blocks, with reversible 
   expect(card(1).querySelector('.md-code-shiki')).not.toBeNull();
   expect([wrapped(), wrapped(1)]).toEqual([true, false]);
   await click(card(1).querySelector('[data-code-copy]')!);
-  expect(copy).toHaveBeenCalledExactlyOnceWith(source);
+  expect(copy).toHaveBeenCalledExactlyOnceWith(source, expect.any(Function), expect.any(HTMLElement), { exact: true });
   await click(wrap(1));
   await act(async () => { shell.removeAttribute('data-wrap-code'); });
   expect([wrapped(), wrapped(1)]).toEqual([false, false]);
@@ -145,7 +145,7 @@ it('tracks each source indent, including tab stops, without changing the selecta
     expect(selected.focusNode).toBe(focus);
   }
   await click(card().querySelector('[data-code-copy]')!);
-  expect(copy).toHaveBeenCalledExactlyOnceWith(code);
+  expect(copy).toHaveBeenCalledExactlyOnceWith(code, expect.any(Function), expect.any(HTMLElement), { exact: true });
 });
 
 it('leaves unindented or oversized plain blocks as one node and bounds repeated indentation', async () => {

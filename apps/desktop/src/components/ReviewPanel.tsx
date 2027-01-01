@@ -144,7 +144,7 @@ import {
   reviewPatchCopiedToast,
   reviewPatchSavedToast,
 } from '../lib/reviewPatch';
-import { copyToClipboard } from '../lib/clipboard';
+import { useButtonCopy } from '../lib/copyAction';
 import { emitToast } from '../lib/toastBus';
 import { QUOTE_COPY, type QuoteDraft } from '../lib/messageQuotes';
 import {
@@ -962,6 +962,7 @@ export function ReviewPanel({
   const openHere = !historical && !!navigation && workspace === navigation.workspace;
   const hunkOwner = useMemo(() => Symbol(), [view, review, selected, canOpenFile, fileRequest,
     native, change, refreshKey, reloadKey, selectedCollapsed, context.view, displayDiff, openHere]);
+  const copyReview = useButtonCopy(hunkOwner);
   useReviewSelection(diffRef, hunkOwner, readySelection, layout.split);
   const [chosen, setChosen] = useState<{ owner: symbol; hunk: HunkChoice }>();
   const chooseHunk = useCallback((hunk?: HunkChoice) => {
@@ -1959,37 +1960,32 @@ export function ReviewPanel({
   };
 
   // --- T92: copy / export patch --------------------------------------------
-  const copyBackup = async (button: HTMLButtonElement, read: () => string | null) => {
+  const copyBackup = (button: HTMLButtonElement, read: () => string | null) => {
     const value = read();
-    const current = () => button.isConnected && value === read();
-    const copied = value && await copyToClipboard(value, current, button);
-    if (button.isConnected) {
+    if (!value) {
+      emitToast('error', 'Could not copy the comment backup. Try again.');
+      return;
+    }
+    void copyReview(button, value, () => value === read(), copied => {
       if (copied) emitToast('success', 'Comment backup copied as JSON');
       else emitToast('error', 'Could not copy the comment backup. Try again.');
-    }
+    });
   };
 
-  const copyPatchText = async (build: ReturnType<typeof buildReviewPatch>) => {
+  const copyPatchText = (button: HTMLButtonElement, build: ReturnType<typeof buildReviewPatch>) => {
     if (!canOpenFile || native !== isTauri()) return;
     if (build.text.length === 0) {
       emitToast('info', 'No patch content to copy.');
       return;
     }
-    const copied = await copyToClipboard(build.text);
-    if (!copied) {
-      emitToast('error', 'Couldn’t copy the patch.');
-      return;
-    }
-    emitToast('success', reviewPatchCopiedToast(build));
-  };
-
-  const handleCopyPatch = () => {
-    void copyPatchText(patchBuild);
-  };
-
-  const handleCopyFilePatch = () => {
-    if (filePatchBuild === null) return;
-    void copyPatchText(filePatchBuild);
+    const sequence = requestRef.current;
+    const current = () => native === isTauri() && sequence === requestRef.current &&
+      loadedFor.current?.view === view && loadedFor.current?.refreshKey === refreshKey &&
+      loadedFor.current?.reloadKey === reloadKey;
+    void copyReview(button, build.text, current, copied => {
+      if (copied) emitToast('success', reviewPatchCopiedToast(build));
+      else emitToast('error', 'Couldn’t copy the patch.');
+    });
   };
 
   /**
@@ -3055,7 +3051,7 @@ export function ReviewPanel({
                 data-testid="review-copy-patch"
                 aria-describedby={exactPatches ? 'review-line-endings' : undefined}
                 disabled={!patchAvailable}
-                onClick={handleCopyPatch}
+                onClick={event => copyPatchText(event.currentTarget, patchBuild)}
               >
                 <ClipboardCopy size={14} strokeWidth={1.9} aria-hidden="true" />
               </button>
@@ -3639,7 +3635,7 @@ export function ReviewPanel({
                           data-testid="review-copy-file-patch"
                           aria-describedby={changedEndings ? 'review-line-endings' : undefined}
                           disabled={!filePatchAvailable}
-                          onClick={handleCopyFilePatch}
+                          onClick={event => { if (filePatchBuild) copyPatchText(event.currentTarget, filePatchBuild); }}
                         >
                           <Copy size={13} strokeWidth={1.9} aria-hidden="true" />
                         </button>

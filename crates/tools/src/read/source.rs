@@ -38,6 +38,10 @@ impl Source {
         Ok((source, File::from_std(file)))
     }
 
+    pub(super) fn version(&self) -> SourceVersion {
+        self.version
+    }
+
     pub(super) fn len(&self) -> u64 {
         self.version.len
     }

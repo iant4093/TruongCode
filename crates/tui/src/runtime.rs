@@ -1318,7 +1318,14 @@ impl Runtime {
                 })
                 .collect(),
         );
-        let read_pages = opencode_tools::edit::ReadPages::default();
+        let read_pages = opencode_tools::edit::ReadPages::with_transcript({
+            let repo = repository.clone();
+            move |workspace, owner, message, call| {
+                repo.previous_read_output(workspace, owner, message, call)
+                    .ok()
+                    .flatten()
+            }
+        });
         let mut reader =
             workspace_read::WorkspaceRead::new(repository.clone(), env_secret_provider.clone())
                 .with_read_pages(read_pages.clone());

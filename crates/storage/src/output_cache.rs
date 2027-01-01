@@ -28,6 +28,46 @@ pub(crate) fn ensure_table(db: &Connection) -> Result<(), StorageError> {
 }
 
 impl SqliteRepository {
+    /// Look up one ordinary successful read in the result immediately
+    /// following this assistant message. Call IDs alone can be reused across
+    /// requests. Only the live reader holds the matching content hash.
+    pub fn previous_read_output(
+        &self,
+        workspace: &str,
+        session: Uuid,
+        assistant: Uuid,
+        call: &str,
+    ) -> Result<Option<String>, StorageError> {
+        let db = self.lock()?;
+        let mut statement = db.prepare_cached(
+            "SELECT json_extract(p.payload_json,'$.output')
+             FROM messages a JOIN sessions s ON s.id=a.session_id
+             JOIN messages r ON r.session_id=a.session_id AND r.seq=a.seq+1
+             JOIN message_parts p ON p.message_id=r.id
+             WHERE s.workspace_path=?1 AND s.id=?2 AND a.id=?3
+               AND a.role='assistant' AND r.role='tool' AND p.kind='tool_result'
+               AND length(CAST(p.payload_json AS BLOB))<=524288
+               AND json_extract(p.payload_json,'$.type')='tool_result'
+               AND json_extract(p.payload_json,'$.name')='read'
+               AND json_extract(p.payload_json,'$.call_id')=?4
+               AND json_extract(p.payload_json,'$.is_error')=0
+               AND json_extract(p.payload_json,'$.truncated')=0
+               AND coalesce(json_extract(p.payload_json,'$.cancelled'),0)=0
+             LIMIT 2",
+        )?;
+        let mut rows = statement.query(params![
+            workspace,
+            session.to_string(),
+            assistant.to_string(),
+            call
+        ])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let output: String = row.get(0)?;
+        Ok((rows.next()?.is_none()).then_some(output))
+    }
+
     /// Cache an already-redacted tool result against its persisted assistant.
     pub fn cache_output(
         &self,

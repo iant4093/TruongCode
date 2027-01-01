@@ -57,6 +57,7 @@ import { StoredPrompt } from './AttachmentContext';
 import { historyContext } from '../lib/localContextHistory';
 import { liveRun } from '../lib/liveText';
 import { copyToClipboard } from '../lib/clipboard';
+import { useButtonCopy } from '../lib/copyAction';
 import { estimateContextMenuHeight, messageMenuSections } from '../lib/contextMenu';
 import { composerFallback, findCodeBlockText, pointFromElement, selectElementText } from '../lib/fieldEdit';
 import { completePromptLink, oversizedPrompt, promptChunks, promptPreview } from '../lib/promptLayout';
@@ -833,6 +834,7 @@ function TurnCardImpl({
   const [copyState, setCopyState] = useState<CopyState>('idle');
   const copyTimer = useRef<number | null>(null);
   const galleryOwner = JSON.stringify([navigation?.workspace, navigation?.sessionId, turn.id, turn.request?.id]);
+  const copyResponse = useButtonCopy(turn, galleryOwner);
   const article = useRef<HTMLElement>(null);
   const messageMenu = useRef<{ id: number; owner: string; source: TurnRequest | TurnView } | null>(null);
 
@@ -851,26 +853,31 @@ function TurnCardImpl({
         (previous.source !== turn.request && previous.source !== turn))) retireMessageMenu();
   }, [turn, galleryOwner]);
 
-  useEffect(
-    () => () => {
-      retireMessageMenu();
-      if (copyTimer.current !== null) {
-        window.clearTimeout(copyTimer.current);
-      }
-    },
-    [],
-  );
+  useEffect(() => () => retireMessageMenu(), []);
 
-  async function handleCopy() {
-    const ok = await copyToClipboard(turnCopyText(turn));
-    setCopyState(ok ? 'copied' : 'failed');
+  useLayoutEffect(() => {
     if (copyTimer.current !== null) {
-      window.clearTimeout(copyTimer.current);
-    }
-    copyTimer.current = window.setTimeout(() => {
       copyTimer.current = null;
       setCopyState('idle');
-    }, COPY_FEEDBACK_MS);
+    }
+    return () => {
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+    };
+  }, [turn, galleryOwner]);
+
+  function handleCopy(button: HTMLButtonElement) {
+    if (copyTimer.current !== null) {
+      window.clearTimeout(copyTimer.current);
+      copyTimer.current = null;
+      setCopyState('idle');
+    }
+    void copyResponse(button, turnCopyText(turn), () => !!article.current?.contains(button), ok => {
+      setCopyState(ok ? 'copied' : 'failed');
+      copyTimer.current = window.setTimeout(() => {
+        copyTimer.current = null;
+        setCopyState('idle');
+      }, COPY_FEEDBACK_MS);
+    });
   }
 
   function chipMenu(event: ReactKeyboardEvent<HTMLElement> | ReactMouseEvent<HTMLElement>) {
@@ -1012,7 +1019,7 @@ function TurnCardImpl({
       const valid = (fallback?: HTMLTextAreaElement) =>
         permitted(fallback) && (!!fallback || !passage || !!selection?.current());
       try {
-        const ok = await copyToClipboard(text, valid, card);
+        const ok = await copyToClipboard(text, valid, card, { exact: true });
         if (!permitted()) return;
         emitToast(ok ? 'success' : 'error', ok ? success : failure);
         if (!passage && menuRoot) composerFallback()?.focus({ preventScroll: true });
@@ -1380,7 +1387,7 @@ function TurnCardImpl({
               className={`icon-button turn-copy-button${copyState === 'copied' ? ' is-copied' : ''}${
                 copyState === 'failed' ? ' is-failed' : ''
               }`}
-              onClick={() => void handleCopy()}
+              onClick={event => handleCopy(event.currentTarget)}
               aria-label={copyLabel}
               title={copyTitle}
             >

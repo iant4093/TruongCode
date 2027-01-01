@@ -707,3 +707,64 @@ async fn saved_selection_requires_its_current_row_and_preserves_the_palette_draf
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn long_saved_questions_have_distinct_single_line_labels_and_exact_delete_reviews() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    for mini in [false, true] {
+        let mut host = layout(&f, mini).await;
+        let question = format!(
+            "Read the first files?\n\tThen check {}",
+            "appendix ".repeat(14)
+        );
+        let second = format!("Why are tests slow? {}", "investigate ".repeat(11));
+        let first = save(&host, None, &[(&question, "Full private text one")]);
+        save(&host, None, &[(&second, "Full private text two")]);
+        let first_frame = list(&mut host).await;
+        let keys_before = keys(&host);
+        assert_eq!(keys_before.len(), 2);
+        for frame in [
+            first_frame,
+            super::super::fork_picker::draw(&mut host, 58, 18),
+        ] {
+            assert!(
+                frame.contains("Read the first files? Then check"),
+                "{frame}"
+            );
+            assert!(frame.contains("Why are tests slow?"), "{frame}");
+            assert!(
+                frame.contains('…')
+                    && !frame.contains("Long question")
+                    && !frame.contains("Full private text"),
+                "{frame}"
+            );
+        }
+        for (index, key) in keys_before.iter().enumerate() {
+            if index > 0 {
+                plain(&mut host, KeyCode::Down).await;
+            }
+            let frame = draw(&mut host);
+            assert!(frame.contains(&key.id.to_string()), "{frame}");
+            let label = if key.id == first.id {
+                "Read the first files? Then check"
+            } else {
+                "Why are tests slow?"
+            };
+            assert!(frame.contains(&format!("› {label}")), "{frame}");
+            ctrl(&mut host, 'd').await;
+            let preview = draw(&mut host);
+            assert!(
+                preview.contains(label)
+                    && preview.contains(&key.revision.to_string())
+                    && !preview.contains("Full private text"),
+                "{preview}"
+            );
+            plain(&mut host, KeyCode::Esc).await;
+            assert!(draw(&mut host).contains("Saved · /btw"));
+            assert_eq!(keys(&host), keys_before);
+        }
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

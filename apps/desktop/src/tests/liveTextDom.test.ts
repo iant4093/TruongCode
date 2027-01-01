@@ -103,7 +103,7 @@ it('preserves a live reasoning selection, keeps markup inert and copies only the
   render([latest, seed, intermediate, growth], true);
   expect(selection.toString()).toBe('Inspect');
   await act(async () => all('.turn-copy-button')[0].click());
-  expect(copyToClipboard).toHaveBeenCalledExactlyOnceWith(seed.text + '\n\n' + growth.text);
+  expect(copyToClipboard).toHaveBeenCalledExactlyOnceWith(seed.text + '\n\n' + growth.text, expect.any(Function), expect.any(HTMLElement), { exact: true });
 
   const replacement = { ...latest, text: 'Corrected reasoning with a different prefix' };
   render([replacement]);

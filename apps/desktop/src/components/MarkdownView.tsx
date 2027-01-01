@@ -22,7 +22,7 @@ import type { FC, MouseEvent, ReactElement, RefObject } from 'react';
 import { enableUiPreviews } from '../lib/uiPreview';
 import { observeCodeBlocks } from '../lib/codeBlocks';
 import { beginSyntaxPointer, discardSyntaxPointer } from '../lib/syntaxPointer';
-import { copyToClipboard } from '../lib/clipboard';
+import { useButtonCopy } from '../lib/copyAction';
 import {
   bundledLanguage, ensureHighlighter, highlightCode, isHighlighterReady, onThemeRecovery,
 } from '../lib/highlight';
@@ -155,7 +155,8 @@ const MarkdownViewImpl: FC<{
   const [appearance, setAppearance] = useState<{ scope: symbol | null; visible: ReadonlySet<string> }>();
   const visible = useRef<Set<string> | undefined>(undefined);
   const [pageTick, setPageTick] = useState(0);
-  const timers = useRef<Set<number>>(new Set());
+  const copyCode = useButtonCopy(source, findMessageId);
+  const timers = useRef(new Map<HTMLButtonElement, number>());
   const root = useRef<HTMLDivElement>(null);
   const waiting = useRef<(() => void) | undefined>(undefined);
   const repaint = useCallback((languages: string[] = []) => {
@@ -189,15 +190,19 @@ const MarkdownViewImpl: FC<{
     };
   }, [source, scope, defer, appearance]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const pending = timers.current;
     return () => {
-      for (const timer of pending) {
+      for (const [button, timer] of pending) {
         window.clearTimeout(timer);
+        if (button.isConnected) {
+          button.textContent = 'Copy';
+          delete button.dataset.copied;
+        }
       }
       pending.clear();
     };
-  }, []);
+  }, [source, findMessageId]);
 
   // Renames should refresh chips without reparsing every other reply.
   const explicit = useMemo(() => text.includes(SESSION_MENTION_PREFIX), [text]);
@@ -457,7 +462,7 @@ const MarkdownViewImpl: FC<{
     if (marked) return bindInlineFiles(root.current, navigation, openFolder);
   }, [rendered, navigation, openFolder]);
 
-  async function handleClick(event: MouseEvent<HTMLDivElement>) {
+  function handleClick(event: MouseEvent<HTMLDivElement>) {
     const target = event.target instanceof Element ? event.target : null;
     const link = target?.closest<HTMLElement>('[data-reply-link],a[href]');
     if (navigation && link && event.currentTarget.contains(link)) {
@@ -482,20 +487,29 @@ const MarkdownViewImpl: FC<{
     const button = target?.closest<HTMLButtonElement>('[data-code-copy]');
     if (!button || !event.currentTarget.contains(button)) return;
     const block = button.closest('.md-code');
-    const code = block?.querySelector('code')?.textContent ?? '';
-    const ok = await copyToClipboard(code);
-    if (button.isConnected) {
+    const node = block?.querySelector('code');
+    if (!block || !node) return;
+    const code = node.textContent ?? '';
+    const current = () => !!root.current?.contains(block) && block.contains(button) &&
+      block.querySelector('code') === node && node.textContent === code;
+    const previous = timers.current.get(button);
+    if (previous !== undefined) {
+      window.clearTimeout(previous);
+      timers.current.delete(button);
+      button.textContent = 'Copy';
+      delete button.dataset.copied;
+    }
+    void copyCode(button, code, current, ok => {
       button.textContent = ok ? 'Copied' : 'Copy failed';
       button.dataset.copied = ok ? 'true' : 'false';
-    }
-    const timer = window.setTimeout(() => {
-      timers.current.delete(timer);
-      if (button.isConnected) {
-        button.textContent = 'Copy';
-        delete button.dataset.copied;
-      }
-    }, 1600);
-    timers.current.add(timer);
+      timers.current.set(button, window.setTimeout(() => {
+        timers.current.delete(button);
+        if (button.isConnected) {
+          button.textContent = 'Copy';
+          delete button.dataset.copied;
+        }
+      }, 1600));
+    });
   }
 
   // `html` is produced by renderMarkdown: raw HTML is escaped and DOMPurify

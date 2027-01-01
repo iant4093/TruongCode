@@ -456,7 +456,7 @@ it('retires a pending fallback when an editor takes focus even if it returns to 
     return false;
   });
   await menu('copy-message');
-  expect(copy).toHaveBeenCalledExactlyOnceWith(words, expect.any(Function), el.querySelector('.turn'));
+  expect(copy).toHaveBeenCalledExactlyOnceWith(words, expect.any(Function), el.querySelector('.turn'), { exact: true });
 });
 
 it('folds the quoted span alone and keeps every plain word in the original order', () => {
@@ -510,7 +510,7 @@ it('retains exact raw copy and Select all, and applies ordinary quote normalizat
   show();
   const copy = vi.spyOn(clipboard, 'copyToClipboard').mockResolvedValue(true);
   await menu('copy-message');
-  expect(copy).toHaveBeenCalledExactlyOnceWith(raw, expect.any(Function), el.querySelector('.turn'));
+  expect(copy).toHaveBeenCalledExactlyOnceWith(raw, expect.any(Function), el.querySelector('.turn'), { exact: true });
   expect(copy.mock.calls[0][1]!()).toBe(false);
   await menu('quote-message');
   expect(quote).toHaveBeenCalledWith({

@@ -6,6 +6,8 @@ import { ReviewPanel, type ReviewPanelProps } from '../components/ReviewPanel';
 import { reviewChanges, type SessionReview } from '../contract';
 import { subscribeToasts } from '../lib/toastBus';
 import * as clipboard from '../lib/clipboard';
+import { REVIEW_BACKUP_KEY } from '../lib/reviewRecovery';
+import { REVIEW_COMMENTS_STORAGE_KEY } from '../lib/reviewComments';
 
 const native = vi.hoisted(() => ({
   invoke: vi.fn<(name: string, args: Record<string, unknown>) => Promise<unknown>>(),
@@ -202,6 +204,73 @@ it('never promotes a plain browser preview to a native save if the host changes'
   await vi.waitFor(() => expect(committed()).toEqual([['export_reviewed_patch', { saveTicket, path: destination }]]));
 });
 
+it.each(['refresh', 'session', 'file', 'closed', 'newer copy'] as const)(
+  'retires delayed patch fallbacks and feedback after %s, even when the original bytes return', async (change) => {
+    const pending = deferred<boolean>();
+    const copy = vi.spyOn(clipboard, 'copyToClipboard').mockReturnValueOnce(pending.promise).mockResolvedValue(true);
+    try {
+      await render();
+      const target = change === 'file' ? '.review-copy-file-patch' : '[data-testid="review-copy-patch"]';
+      await click(target);
+      const [, guard, anchor, options] = copy.mock.calls[0]!;
+      expect(guard?.()).toBe(true);
+      expect(anchor).toBe(container.querySelector(target));
+      expect(options).toEqual({ exact: true });
+      if (change === 'refresh') await render({ refreshKey: 1 });
+      if (change === 'session') {
+        await render({ sessionId: '10000000-1000-4000-8000-100000000002' });
+        await render({ sessionId: session });
+      }
+      if (change === 'file') {
+        await click('.review-row[data-review-path="b.txt"]');
+        await click('.review-row[data-review-path="a.txt"]');
+      }
+      if (change === 'closed') {
+        await render({ open: false });
+        await render({ open: true });
+      }
+      if (change === 'newer copy') await click('.review-copy-file-patch');
+      expect(guard?.()).toBe(false);
+      const expected = change === 'newer copy' ? ['success'] : [];
+      expect(toasts).toEqual(expected);
+      await act(async () => pending.finish(change !== 'file'));
+      expect(toasts).toEqual(expected);
+      await click(target);
+      expect(toasts).toEqual([...expected, 'success']);
+      expect(approvals()).toEqual([]);
+    } finally { copy.mockRestore(); }
+  },
+);
+
+it('checks the exact saved backup and open disclosure again after a delayed copy', async () => {
+  const backup = (raw: string) => JSON.stringify({
+    version: 1, records: [{ key: REVIEW_COMMENTS_STORAGE_KEY, raw }],
+  });
+  const first = backup('broken 🧪\r\n'), second = backup('changed');
+  localStorage.setItem(REVIEW_BACKUP_KEY, first);
+  await render();
+  const disclosure = container.querySelector<HTMLDetailsElement>('.review-backup')!;
+  disclosure.open = true;
+  const pending = deferred<boolean>();
+  const copy = vi.spyOn(clipboard, 'copyToClipboard').mockReturnValueOnce(pending.promise).mockResolvedValue(true);
+  try {
+    await click('.review-backup button');
+    expect(copy).toHaveBeenCalledExactlyOnceWith(first, expect.any(Function), expect.any(HTMLElement), { exact: true });
+    const guard = copy.mock.calls[0]![1]!;
+    expect(guard()).toBe(true);
+    disclosure.open = false;
+    expect(guard()).toBe(false);
+    localStorage.setItem(REVIEW_BACKUP_KEY, second);
+    disclosure.open = true;
+    expect(guard()).toBe(false);
+    await act(async () => pending.finish(true));
+    expect(toasts).toEqual([]);
+    await click('.review-backup button');
+    expect(copy).toHaveBeenLastCalledWith(second, expect.any(Function), expect.any(HTMLElement), { exact: true });
+    expect(toasts).toEqual(['success']);
+  } finally { copy.mockRestore(); }
+});
+
 it('does not copy or save an older result during refresh or after a failed owner check', async () => {
   const copy = () => container.querySelector<HTMLButtonElement>('[data-testid="review-copy-patch"]');
   const save = () => container.querySelector<HTMLButtonElement>(allExport);
@@ -309,7 +378,7 @@ it.each([
     const current = file();
     await click(selector);
     if (action === 'open') expect(open).toHaveBeenCalledWith(expect.objectContaining({ path: current }), button);
-    if (action === 'copy') expect(copy).toHaveBeenCalledWith(expect.stringContaining('+++ b/' + current));
+    if (action === 'copy') expect(copy).toHaveBeenCalledWith(expect.stringContaining('+++ b/' + current), expect.any(Function), expect.any(HTMLElement), { exact: true });
     if (action === 'context') expect(contexts()).toEqual([['read_review_context', { reviewTicket, path: current }]]);
     if (action === 'export') expect(approvals()).toEqual([['prepare_review_export', {
       reviewTicket, scope: { kind: 'file', path: current },
@@ -557,14 +626,14 @@ it('shows line ending only paths but copies and exports complete original patche
     expect(container.textContent).toContain('Review hides line ending changes');
     expect(container.querySelector(allExport)?.getAttribute('aria-describedby')).toBe('review-line-endings');
     await click('.review-copy-file-patch');
-    expect(copy).toHaveBeenLastCalledWith(first);
+    expect(copy).toHaveBeenLastCalledWith(first, expect.any(Function), expect.any(HTMLElement), { exact: true });
     await click('[data-testid="review-copy-patch"]');
-    expect(copy).toHaveBeenLastCalledWith(first + second);
+    expect(copy).toHaveBeenLastCalledWith(first + second, expect.any(Function), expect.any(HTMLElement), { exact: true });
     await click('.review-row[data-review-path="b.txt"]');
     expect(container.textContent).not.toContain('Only line endings changed.');
     expect(container.textContent).toContain('reviewed b.txt');
     await click('.review-copy-file-patch');
-    expect(copy).toHaveBeenLastCalledWith(second);
+    expect(copy).toHaveBeenLastCalledWith(second, expect.any(Function), expect.any(HTMLElement), { exact: true });
     await click(fileExport);
     await vi.waitFor(() => expect(committed()).toHaveLength(1));
     expect(approvals()).toEqual([['prepare_review_export', { reviewTicket, scope: { kind: 'file', path: 'b.txt' } }]]);

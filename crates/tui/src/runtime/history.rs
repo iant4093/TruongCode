@@ -9,7 +9,10 @@ mod scoped_tests;
 
 use opencode_core::secret_redaction::Redactor;
 use opencode_core::{normalize_path, PermissionAction, ToolContext, ToolError, ToolOutput};
-use opencode_storage::recall::{RecallCursor, RecallRange, RecallView, RECALL_MATCH_LIMIT};
+use opencode_storage::recall::{
+    EarlierHistory, RecallCursor, RecallRange, RecallStart, RecallView, RecallWindow,
+    RECALL_MATCH_LIMIT,
+};
 use opencode_storage::repository::{SqliteRepository, StorageError};
 use opencode_tools::env_secrets::EnvSecretProvider;
 use query::{Frequencies, Matching, Query, Sort};
@@ -76,11 +79,22 @@ pub(super) async fn execute(
         .path
         .strip_prefix("history://")
         .ok_or_else(unavailable)?;
+    let caller = ctx.session_id;
+    let earlier = path == "earlier";
     let id = if path == "search" {
         None
+    } else if earlier {
+        if args.calls || args.subagents {
+            return Err(ToolError::InvalidInput(
+                "history://earlier reads only earlier user and assistant text in this chat.".into(),
+            ));
+        }
+        Some(caller)
     } else {
         Some(Uuid::parse_str(path).map_err(|_| {
-            ToolError::InvalidInput("Use history://search or history://<session UUID>.".into())
+            ToolError::InvalidInput(
+                "Use history://earlier, history://search or history://<session UUID>.".into(),
+            )
         })?)
     };
     let offset = args.offset.unwrap_or(1);
@@ -121,7 +135,8 @@ pub(super) async fn execute(
     }
     if id.is_none() && (args.anchor.is_some() || args.direction.is_some()) {
         return Err(ToolError::InvalidInput(
-            "anchor and direction are only for history://<session UUID>.".into(),
+            "anchor and direction are only for history://earlier or history://<session UUID>."
+                .into(),
         ));
     }
     let start = args.start()?;
@@ -140,18 +155,36 @@ pub(super) async fn execute(
         ));
     }
     let workspace = normalize_path(&ctx.workspace_root);
-    let caller = ctx.session_id;
     let session = repo
         .get_session(caller)
         .map_err(|_| unavailable())?
         .ok_or_else(unavailable)?;
-    if session.parent_id.is_some() || session.workspace_path != workspace || id == Some(caller) {
+    if session.parent_id.is_some()
+        || session.workspace_path != workspace
+        || (id == Some(caller) && !earlier)
+    {
         return Err(unavailable());
     }
-    let target = id.map_or_else(
-        || "history://search".to_owned(),
-        |id| format!("history://{id}"),
-    );
+    let (target, earlier) = if earlier {
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        let db = repo.clone();
+        let scope = workspace.clone();
+        let review = tokio::task::spawn_blocking(move || db.earlier_history(&scope, caller))
+            .await
+            .map_err(|_| unavailable())?
+            .map_err(storage_error)?;
+        ("history://earlier".to_owned(), Some(review))
+    } else {
+        (
+            id.map_or_else(
+                || "history://search".to_owned(),
+                |id| format!("history://{id}"),
+            ),
+            None,
+        )
+    };
     if ctx.cancel.is_cancelled() {
         return Err(ToolError::Cancelled);
     }
@@ -185,6 +218,7 @@ pub(super) async fn execute(
     tokio::task::spawn_blocking(move || {
         let recall = Recall {
             subagents: args.subagents,
+            earlier,
             repo: &repo,
             workspace: &workspace,
             caller,
@@ -217,6 +251,7 @@ struct Recall<'a> {
     workspace: &'a str,
     caller: Uuid,
     redactor: &'a Redactor,
+    earlier: Option<EarlierHistory>,
 }
 
 fn storage_error(_: StorageError) -> ToolError {
@@ -239,6 +274,25 @@ fn match_preview(text: &str, position: usize) -> (usize, String) {
 }
 
 impl Recall<'_> {
+    fn window(
+        &self,
+        id: Uuid,
+        start: RecallStart,
+        view: RecallView,
+    ) -> Result<RecallWindow, ToolError> {
+        match &self.earlier {
+            Some(proof) if id == self.caller && !self.subagents => {
+                self.repo.earlier_view(proof, start, view)
+            }
+            Some(_) => return Err(unavailable()),
+            None => {
+                self.repo
+                    .recall_view(self.workspace, self.caller, id, start, view, self.subagents)
+            }
+        }
+        .map_err(storage_error)
+    }
+
     fn search(
         &self,
         query: &Query,
@@ -576,6 +630,7 @@ mod tests {
         let redactor = Redactor::new(["confidential-value"]);
         let recall = Recall {
             subagents: false,
+            earlier: None,
             repo: &repo,
             workspace: "w",
             caller,

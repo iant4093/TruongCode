@@ -162,6 +162,51 @@ it('shows the same unrounded token rates as the model picker before approval', a
   expect(host.ask).not.toHaveBeenCalled();
 });
 
+it.each(['follow-up', 'new question', 'stale owner', 'retry', 'blur', 'new copy'] as const)(
+  'keeps the exact answer local when a delayed copy loses its owner through %s', async (change) => {
+    await click('Review request');
+    await click('Ask once');
+    let complete!: (ok: boolean) => void;
+    host.copy.mockImplementationOnce(() => new Promise<boolean>(done => { complete = done; }));
+    const control = button('Copy answer');
+    control.focus();
+    await click('Copy answer');
+    expect(host.copy).toHaveBeenCalledExactlyOnceWith(answer, expect.any(Function), control, { exact: true });
+    const valid = host.copy.mock.calls[0][1];
+    expect(valid()).toBe(true);
+    if (change === 'follow-up') await click('Follow up');
+    if (change === 'new question') await click('New question');
+    if (change === 'stale owner') current = false;
+    if (change === 'retry') await click('Retry');
+    if (change === 'blur') {
+      window.dispatchEvent(new Event('blur'));
+      window.dispatchEvent(new Event('focus'));
+    }
+    if (change === 'new copy') await click('Copy answer');
+    const active = document.activeElement;
+    expect(valid()).toBe(false);
+    const earlier = panel.textContent;
+    await act(async () => complete(change !== 'new copy'));
+    expect(panel.textContent).toBe(earlier);
+    expect(document.activeElement).toBe(active);
+    expect(host.ask).toHaveBeenCalledOnce();
+    expect(host.copy).toHaveBeenCalledTimes(change === 'new copy' ? 2 : 1);
+    if (change === 'new copy') expect(button('Copied')).toBe(control);
+  },
+);
+
+it('offers a deliberate fresh retry after a private answer copy fails', async () => {
+  await click('Review request');
+  await click('Ask once');
+  host.copy.mockResolvedValueOnce(false);
+  await click('Copy answer');
+  expect(panel.textContent).toContain('Couldn’t copy.');
+  await click('Copy answer');
+  expect(button('Copied')).toBeTruthy();
+  expect(panel.textContent).not.toContain('Couldn’t copy.');
+  expect(host.ask).toHaveBeenCalledOnce();
+});
+
 it('needs two deliberate actions, sends once, renders inert text and reviews again on retry', async () => {
   const preview = review();
   host.prepare.mockResolvedValueOnce(preview);
@@ -188,7 +233,7 @@ it('needs two deliberate actions, sends once, renders inert text and reviews aga
   expect(panel.querySelector('pre')?.textContent).toBe(answer);
   expect(panel.querySelector('a,img')).toBeNull();
   await click('Copy answer');
-  expect(host.copy).toHaveBeenCalledExactlyOnceWith(answer);
+  expect(host.copy).toHaveBeenCalledExactlyOnceWith(answer, expect.any(Function), body(), { exact: true });
   expect(button('Copied')).toBeTruthy();
   await click('Retry');
   expect(host.prepare.mock.calls[1][0]).not.toBe(request);

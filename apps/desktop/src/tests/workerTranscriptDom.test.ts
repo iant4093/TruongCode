@@ -1583,6 +1583,53 @@ describe('Generate title', () => {
     expect(requests('rename_session')).toEqual([]);
   });
 
+  it('cycles Rename controls and returns Escape from the edit menu to the unsaved title', async () => {
+    await mount(false, false, 'build');
+    await rename();
+    const key = async (key: string, options: KeyboardEventInit = {}, type = 'keydown') => {
+      const event = new KeyboardEvent(type, { key, bubbles: true, cancelable: true, ...options });
+      await act(async () => { document.activeElement!.dispatchEvent(event); });
+      return event.defaultPrevented;
+    };
+    const draft = 'An unsaved change';
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input(), draft);
+      input().dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    input().setSelectionRange(2, 8, 'backward');
+    const cancel = container.querySelector('.rename-dialog .confirm-actions button')!;
+    for (const options of [{ ctrlKey: true }, { altKey: true }, { metaKey: true }, { isComposing: true }, { keyCode: 229 }]) {
+      expect(await key('Tab', options)).toBe(false);
+      expect(document.activeElement).toBe(input());
+    }
+    for (const shiftKey of [false, true]) {
+      const actions = [generate(), cancel, save()];
+      if (shiftKey) actions.reverse();
+      for (const target of [...actions, input()]) {
+        expect(await key('Tab', { shiftKey })).toBe(true);
+        expect(document.activeElement).toBe(target);
+      }
+    }
+    for (const name of ['Tab', 'Escape']) {
+      await key('F10', { shiftKey: true });
+      expect(document.activeElement?.closest('#edit-context-menu')).toBeTruthy();
+      expect(await key(name)).toBe(true);
+      expect(document.querySelector('#edit-context-menu')).toBeNull();
+      expect(document.activeElement).toBe(input());
+      expect(input().value).toBe(draft);
+      expect([input().selectionStart, input().selectionEnd, input().selectionDirection]).toEqual([2, 8, 'backward']);
+    }
+    expect(await key('Escape', { repeat: true })).toBe(true);
+    expect(await key('Enter')).toBe(true);
+    await key('Escape', {}, 'keyup');
+    expect(document.activeElement).toBe(input());
+    expect(await key('Escape')).toBe(true);
+    expect(input()).toBeNull();
+    expect(requests('generate_title')).toEqual([]);
+    expect(requests('rename_session')).toEqual([]);
+    expectNoSubmissions();
+  });
+
   it('leaves manual text untouched through a suggestion, failed retry and explicit adoption before Save', async () => {
     await mount(false, false, 'build');
     await rename();
@@ -5997,6 +6044,87 @@ describe('Quick switcher and scoped actions', () => {
     }
     expectNoSubmissions();
   });
+
+  async function reviewMove(held = false) {
+    await mount(false, false, 'build');
+    const prior = bridge.invoke.getMockImplementation()!;
+    const preview = { review_id: 'move-review', session_id: owner.id, source: '/work/demo', destination: '/work/side',
+      branch: 'topic', workers: 1, snapshots: 2, title: owner.title };
+    let release!: () => void;
+    const receipt = new Promise<typeof preview>(resolve => { release = () => resolve(preview); });
+    bridge.invoke.mockImplementation(async (name: string) => {
+      if (name === 'move_session_targets') return {
+        session_id: owner.id, workspace_path: preview.source,
+        groups: [{ project_path: preview.source, project_name: 'demo', is_current: true, is_active: true, locations: [
+          { name: 'demo', path: preview.source, branch: null, kind: 'root', is_current: true, is_active: true },
+          { name: 'side', path: preview.destination, branch: 'topic', kind: 'worktree', is_current: false, is_active: false },
+        ] }],
+      };
+      if (name === 'prepare_session_move') return held ? receipt : preview;
+      if (name === 'discard_session_move') return;
+      return prior(name);
+    });
+    const editor = await typeDraft('Review this before moving');
+    editor.focus();
+    editor.setSelectionRange(3, 13, 'backward');
+    await key('k', true);
+    await act(async () => row('Move session…')!.click());
+    const cancel = container.querySelector<HTMLButtonElement>('[data-testid="move-session-cancel"]')!;
+    expect(document.activeElement).toBe(container.querySelector('.move-target-row input:checked'));
+    expect(container.querySelector<HTMLButtonElement>('[data-testid="move-session-confirm"]')!.disabled).toBe(held);
+    expect(allCalls('prepare_session_move')).toHaveLength(1);
+    return { editor, cancel, release };
+  }
+
+  it.each(['Cancel', 'Escape', 'pending'])('returns to the exact draft selection after move review %s', async action => {
+    const { editor, cancel, release } = await reviewMove(action === 'pending');
+    await closingFrame(async () => {
+      await act(async () => {
+        if (action === 'Cancel') cancel.click();
+        else document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      });
+    });
+    expect(document.activeElement).toBe(editor);
+    if (action === 'pending') {
+      expect(allCalls('discard_session_move')).toHaveLength(0);
+      await act(async () => release());
+    }
+    expect(document.activeElement).toBe(editor);
+    expect([editor.selectionStart, editor.selectionEnd, editor.selectionDirection]).toEqual([3, 13, 'backward']);
+    expect(editor.value).toBe('Review this before moving');
+    expect(allCalls('discard_session_move')).toEqual([['discard_session_move', { reviewId: 'move-review' }]]);
+    expect(allCalls('move_session')).toEqual([]);
+    expectNoSubmissions();
+  });
+
+  it.each(['selection', 'other focus', 'edit', 'blur', 'backdrop'])(
+    'retires move focus ownership after %s', async change => {
+      const { editor, cancel } = await reviewMove();
+      const other = container.appendChild(document.createElement('button'));
+      await closingFrame(async () => {
+        if (change === 'selection') editor.setSelectionRange(5, 7, 'forward');
+        await act(async () => {
+          if (change === 'backdrop') cancel.closest('.modal-backdrop')!
+            .dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+          else cancel.click();
+        });
+        if (change === 'edit') {
+          await typeDraft('A later change');
+          await typeDraft('Review this before moving');
+          editor.setSelectionRange(3, 13, 'backward');
+        }
+        if (change === 'other focus') other.focus();
+        if (change === 'blur') window.dispatchEvent(new Event('blur'));
+      });
+      expect(document.activeElement).not.toBe(editor);
+      if (change === 'other focus') expect(document.activeElement).toBe(other);
+      if (change === 'selection') expect([editor.selectionStart, editor.selectionEnd, editor.selectionDirection])
+        .toEqual([5, 7, 'forward']);
+      expect(allCalls('discard_session_move')).toHaveLength(1);
+      expect(allCalls('move_session')).toEqual([]);
+      expectNoSubmissions();
+    },
+  );
 
   async function reviewDeletion(held = false) {
     await mount(false, false, 'build');

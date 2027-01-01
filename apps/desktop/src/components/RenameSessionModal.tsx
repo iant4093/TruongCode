@@ -10,6 +10,8 @@ import {
   SESSION_TITLE_MAX_CHARS,
   validateSessionTitle,
 } from '../lib/sessions';
+import { acceptsDialogKey, cycleDialogTab, guardDialogReturn } from '../lib/dialogTab';
+import { getContextMenuRequest } from './ContextMenu';
 import { Spinner } from './ui';
 
 export function RenameSessionModal({
@@ -46,16 +48,6 @@ export function RenameSessionModal({
   const requesting = useRef(false);
   const busyRef = useRef(busy);
   busyRef.current = busy;
-
-  function focusable(): HTMLElement[] {
-    const panel = panelRef.current;
-    if (!panel) return [];
-    return Array.from(
-      panel.querySelectorAll<HTMLElement>(
-        'input:not([disabled]), button:not([disabled]), [href], select:not([disabled]), textarea:not([disabled])',
-      ),
-    );
-  }
 
   function accept(title: string, focus = false) {
     setValue(title);
@@ -113,36 +105,25 @@ export function RenameSessionModal({
 
   useEffect(() => {
     const handleWindowKeydown = (event: KeyboardEvent) => {
-      if (event.isComposing || event.keyCode === 229) return;
+      const panel = panelRef.current;
+      if (!acceptsDialogKey(panel, event)) return;
+      // The edit menu handles Escape and Tab at document capture, after us.
+      const menu = getContextMenuRequest();
+      if (menu) {
+        if (event.key === 'Escape' && !event.repeat && menu.anchor === inputRef.current) {
+          guardDialogReturn(inputRef.current, 'Escape');
+        }
+        return;
+      }
       if (event.key === 'Escape') {
         if (!busyRef.current) {
           event.preventDefault();
           event.stopPropagation();
-          onCancel();
+          if (!event.repeat) onCancel();
         }
         return;
       }
-      if (event.key !== 'Tab') return;
-      const items = focusable();
-      if (items.length === 0) {
-        event.preventDefault();
-        panelRef.current?.focus();
-        return;
-      }
-      const first = items[0] as HTMLElement;
-      const last = items[items.length - 1] as HTMLElement;
-      const active = document.activeElement;
-      const inside =
-        panelRef.current !== null && active instanceof Node && panelRef.current.contains(active);
-      if (event.shiftKey) {
-        if (!inside || active === first) {
-          event.preventDefault();
-          last.focus();
-        }
-      } else if (!inside || active === last) {
-        event.preventDefault();
-        first.focus();
-      }
+      cycleDialogTab(panel, event);
     };
     window.addEventListener('keydown', handleWindowKeydown, true);
     return () => window.removeEventListener('keydown', handleWindowKeydown, true);

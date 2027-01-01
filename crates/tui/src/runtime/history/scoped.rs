@@ -1,6 +1,6 @@
 //! Chronological, bounded search in one approved session. Cursors refer to
 //! the scanned window, including nonmatches, so even an empty page advances.
-use super::{match_preview, storage_error, unavailable, Query, Recall};
+use super::{match_preview, unavailable, Query, Recall};
 use opencode_core::{ToolError, ToolOutput};
 use opencode_storage::recall::{RecallStart, RecallView};
 use serde_json::json;
@@ -18,21 +18,15 @@ impl Recall<'_> {
         if cancelled() {
             return Err(ToolError::Cancelled);
         }
-        let window = self
-            .repo
-            .recall_view(
-                self.workspace,
-                self.caller,
-                id,
-                start,
-                if query.range.since.is_some() || query.range.until.is_some() {
-                    RecallView::SearchRange(query.range)
-                } else {
-                    RecallView::Search
-                },
-                self.subagents,
-            )
-            .map_err(storage_error)?;
+        let window = self.window(
+            id,
+            start,
+            if query.range.since.is_some() || query.range.until.is_some() {
+                RecallView::SearchRange(query.range)
+            } else {
+                RecallView::Search
+            },
+        )?;
         let ascending = matches!(start, RecallStart::After(_) | RecallStart::Oldest);
         let (page, previous) = if ascending {
             (window.newer, window.older.more)

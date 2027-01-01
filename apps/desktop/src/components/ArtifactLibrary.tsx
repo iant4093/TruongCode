@@ -3,7 +3,7 @@ import { Copy, Download, FileText, Library, RefreshCw, Settings, WrapText, X } f
 import {
   listArtifacts, readArtifact, saveArtifactText, type ArtifactContent, type ArtifactInfo,
 } from '../contract';
-import { copyToClipboard } from '../lib/clipboard';
+import { useButtonCopy } from '../lib/copyAction';
 import { formatRelativeTime } from '../lib/format';
 import { formatFileSize } from '../lib/files';
 import { getContextMenuRequest } from './ContextMenu';
@@ -75,22 +75,30 @@ interface SourceProps extends ArtifactOwner {
   text: string;
 }
 
+const COPY_FAILURE = 'Could not copy. Select the source and copy it manually.';
+
 function ArtifactSource({ sessionId, workspace, id, version, path, text }: SourceProps) {
   const [wrap, setWrap] = useState(true);
   const [notice, setNotice] = useState<{ error: boolean; message: string } | null>(null);
   const [pending, setPending] = useState<'copy' | 'save' | null>(null);
   const inFlight = useRef(false);
+  // The reader is keyed by chat, workspace, artifact, revision and file.
+  const copySource = useButtonCopy(text);
   const size = useMemo(() => formatFileSize(new TextEncoder().encode(text).length), [text]);
 
-  async function perform(action: 'copy' | 'save') {
+  async function perform(action: 'copy' | 'save', button: HTMLButtonElement) {
     if (inFlight.current) return;
+    if (action === 'copy' && (!text || getContextMenuRequest() ||
+        (document.activeElement !== document.body &&
+          !button.closest('.artifact-library')?.contains(document.activeElement)))) return;
     inFlight.current = true;
     setPending(action);
     setNotice(null);
     try {
       if (action === 'copy') {
-        if (!await copyToClipboard(text)) throw new Error();
-        setNotice({ error: false, message: 'Copied file text.' });
+        await copySource(button, text, () => inFlight.current && !getContextMenuRequest(), copied => {
+          setNotice({ error: !copied, message: copied ? 'Copied file text.' : COPY_FAILURE });
+        });
       } else {
         // The host re-reads this exact revision. Only the native dialog can
         // choose a destination. No local OS paths or file bytes are sent.
@@ -98,8 +106,7 @@ function ArtifactSource({ sessionId, workspace, id, version, path, text }: Sourc
         setNotice({ error: false, message: saved ? 'Saved as plain text.' : 'Save canceled.' });
       }
     } catch {
-      setNotice({ error: true, message: action === 'copy'
-        ? 'Could not copy. Select the source and copy it manually.'
+      setNotice({ error: true, message: action === 'copy' ? COPY_FAILURE
         : 'Could not save. Choose a new .txt file in a writable folder and try again.' });
     } finally {
       inFlight.current = false;
@@ -118,12 +125,18 @@ function ArtifactSource({ sessionId, workspace, id, version, path, text }: Sourc
       <div className="artifact-actions">
         <button type="button" className="icon-button" aria-label="Wrap lines" title="Wrap lines"
           aria-pressed={wrap} onClick={() => setWrap(!wrap)}><WrapText size={15} aria-hidden="true" /></button>
-        <button type="button" className="button button-quiet" disabled={!!pending || !text}
-          onClick={() => void perform('copy')}>
+        {/* Native disabled would blur the focused Copy button and retire
+            its own fallback. The synchronous lock covers repeat presses. */}
+        <button type="button" className="button button-quiet" disabled={pending === 'save' || !text}
+          aria-disabled={pending === 'copy' || undefined} aria-busy={pending === 'copy' || undefined}
+          onKeyDown={event => {
+            if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+          }}
+          onClick={event => void perform('copy', event.currentTarget)}>
           <Copy size={14} aria-hidden="true" /> {pending === 'copy' ? 'Copying…' : 'Copy'}
         </button>
         <button type="button" className="button" disabled={!!pending}
-          title="Save this file as a new .txt file" onClick={() => void perform('save')}>
+          title="Save this file as a new .txt file" onClick={event => void perform('save', event.currentTarget)}>
           <Download size={14} aria-hidden="true" /> {pending === 'save' ? 'Saving…' : 'Save as text…'}
         </button>
       </div>

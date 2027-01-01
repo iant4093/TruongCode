@@ -225,10 +225,13 @@ impl Tool for GrepTool {
                 }
             } else if metadata.is_dir() {
                 let walker = args.options.walker(&guarded, filter.clone()).build();
-                for entry in walker.flatten() {
+                for entry in walker {
                     if ctx.cancel.is_cancelled() {
                         return Err(ToolError::Cancelled);
                     }
+                    let Some(entry) = search::walk_entry(entry, &root_display)? else {
+                        continue;
+                    };
                     if entry.depth() > 0 && entry.file_type().is_some_and(|kind| kind.is_file()) {
                         candidate(entry.into_path())?;
                     }

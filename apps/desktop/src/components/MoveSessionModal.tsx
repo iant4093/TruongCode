@@ -7,7 +7,7 @@
 // empty, load-error/Retry, warning/Retry, busy and host-error states match the
 // template alertdialog styling; Esc/backdrop cancel when idle, Tab is trapped
 // and the first selectable radio receives focus for keyboard picking.
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { GitBranch, Folder, FolderInput, Info, RefreshCw } from 'lucide-react';
 import type { MoveTargets, ProposedMove, SessionMovePreview } from '../contract';
 import { describeError } from '../lib/format';
@@ -26,6 +26,15 @@ import {
   selectableMoveTargets,
 } from '../lib/moveSession';
 import { Spinner } from './ui';
+
+// WebKit can reveal only the radio glyph at the bottom of the list. The
+// checkout name, branch and path are part of the choice being reviewed.
+function revealDestination(panel: HTMLElement | null, focusedOnly = false) {
+  const radio = panel?.querySelector<HTMLInputElement>('input[type="radio"]:checked:enabled');
+  if (radio && (!focusedOnly || document.activeElement === radio)) {
+    radio.closest('.move-target-row')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }
+}
 
 export function MoveSessionModal({
   sessionTitle,
@@ -57,7 +66,7 @@ export function MoveSessionModal({
   error: string | null;
   /** Load `move_session_targets`; called on mount and by every Retry. */
   loadTargets: () => Promise<MoveTargets>;
-  onCancel: () => void;
+  onCancel: (reason?: 'backdrop') => void;
   onConfirm: (targetPath: string, reviewId: string) => void | Promise<void>;
 }) {
   const panelRef = useRef<HTMLDivElement>(null);
@@ -131,50 +140,60 @@ export function MoveSessionModal({
 
   function retry() {
     if (loading) return;
+    // The Retry button unmounts while a new catalog is pending.
+    cancelRef.current?.focus();
     setReloadNonce((value) => value + 1);
   }
+
+  useLayoutEffect(() => {
+    revealDestination(panelRef.current, true);
+  }, [selectedPath]);
+
+  useLayoutEffect(() => {
+    const panel = panelRef.current;
+    const list = panel?.querySelector('.move-session-groups');
+    if (!list || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => revealDestination(panel, true));
+    observer.observe(list);
+    return () => observer.disconnect();
+  }, [loading, targets]);
 
   function focusable(): HTMLElement[] {
     const panel = panelRef.current;
     if (!panel) return [];
-    return Array.from(
-      panel.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), input:not([disabled]), [href], select:not([disabled]), textarea:not([disabled])',
-      ),
-    );
+    return Array.from(panel.querySelectorAll<HTMLElement>('button:enabled, input[type="radio"]:checked:enabled'));
   }
 
   useEffect(() => {
     const handleWindowKeydown = (event: KeyboardEvent) => {
+      const panel = panelRef.current;
+      if (!panel?.isConnected || document.hidden || panel.closest('[inert],[hidden],[aria-hidden="true"]') ||
+          event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
+          event.metaKey || event.ctrlKey || event.altKey || event.getModifierState('AltGraph')) return;
       if (event.key === 'Escape') {
-        if (!busyRef.current) {
+        if (!event.shiftKey && !busyRef.current) {
           event.preventDefault();
           event.stopPropagation();
-          onCancel();
+          if (!event.repeat) onCancel();
         }
         return;
       }
       if (event.key !== 'Tab') return;
+      const active = document.activeElement;
+      // Leave a manually focused, unchecked radio to its native group.
+      if (active instanceof HTMLInputElement && panel.contains(active) && !active.checked) return;
       const items = focusable();
+      event.preventDefault();
       if (items.length === 0) {
-        event.preventDefault();
-        panelRef.current?.focus();
+        panel.focus();
         return;
       }
-      const first = items[0] as HTMLElement;
-      const last = items[items.length - 1] as HTMLElement;
-      const active = document.activeElement;
-      const inside =
-        panelRef.current !== null && active instanceof Node && panelRef.current.contains(active);
-      if (event.shiftKey) {
-        if (!inside || active === first) {
-          event.preventDefault();
-          last.focus();
-        }
-      } else if (!inside || active === last) {
-        event.preventDefault();
-        first.focus();
-      }
+      // WebKit may otherwise skip buttons entirely. The radio group has
+      // one tab stop even when the selected checkout is far down the list.
+      const at = items.findIndex(item => item === active);
+      const next = event.shiftKey ? (at <= 0 ? items.length - 1 : at - 1) : (at + 1) % items.length;
+      items[next]?.focus();
+      revealDestination(panel);
     };
     window.addEventListener('keydown', handleWindowKeydown, true);
     return () => window.removeEventListener('keydown', handleWindowKeydown, true);
@@ -199,6 +218,7 @@ export function MoveSessionModal({
         );
         if (checked) {
           checked.focus();
+          revealDestination(panelRef.current);
           return;
         }
       }
@@ -297,7 +317,7 @@ export function MoveSessionModal({
     <div
       className="modal-backdrop"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !busy) onCancel();
+        if (event.target === event.currentTarget && !busy) onCancel('backdrop');
       }}
     >
       <div
@@ -520,7 +540,7 @@ export function MoveSessionModal({
             ref={cancelRef}
             type="button"
             className="button"
-            onClick={onCancel}
+            onClick={() => onCancel()}
             disabled={busy}
             data-testid="move-session-cancel"
           >

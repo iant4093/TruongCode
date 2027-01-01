@@ -341,3 +341,13 @@ describe('auto-approval decision matrix (mode × action)', () => {
     expect(Object.keys(accessModeModule)).not.toContain('autoAcceptedPermissionToast');
   });
 });
+
+it('keeps compacted chat text out of every automatic approval mode', () => {
+  const earlier = 'history://earlier';
+  for (const mode of ['ask', 'acceptEdits', 'acceptAll'] as const) {
+    for (const target of [earlier, earlier.replaceAll('/', '\\')]) {
+      expect(permissionAutoApproved(mode, { action: 'read', target })).toBe(false);
+    }
+  }
+  expect(permissionAutoApproved('acceptAll', { action: 'read', target: 'history://earlier-file' })).toBe(true);
+});

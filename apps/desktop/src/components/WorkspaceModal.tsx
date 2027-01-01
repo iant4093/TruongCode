@@ -8,28 +8,9 @@ import { FolderOpen } from 'lucide-react';
 import { projectFolderShortcut, resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
 import type { DraftFolder } from '../lib/workspaceDrafts';
 import { reviewHomeFolder } from '../lib/workspaceHome';
+import { acceptsDialogKey, cycleDialogTab, guardDialogReturn } from '../lib/dialogTab';
 import { getContextMenuRequest } from './ContextMenu';
 import { Spinner } from './ui';
-
-// A native button fires on Enter-down. A repeat can then activate the
-// restored trigger. Escape can likewise restore the path field before a
-// buffered Enter arrives. Protect just that destination until release.
-function guardReturn(target: HTMLElement | null | undefined, key: 'Escape' | 'Enter') {
-  if (!target?.isConnected) return;
-  const gate = new AbortController();
-  const release = () => gate.abort();
-  const options = { capture: true, signal: gate.signal };
-  window.addEventListener('keyup', event => { if (event.key === key) release(); }, options);
-  window.addEventListener('pointerdown', release, options);
-  window.addEventListener('blur', release, { signal: gate.signal });
-  window.addEventListener('keydown', event => {
-    if (event.target === target && event.key === 'Enter' && (key === 'Escape' || event.repeat) &&
-        !event.isComposing && event.keyCode !== 229 && !event.defaultPrevented) {
-      event.preventDefault();
-      event.stopPropagation();
-    } else if (!event.repeat) release();
-  }, options);
-}
 
 export function WorkspaceModal({
   currentPath,
@@ -76,16 +57,6 @@ export function WorkspaceModal({
   const busyRef = useRef(busy);
   busyRef.current = busy;
 
-  function focusable(): HTMLElement[] {
-    const panel = panelRef.current;
-    if (!panel) return [];
-    return Array.from(
-      panel.querySelectorAll<HTMLElement>(
-        'input:not([disabled]), button:not([disabled]), [href], select:not([disabled]), textarea:not([disabled])',
-      ),
-    );
-  }
-
   useEffect(() => {
     previousFocus.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -97,61 +68,31 @@ export function WorkspaceModal({
       }
     });
     const handleWindowKeydown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      const panel = panelRef.current;
+      if (!acceptsDialogKey(panel, event)) return;
       // The edit menu handles Escape and Tab at document capture, after us.
       const menu = getContextMenuRequest();
       if (menu) {
         if (event.key === 'Escape' && !event.repeat && menu.anchor === inputRef.current) {
-          guardReturn(inputRef.current, 'Escape');
+          guardDialogReturn(inputRef.current, 'Escape');
         }
         return;
       }
       if (event.key === 'Enter' && !event.repeat && event.target === cancelRef.current) {
-        guardReturn(returnFocus, 'Enter');
+        guardDialogReturn(returnFocus, 'Enter');
       }
       if (event.key === 'Escape') {
         if (!busyRef.current) {
           event.preventDefault();
           event.stopPropagation();
           if (!event.repeat) {
-            guardReturn(returnFocus, 'Escape');
+            guardDialogReturn(returnFocus, 'Escape');
             onCancel();
           }
         }
         return;
       }
-      if (event.key !== 'Tab' || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey ||
-          event.isComposing || event.keyCode === 229 || event.getModifierState('AltGraph')) return;
-      const items = focusable();
-      if (items.length === 0) {
-        event.preventDefault();
-        panelRef.current?.focus();
-        return;
-      }
-      const first = items[0] as HTMLElement;
-      const last = items[items.length - 1] as HTMLElement;
-      const active = document.activeElement;
-      const inside =
-        panelRef.current !== null && active instanceof Node && panelRef.current.contains(active);
-      // WebKit can skip every button between the path field and the
-      // document body. Keep both the draft choices and confirmation reachable.
-      if (inside && panelRef.current?.querySelector('.workspace-draft-choices')) {
-        const index = items.findIndex(item => item === active);
-        if (index >= 0) {
-          event.preventDefault();
-          (items[index + (event.shiftKey ? -1 : 1)] ?? (event.shiftKey ? last : first)).focus();
-          return;
-        }
-      }
-      if (event.shiftKey) {
-        if (!inside || active === first) {
-          event.preventDefault();
-          last.focus();
-        }
-      } else if (!inside || active === last) {
-        event.preventDefault();
-        first.focus();
-      }
+      cycleDialogTab(panel, event);
     };
     window.addEventListener('keydown', handleWindowKeydown, true);
     return () => {

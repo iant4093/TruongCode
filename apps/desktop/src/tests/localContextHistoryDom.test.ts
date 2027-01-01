@@ -117,7 +117,7 @@ it('copies, selects and quotes the exact whole message on request, including att
   render();
   const copy = vi.spyOn(clipboard, 'copyToClipboard').mockResolvedValue(true);
   await menuAction('copy-message');
-  expect(copy).toHaveBeenCalledExactlyOnceWith(original, expect.any(Function), el.querySelector('.turn'));
+  expect(copy).toHaveBeenCalledExactlyOnceWith(original, expect.any(Function), el.querySelector('.turn'), { exact: true });
   expect(copy.mock.calls[0][1]!()).toBe(false);
   await menuAction('quote-message');
   expect(quote).toHaveBeenCalledWith({ role: 'user', text: original, messageId, turnId: 'turn-' + messageId });

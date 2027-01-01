@@ -8,6 +8,8 @@
 import { useEffect, useRef } from 'react';
 import { AlertTriangle, Trash2 } from 'lucide-react';
 import { deleteConfirmCopy } from '../lib/sessionActions';
+import { acceptsDialogKey, cycleDialogTab } from '../lib/dialogTab';
+import { getContextMenuRequest } from './ContextMenu';
 import { Spinner } from './ui';
 
 export function DeleteSessionModal({
@@ -40,49 +42,21 @@ export function DeleteSessionModal({
   busyRef.current = busy;
   const copy = deleteConfirmCopy(title, isActive, remainingCount);
 
-  function focusable(): HTMLElement[] {
-    const panel = panelRef.current;
-    if (!panel) return [];
-    return Array.from(
-      panel.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), input:not([disabled]), [href], select:not([disabled]), textarea:not([disabled])',
-      ),
-    );
-  }
-
   useEffect(() => {
     // Safe default: focus Cancel, never Delete.
     queueMicrotask(() => cancelRef.current?.focus());
     const handleWindowKeydown = (event: KeyboardEvent) => {
+      const panel = panelRef.current;
+      if (!acceptsDialogKey(panel, event) || getContextMenuRequest()) return;
       if (event.key === 'Escape') {
         if (!busyRef.current) {
           event.preventDefault();
           event.stopPropagation();
-          onCancel();
+          if (!event.repeat) onCancel();
         }
         return;
       }
-      if (event.key !== 'Tab') return;
-      const items = focusable();
-      if (items.length === 0) {
-        event.preventDefault();
-        panelRef.current?.focus();
-        return;
-      }
-      const first = items[0] as HTMLElement;
-      const last = items[items.length - 1] as HTMLElement;
-      const active = document.activeElement;
-      const inside =
-        panelRef.current !== null && active instanceof Node && panelRef.current.contains(active);
-      if (event.shiftKey) {
-        if (!inside || active === first) {
-          event.preventDefault();
-          last.focus();
-        }
-      } else if (!inside || active === last) {
-        event.preventDefault();
-        first.focus();
-      }
+      cycleDialogTab(panel, event);
     };
     window.addEventListener('keydown', handleWindowKeydown, true);
     return () => window.removeEventListener('keydown', handleWindowKeydown, true);

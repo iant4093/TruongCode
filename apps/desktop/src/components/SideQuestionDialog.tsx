@@ -4,7 +4,7 @@ import {
   askAside, cancelAside, prepareAside, prepareAsideSelection, type AsideKey, type AsidePreview, type AsideThread,
 } from '../contract';
 import { watchVisibility, windowVisible } from '../lib/visibility';
-import { copyToClipboard } from '../lib/clipboard';
+import { useButtonCopy } from '../lib/copyAction';
 import { useDialogKeyboard } from '../lib/dialogKeyboard';
 import {
   asideFailure, questionError, reviewRates, safeAsideAnswer, validAsidePreview, type SideDraft, type SideExchange, type SideQuestion,
@@ -64,6 +64,7 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
   const back = useRef<(() => void) | null>(null);
   const [ready, setReady] = useState(false);
   const [copy, setCopy] = useState<'idle' | 'ok' | 'failed'>('idle');
+  const copyAnswer = useButtonCopy(phase);
   const dialog = useRef<HTMLDivElement>(null);
   const body = useRef<HTMLDivElement>(null);
   const literal = useRef<HTMLPreElement>(null);
@@ -515,11 +516,13 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
                 <button type="button" className="button" onClick={review} disabled={!available} onKeyDown={guardPress}
                   title={answer ? 'Review as a separate question' : 'Review the request again'}>Retry</button>
               )}
-              {answer && <button type="button" className="button" onClick={async () => {
+              {answer && <button type="button" className="button" onClick={event => {
                 if (!owns()) return;
                 const receipt = source.current;
-                const ok = await copyToClipboard(answer);
-                if (owns() && receipt === source.current) setCopy(ok ? 'ok' : 'failed');
+                setCopy('idle');
+                void copyAnswer(event.currentTarget, answer,
+                  () => owns() && receipt === source.current && !getContextMenuRequest(),
+                  ok => setCopy(ok ? 'ok' : 'failed'));
               }}>
                 {copy === 'ok' ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
                 {copy === 'ok' ? 'Copied' : 'Copy answer'}

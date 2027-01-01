@@ -121,7 +121,7 @@ it('keeps plain code copy, keyboard focus and reverse selection until the intera
   copy.focus();
   await enter(before);
   await act(async () => { copy.click(); });
-  expect(colors.copy).toHaveBeenCalledWith('const chosen = 1;');
+  expect(colors.copy).toHaveBeenCalledWith('const chosen = 1;', expect.any(Function), expect.any(HTMLElement), { exact: true });
   await loaded('typescript');
   expect(document.activeElement).toBe(copy);
   expect(pre()).toBe(before);
@@ -167,7 +167,7 @@ it.each([false, true])('leaves the pressed caret in place until a later selectio
   expect(selection.anchorOffset).toBe(reverse ? 12 : 6);
   expect(pre()).toBe(before);
   await act(async () => { host.querySelector<HTMLButtonElement>('[data-code-copy]')!.click(); });
-  expect(colors.copy).toHaveBeenCalledWith('const chosen = 1;');
+  expect(colors.copy).toHaveBeenCalledWith('const chosen = 1;', expect.any(Function), expect.any(HTMLElement), { exact: true });
   expect(pre()).toBe(before);
   await act(async () => {
     selection.removeAllRanges();

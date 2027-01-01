@@ -838,7 +838,7 @@ describe('native text selection during streaming', () => {
       expect(selection.toString()).toBe(start.slice(6));
       expect(maybe('.turn-feed strong')).toBeNull();
       await click(q('.turn-copy-button'));
-      expect(copyToClipboard).toHaveBeenCalledWith(source);
+      expect(copyToClipboard).toHaveBeenCalledWith(source, expect.any(Function), expect.any(HTMLElement), { exact: true });
 
       select(q('.turn-bubble-text').firstChild!, 0, 3);
       expect(maybe('.md-streaming')).toBeNull();
@@ -932,7 +932,7 @@ describe('native text selection during streaming', () => {
     expect(q('.md-streaming strong')).toBe(first);
     expect(selection.toString()).toBe('first');
     await click(q('.turn-copy-button'));
-    expect(copyToClipboard).toHaveBeenCalledWith(extended);
+    expect(copyToClipboard).toHaveBeenCalledWith(extended, expect.any(Function), expect.any(HTMLElement), { exact: true });
     select(first.firstChild!, 1, 1);
     expect(maybe('.md-streaming')).toBeNull();
     expect(container.querySelectorAll('.turn-feed p')).toHaveLength(3);

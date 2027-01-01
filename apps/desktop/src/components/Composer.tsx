@@ -3708,7 +3708,7 @@ function ComposerImpl({
           )}
           {previewFile && isPendingContext(previewFile) &&
             <AttachmentContext key={previewFile.id} file={previewFile} id={previewId} close={closePreview}
-              controls={previewFile.pasted ? <PastedTextTools text={previewFile.data}
+              controls={previewFile.pasted ? <PastedTextTools owner={pasteOwner} text={previewFile.data}
                 disabled={locked || composing || !!attachmentBusy || !!plusBusy || local || editingComment || dictation.recording}
                 linked={!!previewFile.mentions?.length}
                 insert={() => {
@@ -3731,7 +3731,7 @@ function ComposerImpl({
               )}
             </div>
           )}
-          {draftInfo && <ComposerDraftSize id={sizeId} info={draftInfo} value={value} expanded={!compact}
+          {draftInfo && <ComposerDraftSize owner={pasteOwner} id={sizeId} info={draftInfo} value={value} expanded={!compact}
             toggle={() => {
               setExpandedOwner(compact ? pasteOwner : null);
               textareaRef.current?.focus({ preventScroll: true });

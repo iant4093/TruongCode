@@ -183,6 +183,41 @@ it('shows the full worker count, sends metadata only and commits with the exact 
   expect(discarded()).toEqual([]);
 });
 
+it('cycles Delete review actions only after approval and never confirms on Tab or Escape', async () => {
+  let finish!: (ticket: string) => void;
+  prepare.mockReturnValueOnce(new Promise<string>((done) => { finish = done; }));
+  await action('delete');
+  const cancel = document.querySelector('.delete-dialog .button:not(.button-danger)')!;
+  const press = async (key: string, options: KeyboardEventInit = {}) => {
+    const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...options });
+    await act(async () => { document.activeElement!.dispatchEvent(event); });
+    return event.defaultPrevented;
+  };
+  expect(document.activeElement).toBe(cancel);
+  expect(await press('Tab')).toBe(true);
+  expect(document.activeElement).toBe(cancel);
+  await act(async () => { finish('checked'); });
+  expect(document.activeElement).toBe(cancel);
+  for (const options of [{ ctrlKey: true }, { metaKey: true }, { altKey: true }, { isComposing: true }, { keyCode: 229 }]) {
+    expect(await press('Tab', options)).toBe(false);
+    expect(document.activeElement).toBe(cancel);
+  }
+  for (const shiftKey of [false, true]) {
+    for (const target of [confirmButton(), cancel]) {
+      expect(await press('Tab', { shiftKey })).toBe(true);
+      expect(document.activeElement).toBe(target);
+    }
+  }
+  await press('Escape', { isComposing: true });
+  await press('Escape', { repeat: true });
+  expect(document.activeElement).toBe(cancel);
+  expect(await press('Escape')).toBe(true);
+  expect(discarded()).toEqual(['checked']);
+  expect(document.querySelector('.delete-dialog')).toBeNull();
+  expect(document.querySelector('[aria-label="Undo delete session"]')).toBeNull();
+  expect(remove).not.toHaveBeenCalled();
+});
+
 it('keeps Cancel available while checking, discards a late ticket and leaves the new dialog alone', async () => {
   let finish!: (ticket: string) => void;
   prepare.mockReturnValueOnce(new Promise<string>((done) => { finish = done; }));

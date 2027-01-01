@@ -141,7 +141,7 @@ it('reveals collapsed matches and steps through the tree in display order withou
   expect(selected()).toBe(nested);
   await act(async () => button('Copy patch').click());
   const expected = files.map(f => 'diff --git a/' + (f.old_path ?? f.path) + ' b/' + f.path + '\n' + f.diff);
-  expect(copyToClipboard).toHaveBeenCalledExactlyOnceWith(expected.join(''));
+  expect(copyToClipboard).toHaveBeenCalledExactlyOnceWith(expected.join(''), expect.any(Function), expect.any(HTMLElement), { exact: true });
   type('missing');
   expect(main.querySelector('[role="tree"]')).toBeNull();
   expect(node('.review-groups').textContent).toContain('No matching files');

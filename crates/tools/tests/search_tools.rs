@@ -2449,3 +2449,44 @@ async fn exclude_filters_validate_before_permissions_and_cannot_authorize_or_exp
     }
     assert_eq!(allowed.requests().len(), 5);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unreadable_root_is_an_error_while_private_children_do_not_hide_other_results() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    write_file(root, "closed/private.txt", "needle");
+    write_file(root, "public.txt", "needle");
+    let closed = root.join("closed");
+    let ctx = context(root, Permissions::allowing());
+    let old = fs::metadata(&closed).unwrap().permissions();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o100)).unwrap();
+    // A privileged test process may still have read access.
+    let unreadable = fs::read_dir(&closed).is_err();
+    let mut observed = vec![];
+    for (tool, mut args) in [
+        (&GlobTool::new() as &dyn Tool, json!({"pattern":"**/*.txt"})),
+        (&GrepTool::new(), json!({"pattern":"needle"})),
+        (&ListTool::new(), json!({})),
+    ] {
+        let tree = tool.execute(args.clone(), &ctx).await;
+        args["path"] = json!("closed");
+        let direct = tool.execute(args, &ctx).await;
+        observed.push((tool.name().to_owned(), tree, direct));
+    }
+    fs::set_permissions(&closed, old).unwrap();
+    for (name, tree, direct) in observed {
+        let output = tree.unwrap();
+        assert!(output.content.contains("public.txt"), "{name}");
+        if unreadable {
+            assert!(!output.content.contains("private.txt"), "{name}");
+            assert!(
+                matches!(&direct,Err(ToolError::Io(msg)) if msg.contains("closed") && !msg.contains("private") && !msg.contains(&normalize_path(root))),
+                "{name} reported {direct:?}"
+            );
+        } else {
+            assert!(direct.unwrap().content.contains("private.txt"), "{name}");
+        }
+    }
+}

@@ -417,6 +417,26 @@ pub(crate) fn display_path(path: &Path, working_dir: &Path) -> String {
     }
 }
 
+/// A failed directory open at depth zero is a failed search. Continue past
+/// inaccessible children and ignore-file diagnostics without publishing
+/// the walker's nested paths or private OS error text.
+pub(crate) fn walk_entry(
+    entry: Result<ignore::DirEntry, ignore::Error>,
+    root: &str,
+) -> Result<Option<ignore::DirEntry>, ToolError> {
+    match entry {
+        Ok(entry) => Ok(Some(entry)),
+        Err(error) if error.depth() == Some(0) => match error.io_error() {
+            Some(io) => Err(ToolError::Io(format!(
+                "Cannot search {root}: {}",
+                io.kind()
+            ))),
+            None => Ok(None),
+        },
+        Err(_) => Ok(None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,6 +454,31 @@ mod tests {
     use std::task::Poll;
     use tokio::sync::{mpsc, oneshot};
     use uuid::Uuid;
+
+    #[test]
+    fn walk_failure_reports_only_the_requested_root_and_skips_descendant_errors() {
+        let failure = |depth| {
+            Err(ignore::Error::WithPath {
+                path: PathBuf::from("/hidden/physical-target"),
+                err: Box::new(ignore::Error::WithDepth {
+                    depth,
+                    err: Box::new(ignore::Error::Io(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "private OS details",
+                    ))),
+                }),
+            })
+        };
+        assert!(matches!(walk_entry(failure(0), "selected"),
+            Err(ToolError::Io(message)) if message==format!("Cannot search selected: {}",io::ErrorKind::PermissionDenied)));
+        assert!(walk_entry(failure(1), "selected").unwrap().is_none());
+        let temp = tempfile::TempDir::new().unwrap();
+        let missing = temp.path().join("gone");
+        let entry = WalkBuilder::new(&missing).build().next().unwrap();
+        assert!(
+            matches!(walk_entry(entry,"gone"),Err(ToolError::Io(msg)) if msg.starts_with("Cannot search gone"))
+        );
+    }
 
     fn context(root: &Path) -> ToolContext {
         ToolContext {

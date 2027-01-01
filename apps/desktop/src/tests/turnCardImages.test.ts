@@ -12,6 +12,8 @@ const invoke = vi.hoisted(() => vi.fn());
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
 
 const copy = vi.fn();
+const command = Object.getOwnPropertyDescriptor(document, 'execCommand');
+const fallback = vi.fn(() => true);
 const source = [
   'Look here ![Plot](./art/chart%201.png "not the destination") and here.',
   '', '![Remote](https://bad.invalid/image.png) ![Embedded](data:image/png;base64,AAAA) ![Outside](../file.png)',
@@ -30,6 +32,8 @@ let host: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
 beforeEach(() => {
   copy.mockClear();
+  fallback.mockClear();
+  Object.defineProperty(document, 'execCommand', { configurable: true, value: fallback });
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('navigator', { platform: 'Win32', clipboard: { writeText: copy } });
   host = document.createElement('div');
@@ -39,12 +43,15 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  if (command) Object.defineProperty(document, 'execCommand', command);
+  else Reflect.deleteProperty(document, 'execCommand');
   vi.unstubAllGlobals();
   expect(invoke).not.toHaveBeenCalled();
   expect(navigation.open).not.toHaveBeenCalled();
   expect(navigation.pictures!.current).not.toHaveBeenCalled();
 });
 const noop = () => {};
+const response = () => host.querySelector<HTMLButtonElement>('.turn-copy-button')!;
 function render(status: TurnStatus, options?: FileNavigation, view = turn) {
   act(() => root.render(createElement(TurnCard, {
     turn: { ...view, status }, selectedCallId: null, onSelectTool: noop, onForkHere: noop,
@@ -52,6 +59,105 @@ function render(status: TurnStatus, options?: FileNavigation, view = turn) {
     navigation: options,
   })));
 }
+
+it.each(['other chat', 'removed button', 'other command', 'focus round trip', 'window', 'hidden', 'newer code'])(
+  'retires a rejected response copy after %s without touching the live selection', async (change) => {
+    let refuse!: () => void;
+    copy.mockImplementationOnce(() => new Promise<void>((_, reject) => { refuse = () => reject(new Error()); }));
+    render('completed', navigation);
+    const editor = document.createElement('textarea');
+    host.append(editor);
+    editor.value = 'New draft 🥝 here';
+    editor.setSelectionRange(4, 12, 'backward');
+    const button = response();
+    button.focus();
+    act(() => button.click());
+    expect(copy).toHaveBeenCalledExactlyOnceWith(source);
+    if (change === 'other chat') {
+      render('completed', { ...navigation, sessionId: 'replacement' });
+      render('completed', navigation);
+    } else if (change === 'removed button') render('streaming', navigation);
+    else if (change === 'other command') {
+      button.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'c', ctrlKey: true }));
+    } else if (change === 'focus round trip') {
+      editor.focus();
+      button.focus();
+    } else if (change === 'window') {
+      window.dispatchEvent(new Event('blur'));
+      window.dispatchEvent(new Event('focus'));
+    } else if (change === 'hidden') {
+      button.closest('.turn')!.setAttribute('inert', '');
+    } else {
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-code-copy]')!.click());
+      expect(copy).toHaveBeenLastCalledWith('![Code](example.png)');
+    }
+    const origin = document.activeElement;
+    await act(async () => refuse());
+    expect(fallback).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(origin);
+    expect([editor.selectionStart, editor.selectionEnd, editor.selectionDirection]).toEqual([4, 12, 'backward']);
+    expect(host.querySelector('.turn-actions')?.textContent ?? '').toBe('');
+    expect(host.querySelector('.turn-copy-button.is-copied, .turn-copy-button.is-failed')).toBeNull();
+  },
+);
+
+it('accepts the latest response only, keeps exact fallback focus and clears feedback on replacement', async () => {
+  let finish!: () => void;
+  copy.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+  render('completed', navigation);
+  const button = response();
+  button.focus();
+  act(() => button.click());
+  copy.mockRejectedValueOnce(new Error());
+  fallback.mockReturnValueOnce(false);
+  await act(async () => button.click());
+  expect(fallback).toHaveBeenCalledExactlyOnceWith('copy');
+  expect(document.activeElement).toBe(button);
+  expect(button.getAttribute('aria-label')).toBe('Copy failed — try again');
+  await act(async () => finish());
+  expect(button.getAttribute('aria-label')).toBe('Copy failed — try again');
+  copy.mockRejectedValueOnce(new Error());
+  await act(async () => button.click());
+  expect(button.getAttribute('aria-label')).toBe('Response copied to clipboard');
+  expect(document.activeElement).toBe(button);
+  render('completed', { ...navigation, workspace: '/replacement' });
+  expect(response().getAttribute('aria-label')).toBe('Copy response');
+});
+
+it('keeps a new editor focused when a listener takes over during the temporary selection', async () => {
+  render('completed', navigation);
+  const editor = document.createElement('textarea');
+  host.append(editor);
+  const takeOver = (event: FocusEvent) => {
+    if (event.target instanceof HTMLTextAreaElement && event.target.readOnly) editor.focus();
+  };
+  document.addEventListener('focusin', takeOver, true);
+  try {
+    copy.mockRejectedValueOnce(new Error());
+    response().focus();
+    await act(async () => response().click());
+    expect(document.activeElement).toBe(editor);
+    expect(fallback).not.toHaveBeenCalled();
+    expect(response().getAttribute('aria-label')).toBe('Copy response');
+    expect(document.querySelector('body > textarea')).toBeNull();
+  } finally { document.removeEventListener('focusin', takeOver, true); }
+});
+
+it('refuses normalized fallback for original Markdown while preserving an exact direct retry', async () => {
+  const raw = 'A 🧪 e\u0301\r\n**line**\r\nnext';
+  const [view] = buildTurnsFromMessages([
+    userMessage(MESSAGE_ID, 'Text'), assistantMessage(MESSAGE_ID_2, [reasoningPart('hidden'), textPart(raw)]),
+  ]);
+  render('completed', navigation, view);
+  copy.mockRejectedValueOnce(new Error());
+  await act(async () => response().click());
+  expect(copy).toHaveBeenCalledExactlyOnceWith(raw);
+  expect(fallback).not.toHaveBeenCalled();
+  expect(response().getAttribute('aria-label')).toBe('Copy failed — try again');
+  await act(async () => response().click());
+  expect(copy).toHaveBeenLastCalledWith(raw);
+  expect(response().getAttribute('aria-label')).toBe('Response copied to clipboard');
+});
 
 it('keeps attachments separate from the visible tool galleries in one reply and retires both on switches', () => {
   const shot = { media_type: 'image/png', data: 'AAAB', name: 'First.png' };

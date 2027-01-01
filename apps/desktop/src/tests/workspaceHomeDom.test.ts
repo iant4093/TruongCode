@@ -189,6 +189,35 @@ it('does not open a folder selector on an unbound chord or leak failed picker de
   expect(submit).not.toHaveBeenCalled();
 });
 
+it('cycles the ordinary folder actions even when native Tab skips buttons', async () => {
+  await render({ startAtHome: false });
+  const choose = host.querySelector('button.workspace-browse')!;
+  const back = host.querySelector('.workspace-actions button')!;
+  const tab = (shiftKey = false) => {
+    const event = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true, shiftKey });
+    document.activeElement!.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+  };
+  input().setSelectionRange(1, 5, 'backward');
+  for (const target of [choose, back, confirm(), input()]) {
+    tab();
+    expect(document.activeElement).toBe(target);
+  }
+  expect([input().selectionStart, input().selectionEnd, input().selectionDirection]).toEqual([1, 5, 'backward']);
+  await render({ startAtHome: false, turn: 'wait' });
+  expect(confirm().disabled).toBe(true);
+  tab(true);
+  expect(document.activeElement).toBe(back);
+  tab(true);
+  expect(document.activeElement).toBe(choose);
+  await render({ startAtHome: false, busy: true });
+  tab();
+  expect(document.activeElement).toBe(host.querySelector('[role=dialog]'));
+  expect(browse).not.toHaveBeenCalled();
+  expect(cancel).not.toHaveBeenCalled();
+  expect(submit).not.toHaveBeenCalled();
+});
+
 it('keeps both draft choice and confirmation reachable without accepting implicit Enter', async () => {
   const folders = [{ label: 'notes', workspace: '/work/notes' }, { label: 'idea', workspace: '/work/idea' }];
   await render({ startAtHome: false, draftFolders: folders });

@@ -3,11 +3,14 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 
 use super::{ConfigError, ConfigPaths, APP_DIR};
-use crate::config::fs_util::{linked, DirectoryPin};
+use crate::config::fs_util::{
+    definition::{instruction_identity, FileId},
+    DirectoryPin,
+};
 
 const DIRECTORY: &str = "history";
 
@@ -174,23 +177,44 @@ fn inspect(data: &Path, file: &str) -> Option<()> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Some(()),
         Err(_) => return None,
     };
-    if !present(home, APP_DIR, true)? {
+    let Presence::Found(data_id) = present(home, &root, APP_DIR, true)? else {
         return root.matches(home).then_some(());
-    }
-    let owner = DirectoryPin::open(data).ok()?;
-    if present(data, DIRECTORY, true)? {
+    };
+    let owner = same_directory(data, data_id)?;
+    if let Presence::Found(folder_id) = present(data, &owner, DIRECTORY, true)? {
         let folder = data.join(DIRECTORY);
-        let pin = DirectoryPin::open(&folder).ok()?;
-        present(&folder, file, false)?;
+        let pin = same_directory(&folder, folder_id)?;
+        present(&folder, &pin, file, false)?;
         pin.matches(&folder).then_some(())?;
     }
     (owner.matches(data) && root.matches(home)).then_some(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Presence {
+    Missing,
+    Found(FileId),
+}
+
+fn same_directory(path: &Path, expected: FileId) -> Option<DirectoryPin> {
+    let pin = DirectoryPin::open(path).ok()?;
+    (pin.id().ok()? == expected).then_some(pin)
+}
+
+fn identity(path: &Path, directory: bool) -> io::Result<FileId> {
+    if directory {
+        DirectoryPin::open(path)?.id()
+    } else {
+        // The shared metadata probe rejects links without opening the
+        // database for content or disturbing process-wide SQLite locks.
+        instruction_identity(path).map(|(_, id)| id)
+    }
+}
+
 // A case-insensitive lookup alone cannot distinguish the selected spelling
 // from a different local file. Check only the three managed names and never
 // read file contents, even for a pre-existing history.
-fn present(parent: &Path, name: &str, directory: bool) -> Option<bool> {
+fn listed(parent: &Path, name: &str) -> Option<bool> {
     let mut found = false;
     for entry in fs::read_dir(parent).ok()? {
         let actual = entry.ok()?.file_name();
@@ -201,21 +225,178 @@ fn present(parent: &Path, name: &str, directory: bool) -> Option<bool> {
             found = true;
         }
     }
-    let meta = match fs::symlink_metadata(parent.join(name)) {
-        Ok(meta) if found && !linked(&meta) => meta,
-        Err(error) if !found && error.kind() == ErrorKind::NotFound => return Some(false),
-        _ => return None,
+    Some(found)
+}
+
+fn present(parent: &Path, pin: &DirectoryPin, name: &str, directory: bool) -> Option<Presence> {
+    let found = listed(parent, name)?;
+    after_listing(parent, pin, name, directory, found)
+}
+
+fn after_listing(
+    parent: &Path,
+    pin: &DirectoryPin,
+    name: &str,
+    directory: bool,
+    found: bool,
+) -> Option<Presence> {
+    let path = parent.join(name);
+    let id = match identity(&path, directory) {
+        Ok(id) => id,
+        Err(error) if !found && error.kind() == ErrorKind::NotFound => {
+            return Some(Presence::Missing)
+        }
+        Err(_) => return None,
     };
-    if directory {
-        meta.is_dir().then_some(true)
-    } else {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if meta.nlink() != 1 {
-                return None;
+    if !found {
+        // A peer may have published this entry since read_dir. Repeat the
+        // exact spelling check once under the original parent, keeping the
+        // first observed ID. A different or missing entry is never retried.
+        confirm_publication(parent, pin, name, directory, id)?;
+    }
+    Some(Presence::Found(id))
+}
+
+fn confirm_publication(
+    parent: &Path,
+    pin: &DirectoryPin,
+    name: &str,
+    directory: bool,
+    original: FileId,
+) -> Option<()> {
+    (pin.matches(parent)
+        && listed(parent, name)?
+        && identity(&parent.join(name), directory).ok()? == original
+        && pin.matches(parent))
+    .then_some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_listing_can_precede_publication_of_each_managed_name() {
+        let root = tempfile::tempdir().unwrap();
+        let mut parent = root.path().canonicalize().unwrap();
+        for (name, directory) in [(APP_DIR, true), (DIRECTORY, true), ("alpha.db", false)] {
+            let pin = DirectoryPin::open(&parent).unwrap();
+            let found = listed(&parent, name).unwrap();
+            assert!(!found);
+            assert_eq!(
+                present(&parent, &pin, name, directory),
+                Some(Presence::Missing)
+            );
+            let child = parent.join(name);
+            if directory {
+                fs::create_dir(&child).unwrap();
+            } else {
+                let staging = parent.join("pending");
+                fs::write(&staging, b"opaque").unwrap();
+                fs::rename(staging, &child).unwrap();
+            }
+            let first = identity(&child, directory).unwrap();
+            assert_eq!(
+                after_listing(&parent, &pin, name, directory, found),
+                Some(Presence::Found(first))
+            );
+            assert_eq!(
+                present(&parent, &pin, name, directory),
+                Some(Presence::Found(first))
+            );
+            assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+            parent = child;
+        }
+    }
+
+    #[test]
+    fn publication_cannot_adopt_a_missing_or_replaced_entry() {
+        for directory in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let parent = root.path().canonicalize().unwrap();
+            let pin = DirectoryPin::open(&parent).unwrap();
+            let name = if directory { DIRECTORY } else { "alpha.db" };
+            let child = parent.join(name);
+            let publish = || {
+                if directory {
+                    fs::create_dir(&child).unwrap();
+                } else {
+                    fs::write(&child, b"same bytes").unwrap();
+                }
+            };
+            publish();
+            let first = identity(&child, directory).unwrap();
+            let found = listed(&parent, name).unwrap();
+            fs::rename(&child, parent.join("original")).unwrap();
+            assert_eq!(after_listing(&parent, &pin, name, directory, found), None);
+            assert!(confirm_publication(&parent, &pin, name, directory, first).is_none());
+            assert!(!child.exists());
+            publish();
+            assert_ne!(identity(&child, directory).unwrap(), first);
+            assert!(confirm_publication(&parent, &pin, name, directory, first).is_none());
+            if directory {
+                assert!(same_directory(&child, first).is_none());
             }
         }
-        meta.is_file().then_some(true)
+    }
+
+    #[test]
+    fn revalidation_does_not_accept_an_alias_or_a_different_file_type() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().canonicalize().unwrap();
+        let pin = DirectoryPin::open(&parent).unwrap();
+        let name = "alpha.db";
+        let found = listed(&parent, name).unwrap();
+        assert!(!found);
+        let child = parent.join(name);
+        fs::create_dir(&child).unwrap();
+        assert_eq!(after_listing(&parent, &pin, name, false, found), None);
+        fs::remove_dir(&child).unwrap();
+        fs::write(&child, b"original").unwrap();
+        assert_eq!(after_listing(&parent, &pin, name, true, found), None);
+        let id = identity(&child, false).unwrap();
+        let alias = parent.join("ALPHA.DB");
+        if alias.exists() {
+            let temp = parent.join("temp");
+            fs::rename(&child, &temp).unwrap();
+            fs::rename(temp, &alias).unwrap();
+        } else {
+            fs::write(&alias, b"case alias").unwrap();
+        }
+        assert_eq!(listed(&parent, name), None);
+        assert!(confirm_publication(&parent, &pin, name, false, id).is_none());
+        assert_eq!(after_listing(&parent, &pin, name, false, found), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_never_follows_a_link_or_the_same_child_in_a_replaced_parent() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        let parent = dir.join(DIRECTORY);
+        fs::create_dir(&parent).unwrap();
+        let pin = DirectoryPin::open(&parent).unwrap();
+        let name = "alpha.db";
+        let found = listed(&parent, name).unwrap();
+        let child = parent.join(name);
+        let original = dir.join("original");
+        fs::write(&original, b"private").unwrap();
+        symlink(&original, &child).unwrap();
+        assert_eq!(after_listing(&parent, &pin, name, false, found), None);
+        fs::remove_file(&child).unwrap();
+        fs::hard_link(&original, &child).unwrap();
+        assert_eq!(after_listing(&parent, &pin, name, false, found), None);
+        fs::remove_file(&child).unwrap();
+        fs::rename(&original, &child).unwrap();
+        let id = identity(&child, false).unwrap();
+        let old = dir.join("old");
+        fs::rename(&parent, &old).unwrap();
+        fs::create_dir(&parent).unwrap();
+        fs::rename(old.join(name), &child).unwrap();
+        assert_eq!(identity(&child, false).unwrap(), id);
+        assert_eq!(after_listing(&parent, &pin, name, false, found), None);
+        assert!(confirm_publication(&parent, &pin, name, false, id).is_none());
+        assert_eq!(fs::read(&child).unwrap(), b"private");
     }
 }

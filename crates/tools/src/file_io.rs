@@ -153,6 +153,31 @@ pub(crate) fn open_source(root: &Path, canonical: &Path) -> io::Result<(File, So
 }
 
 impl SourceVersion {
+    /// A cheap reason to discard a cached hint. This does not open the
+    /// target for reading. Matching metadata can never authorize content,
+    /// a write or a snapshot. The approved edit must check the real hash.
+    pub(crate) fn matches_hint_metadata(self, canonical: &Path) -> bool {
+        let Ok(meta) = fs::symlink_metadata(canonical) else {
+            return false;
+        };
+        if linked(&meta)
+            || !meta.is_file()
+            || meta.len() != self.len
+            || self.modified.is_none()
+            || meta.modified().ok() != self.modified
+        {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if self.id.volume != meta.dev() || self.id.index != meta.ino() {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Discard output from a file that disappeared, changed or was replaced.
     pub(crate) fn current(self, root: &Path, canonical: &Path) -> bool {
         open_source(root, canonical).is_ok_and(|(_, now)| now == self)

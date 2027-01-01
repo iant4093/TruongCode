@@ -1,5 +1,5 @@
 //! Stable, permission-scoped navigation of visible conversation parts.
-use super::{storage_error, unavailable, Args, Recall};
+use super::{unavailable, Args, Recall};
 use opencode_core::{ToolError, ToolOutput};
 use opencode_storage::recall::{RecallEntry, RecallStart, RecallView, RecallWindow};
 use serde::Deserialize;
@@ -53,10 +53,7 @@ impl Recall<'_> {
         column: usize,
         view: RecallView,
     ) -> Result<ToolOutput, ToolError> {
-        let window = self
-            .repo
-            .recall_view(self.workspace, self.caller, id, start, view, self.subagents)
-            .map_err(storage_error)?;
+        let window = self.window(id, start, view)?;
         let oldest_first = matches!(start, RecallStart::After(_) | RecallStart::Oldest);
         if window.focus.is_none()
             && window.older.entries.is_empty()
@@ -252,6 +249,7 @@ mod tests {
         let redactor = Redactor::new(["private-word"]);
         let recall = Recall {
             subagents: false,
+            earlier: None,
             repo: &db,
             workspace: "w",
             caller,
@@ -314,6 +312,7 @@ mod tests {
         let redactor = Redactor::new(["secret-marker"]);
         let recall = Recall {
             subagents: false,
+            earlier: None,
             repo: &db,
             workspace: "w",
             caller,

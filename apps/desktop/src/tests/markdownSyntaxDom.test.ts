@@ -102,6 +102,49 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it('retires delayed code copies and resets only the active feedback timer on a fresh attempt', async () => {
+  const code = 'const tea = "茶 🍵 e\u0301";';
+  await render(fence(code, 'text'));
+  const button = cards()[0].querySelector<HTMLButtonElement>('[data-code-copy]')!;
+  const click = () => act(async () => button.click());
+  let finish!: (ok: boolean) => void;
+  copy.mockImplementationOnce(() => new Promise<boolean>(resolve => { finish = resolve; }));
+  await click();
+  expect(copy).toHaveBeenCalledExactlyOnceWith(code, expect.any(Function), button, { exact: true });
+  vi.useFakeTimers();
+  try {
+    await click();
+    await act(async () => finish(false));
+    expect(button.textContent).toBe('Copied');
+    vi.advanceTimersByTime(1000);
+    copy.mockResolvedValueOnce(false);
+    await click();
+    vi.advanceTimersByTime(700);
+    expect(button.textContent).toBe('Copy failed');
+    vi.advanceTimersByTime(900);
+    expect(button.textContent).toBe('Copy');
+    expect(button.dataset.copied).toBeUndefined();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('rejects feedback on a replaced code block, including an identical return', async () => {
+  const text = fence('α 🙂', 'text');
+  await render(text);
+  const button = () => cards()[0].querySelector<HTMLButtonElement>('[data-code-copy]')!;
+  let finish!: (ok: boolean) => void;
+  copy.mockImplementationOnce(() => new Promise<boolean>(resolve => { finish = resolve; }));
+  await act(async () => button().click());
+  await render(fence('replacement', 'text'));
+  await render(text);
+  await act(async () => finish(true));
+  expect(button().textContent).toBe('Copy');
+  expect(button().dataset.copied).toBeUndefined();
+  await act(async () => button().click());
+  expect(button().textContent).toBe('Copied');
+});
+
 it('skips the grammar for enormous and minified blocks, keeps escape and copy, then colors ordinary code', async () => {
   const huge = lines.repeat(20);
   const minified = '<img src=bad onerror=attack()>'.repeat(100);
@@ -113,7 +156,7 @@ it('skips the grammar for enormous and minified blocks, keeps escape and copy, t
   expect(cards()[1].querySelector('.md-code-plain code')?.textContent).toBe(minified);
   expect(cards()[2].querySelector('.shiki code')?.textContent).toBe('let next = 42;');
   await act(async () => cards()[0].querySelector<HTMLButtonElement>('[data-code-copy]')!.click());
-  expect(copy).toHaveBeenCalledExactlyOnceWith(huge);
+  expect(copy).toHaveBeenCalledExactlyOnceWith(huge, expect.any(Function), expect.any(HTMLElement), { exact: true });
 });
 
 it('keeps every blank, space and line in selectable text when range overlays are unavailable', async () => {
@@ -190,7 +233,7 @@ it('colors only visible ranges without invalidating existing selection, quote, F
   expect(cards()[0]).toBe(cardsBefore[0]);
   expect(cards()[0].querySelector('[data-code-wrap]')).toBe(controls[0]);
   await act(async () => controls[1].click());
-  expect(copy).toHaveBeenCalledExactlyOnceWith(lines);
+  expect(copy).toHaveBeenCalledExactlyOnceWith(lines, expect.any(Function), expect.any(HTMLElement), { exact: true });
   document.documentElement.dataset.resolvedScheme = 'light';
   await repaint();
   await settle();

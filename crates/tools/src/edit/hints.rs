@@ -1,6 +1,7 @@
 //! Optional navigation hints for failed workspace edits. Receipts contain
 //! line ranges, never a copy of the file. No read or extra prompt is made.
 use super::matching::normalize_for_match;
+use crate::file_io::SourceVersion;
 use crate::path_guard::{protected_component, DenyFilter, GuardedPath};
 use opencode_core::{PermissionAction, ToolContext, ToolError, ToolOutput};
 use std::collections::VecDeque;
@@ -9,9 +10,17 @@ use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+#[path = "preflight.rs"]
+mod preflight;
+
+type Lookup = dyn Fn(&str, Uuid, Uuid, &str) -> Option<String> + Send + Sync;
+
 /// The most recent complete page per file, scoped to one runtime.
 #[derive(Clone, Default)]
-pub struct ReadPages(Arc<Mutex<VecDeque<Page>>>);
+pub struct ReadPages {
+    pages: Arc<Mutex<VecDeque<Page>>>,
+    lookup: Option<Arc<Lookup>>,
+}
 
 impl std::fmt::Debug for ReadPages {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -24,14 +33,27 @@ struct Page {
     target: GuardedPath,
     hash: String,
     lines: Range<usize>,
+    receipt: Option<(Uuid, String, SourceVersion)>,
 }
 
 impl ReadPages {
+    /// Reuse only a result already returned to this conversation. Never
+    /// open a source file in the lookup or retain a second copy of its text.
+    pub fn with_transcript(
+        lookup: impl Fn(&str, Uuid, Uuid, &str) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            lookup: Some(Arc::new(lookup)),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn record(
         &self,
         ctx: &ToolContext,
         target: GuardedPath,
         hash: String,
+        version: SourceVersion,
         output: &ToolOutput,
     ) {
         let number = |key: &str| {
@@ -55,7 +77,7 @@ impl ReadPages {
         {
             return;
         }
-        if let Ok(mut pages) = self.0.lock() {
+        if let Ok(mut pages) = self.pages.lock() {
             pages.retain(|p| p.owner != ctx.session_id || p.target.logical != target.logical);
             if pages.len() >= 128 {
                 pages.pop_front();
@@ -65,6 +87,13 @@ impl ReadPages {
                 target,
                 hash,
                 lines: first..first.saturating_add(count),
+                receipt: (first == 1
+                    && number("total_lines") == Some(count)
+                    && !output.truncated
+                    && self.lookup.is_some()
+                    && !ctx.call_id.is_empty()
+                    && ctx.call_id.len() <= 512)
+                    .then(|| (ctx.message_id, ctx.call_id.clone(), version)),
             });
         }
     }
@@ -76,7 +105,7 @@ impl ReadPages {
         hash: &str,
     ) -> Option<Hints> {
         let page = self
-            .0
+            .pages
             .lock()
             .ok()?
             .iter()

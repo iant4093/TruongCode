@@ -185,6 +185,9 @@ impl Tool for EditTool {
         let resolved = guarded.logical.clone();
         let target = normalize_path(&resolved);
         let display = display_path(ctx, &resolved);
+        if let Some(pages) = &self.pages {
+            pages.preflight(ctx, &guarded, &args, &display).await?;
+        }
         guarded
             .check_edit(
                 ctx,

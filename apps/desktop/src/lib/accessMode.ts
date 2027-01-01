@@ -377,8 +377,10 @@ export function sessionReview(request: PermissionRequest) {
 
 /** Keep in sync with requires_one_time_consent in the permission engine. */
 export function requiresOneTimeConsent(request: PermissionTarget): boolean {
-  return isChatHandoff(request) || isMcpSkillRead(request) ||
-    (request.action === 'read' && request.target.replaceAll('\\', '/').startsWith('history://calls/'));
+  if (isChatHandoff(request) || isMcpSkillRead(request)) return true;
+  if (request.action !== 'read') return false;
+  const target = request.target.replaceAll('\\', '/');
+  return target === 'history://earlier' || target.startsWith('history://calls/');
 }
 
 /**

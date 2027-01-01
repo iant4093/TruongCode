@@ -6,22 +6,21 @@ use super::{
 };
 use crate::runtime::aside::{SideHistory, SideThreadKey};
 use crate::tui::aside::saved::{Entry, Panel, View};
-use ratatui::text::Span;
+use crate::tui::markdown::truncate_display;
 
 fn key_lines(lines: &mut Vec<Line<'static>>, key: SideThreadKey, style: Style) {
     lines.push(Line::styled(format!("ID        {}", key.id), style));
     lines.push(Line::styled(format!("Revision  {}", key.revision), style));
 }
 
-fn label(row: &Entry, width: usize) -> &str {
-    let Some(question) = row.label.as_ref() else {
-        return "Private or unavailable · Delete only";
+fn label(row: &Entry, width: usize) -> String {
+    let Some(question) = &row.label else {
+        return "Private or unavailable · Delete only".into();
     };
-    if question.chars().any(char::is_control) || Span::raw(question.as_str()).width() > width {
-        "Long question · Enter to read"
-    } else {
-        question.as_str()
-    }
+    // Display only the approved first question. The full exchange and
+    // revision remain separate from its one-line preview.
+    let line = question.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_display(&line, width)
 }
 
 fn list(
@@ -135,12 +134,8 @@ pub(super) fn draw(
                 "Delete this saved conversation? This removes all its local exchanges. The parent chat is unchanged.",columns,warning,&[]));
             key_lines(&mut lines, row.key, normal);
             lines.push(Line::from(format!("Saved exchanges   {}", row.count)));
-            if let Some(question) = &row.label {
-                if !question.chars().any(char::is_control)
-                    && Span::raw(question.as_str()).width() <= columns
-                {
-                    lines.push(Line::from(question.to_string()));
-                }
+            if row.label.is_some() {
+                lines.push(Line::from(label(row, columns)));
             }
             (
                 "Delete saved conversation",

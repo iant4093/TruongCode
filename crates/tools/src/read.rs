@@ -520,7 +520,7 @@ impl ReadTool {
         ctx.file_tracker.record(&resolved, &hash);
         publish_diagnostics(ctx, &resolved).await;
         if let Some(pages) = read_pages.filter(|_| ordinary && !ctx.cancel.is_cancelled()) {
-            pages.record(ctx, guarded, hash, &output);
+            pages.record(ctx, guarded, hash, source.version(), &output);
         }
         Ok(output)
     }

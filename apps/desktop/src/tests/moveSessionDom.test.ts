@@ -479,6 +479,80 @@ describe('MoveSessionModal — load failure, Retry and warnings', () => {
 });
 
 describe('MoveSessionModal — keyboard and focus trap', () => {
+  it('visits the selected checkout and all enabled actions without leaving its label clipped', async () => {
+    const harness = renderModal();
+    await flush();
+    const last = radio(B_WT);
+    const reveal = vi.fn();
+    Object.defineProperty(last.closest('.move-target-row')!, 'scrollIntoView', { value: reveal });
+    act(() => { last.focus(); last.click(); });
+    await flush();
+    expect(last.checked).toBe(true);
+    expect(reveal).toHaveBeenCalledWith({ block: 'nearest', inline: 'nearest' });
+    reveal.mockClear();
+    for (const next of [cancelButton(), confirmButton(), last]) {
+      press('Tab');
+      expect(document.activeElement).toBe(next);
+      expect(last.checked).toBe(true);
+      expect(radio(A_WT).checked).toBe(false);
+    }
+    expect(reveal).toHaveBeenCalled();
+    for (const previous of [confirmButton(), cancelButton(), last]) {
+      press('Tab', { shiftKey: true });
+      expect(document.activeElement).toBe(previous);
+    }
+    expect(harness.onConfirm).not.toHaveBeenCalled();
+    expect(harness.onCancel).not.toHaveBeenCalled();
+  });
+
+  it('keeps Cancel reachable while a target reload or a fresh review is pending', async () => {
+    const reload = deferred<MoveTargets>();
+    const next = deferred<SessionMovePreview>();
+    let reads = 0;
+    const harness = renderModal({
+      loadTargets: async () => ++reads === 1 ? { ...TARGETS, warnings: ['Refresh the locations'] } : reload.promise,
+      prepare: async (_id, path) => reads === 1 ? preview(path) : next.promise,
+    });
+    await flush();
+    const retry = retryButton()!;
+    press('Tab', { shiftKey: true });
+    expect(document.activeElement).toBe(retry);
+    click(retry);
+    expect(document.activeElement).toBe(cancelButton());
+    press('Tab');
+    expect(document.activeElement).toBe(cancelButton());
+    reload.resolve(TARGETS);
+    await flush();
+    expect(confirmButton().disabled).toBe(true);
+    press('Tab');
+    expect(document.activeElement).toBe(radio(A_WT));
+    press('Tab', { shiftKey: true });
+    expect(document.activeElement).toBe(cancelButton());
+    next.resolve(preview(A_WT));
+    await flush();
+    expect(document.activeElement).toBe(cancelButton());
+    press('Tab');
+    expect(document.activeElement).toBe(confirmButton());
+    expect(harness.onConfirm).not.toHaveBeenCalled();
+  });
+
+  it('leaves composition and modified keys alone and ignores a held Escape', async () => {
+    const harness = renderModal();
+    await flush();
+    const target = document.activeElement;
+    for (const modifiers of [{ isComposing: true }, { ctrlKey: true }, { altKey: true }, { metaKey: true }]) {
+      press('Tab', modifiers);
+      press('Escape', modifiers);
+    }
+    press('Escape', { repeat: true });
+    press('Escape', { shiftKey: true });
+    expect(harness.onCancel).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(target);
+    press('Escape');
+    expect(harness.onCancel).toHaveBeenCalledOnce();
+    expect(harness.onConfirm).not.toHaveBeenCalled();
+  });
+
   it('wraps Tab/Shift+Tab inside the dialog and skips disabled controls', async () => {
     renderModal();
     await flush();

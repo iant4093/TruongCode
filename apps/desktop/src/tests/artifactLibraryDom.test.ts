@@ -93,7 +93,7 @@ it('renders inert plain source when creation is off and copies or saves only the
   expect(sourceArea()?.wrap).toBe('soft');
   host.copy.mockResolvedValue(true);
   await click('Copy');
-  expect(host.copy.mock.calls).toEqual([[files['assets/lib.js']]]);
+  expect(host.copy.mock.calls).toEqual([[files['assets/lib.js'], expect.any(Function), expect.any(HTMLElement), { exact: true }]]);
   expect(container.textContent).toContain('Copied file text');
   host.save.mockResolvedValue(true);
   await click('Save as text…');
@@ -207,4 +207,105 @@ it('distinguishes canceled saves, failures, and stale completion notices', async
   await act(async () => writing.finish(true));
   expect(container.textContent).not.toContain('Saved as plain text');
   expect(button('Save as text…').disabled).toBe(false);
+});
+
+it.each(['file', 'version', 'workspace', 'chat', 'refresh', 'focus', 'blur', 'inactive'] as const)(
+  'retires a pending artifact write and fallback on %s, even for identical returned content', async (changeTo) => {
+    await open();
+    const pending = deferred<boolean>();
+    host.copy.mockReturnValueOnce(pending.promise).mockResolvedValue(true);
+    const copy = button('Copy');
+    copy.focus();
+    await click('Copy');
+    expect(host.copy).toHaveBeenCalledExactlyOnceWith(source, expect.any(Function), copy, { exact: true });
+    const current = host.copy.mock.calls[0][1];
+    expect(current()).toBe(true);
+    expect(document.activeElement).toBe(copy);
+    expect(copy.getAttribute('aria-disabled')).toBe('true');
+    expect(copy.getAttribute('aria-busy')).toBe('true');
+    expect(button('Save as text…').disabled).toBe(true);
+    if (changeTo === 'file') {
+      await change('file', 'assets/lib.js');
+      await change('file', 'index.html');
+    }
+    if (changeTo === 'version') {
+      host.read.mockResolvedValueOnce({ ...revision, info: { ...latest, version: 1 } });
+      await change('version', '1');
+      await change('version', '2');
+    }
+    if (changeTo === 'workspace') await open({ ...origin, workspace: '/other' });
+    if (changeTo === 'chat') await open({ ...origin, sessionId: 'other' });
+    if (changeTo === 'refresh') await click('Refresh artifacts');
+    if (changeTo === 'focus') {
+      sourceArea()!.focus();
+      sourceArea()!.setSelectionRange(2, 10, 'backward');
+    }
+    if (changeTo === 'blur') {
+      window.dispatchEvent(new Event('blur'));
+      window.dispatchEvent(new Event('focus'));
+    }
+    if (changeTo === 'inactive') container.setAttribute('inert', '');
+    expect(sourceArea()!.value).toBe(source);
+    expect(current()).toBe(false);
+    const focused = document.activeElement;
+    await act(async () => pending.finish(changeTo === 'version' || changeTo === 'refresh'));
+    expect(container.querySelector('.artifact-footer [role]')).toBeNull();
+    expect(document.activeElement).toBe(focused);
+    if (changeTo === 'focus') {
+      expect([sourceArea()!.selectionStart, sourceArea()!.selectionEnd, sourceArea()!.selectionDirection])
+        .toEqual([2, 10, 'backward']);
+    }
+    if (changeTo === 'inactive') {
+      await click('Copy');
+      expect(host.copy).toHaveBeenCalledOnce();
+      container.removeAttribute('inert');
+    }
+    expect(button('Save as text…').disabled).toBe(false);
+    await click('Copy');
+    expect(host.copy).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain('Copied file text.');
+    expect(host.save).not.toHaveBeenCalled();
+  },
+);
+
+it('keeps Copy and Save mutually exclusive through repeated keyboard and assistive activations', async () => {
+  await open();
+  const copying = deferred<boolean>(), saving = deferred<boolean>();
+  host.copy.mockReturnValueOnce(copying.promise).mockResolvedValue(true);
+  host.save.mockReturnValueOnce(saving.promise);
+  const copy = button('Copy'), save = button('Save as text…');
+  copy.focus();
+  await act(async () => {
+    copy.click();
+    copy.click();
+    save.click();
+  });
+  expect(host.copy).toHaveBeenCalledOnce();
+  expect(host.save).not.toHaveBeenCalled();
+  expect(button('Copying…')).toBe(copy);
+  expect(save.disabled).toBe(true);
+  await act(async () => copying.finish(false));
+  expect(copy.hasAttribute('aria-disabled')).toBe(false);
+  expect(save.disabled).toBe(false);
+  for (const key of ['Enter', ' ']) {
+    const held = new KeyboardEvent('keydown', { key, repeat: true, bubbles: true, cancelable: true });
+    copy.dispatchEvent(held);
+    expect(held.defaultPrevented).toBe(true);
+  }
+  const next = new KeyboardEvent('keydown', { key: 'Tab', repeat: true, bubbles: true, cancelable: true });
+  copy.dispatchEvent(next);
+  expect(next.defaultPrevented).toBe(false);
+  await act(async () => {
+    save.click();
+    copy.click();
+    save.click();
+  });
+  expect(host.save).toHaveBeenCalledExactlyOnceWith({ ...origin, id: 'site', version: 2, path: 'index.html' });
+  expect(host.copy).toHaveBeenCalledOnce();
+  expect(copy.disabled).toBe(true);
+  await act(async () => saving.finish(false));
+  expect(container.textContent).toContain('Save canceled.');
+  await click('Copy');
+  expect(container.textContent).toContain('Copied file text.');
+  expect(host.read).toHaveBeenCalledOnce();
 });
