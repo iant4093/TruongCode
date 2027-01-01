@@ -114,6 +114,73 @@ afterEach(() => {
     'read_workspace_file', 'load_session', 'reply_permission'].includes(name))).toEqual([]);
 });
 
+it.each(['ordinary', 'busy', 'outside Home', 'foreign', 'changed'])(
+  'opens a title match only for its displayed project and creation time (%s)', async scenario => {
+    const base = invoke.getMockImplementation()!;
+    const foreign = scenario === 'foreign';
+    const busy = scenario === 'busy';
+    const workspace = foreign ? 'D:/other/river' : here;
+    const target = { ...saved, workspace_path: workspace };
+    const projects = foreign ? [...overview.projects, { ...overview.projects[0], path: workspace }] : overview.projects;
+    const session = scenario === 'changed' ? { ...saved, created_at: saved.created_at + 1 } : saved;
+    invoke.mockImplementation(async (command, ...args) => {
+      if (command === 'bootstrap') return snapshot({
+        workspace_path: here, session: current, sessions: foreign ? [current] : [current, session],
+        busy, running_session_id: busy ? current.id : null, running_session_ids: busy ? [current.id] : [],
+      });
+      if (command === 'list_projects') return projects;
+      if (command === 'get_home_overview') return { ...overview, projects,
+        sessions: scenario === 'outside Home' ? [] : [target],
+      };
+      return base(command, ...args);
+    });
+    load.mockResolvedValue({ ...opened, workspace_path: workspace, session: target, sessions: [target] });
+    await act(async () => root.render(createElement(App)));
+    await key('o', { ctrlKey: true, code: 'KeyO' });
+    await type(saved.title);
+    expect(active()?.textContent).toContain(saved.title);
+    await key('Enter', { repeat: true });
+    expect(load).not.toHaveBeenCalled();
+    await key('Enter');
+    expect(calls('open_session_anywhere')).toEqual(scenario === 'changed' ? [] : [{
+      sessionId: target.id, expectedWorkspace: workspace, expectedCreatedAt: target.created_at,
+    }]);
+    expect(host.querySelector('.find-input')).toBeNull();
+  },
+);
+
+it.each(['visible', 'hidden', 'archived'])('rechecks the %s title pick after a pending deletion settles', async state => {
+  const extra = session({ id: '30000000-1111-4111-8111-111111111111', title: 'Delete this chat' });
+  const initial = snapshot({ workspace_path: here, session: current, sessions: [current, saved, extra] });
+  const base = invoke.getMockImplementation()!;
+  let finish!: () => void;
+  invoke.mockImplementation(async (command, ...args) => {
+    if (command === 'bootstrap') return initial;
+    if (command === 'prepare_session_delete') return 'review';
+    if (command === 'delete_session') return new Promise(resolve => {
+      finish = () => resolve({ ...initial, sessions: [current, saved] });
+    });
+    return base(command, ...args);
+  });
+  await act(async () => root.render(createElement(App)));
+  const click = (selector: string) => act(async () => document.querySelector<HTMLButtonElement>(selector)!.click());
+  await click('.session-row-wrap[data-session-id="' + extra.id + '"] .session-row-actions');
+  await click('[data-session-action="delete"]');
+  await click('.delete-dialog .button-danger');
+  expect(host.querySelector('[aria-label="Undo delete session"]')).not.toBeNull();
+  await key('o', { ctrlKey: true, code: 'KeyO' });
+  await type(saved.title);
+  expect(active()?.textContent).toContain(saved.title);
+  await key('Enter');
+  expect(finish).toBeTypeOf('function');
+  expect(load).not.toHaveBeenCalled();
+  if (state !== 'visible') localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ [state]: [saved.id] }));
+  await act(async () => finish());
+  expect(calls('open_session_anywhere')).toEqual(state === 'visible' ? [{
+    sessionId: saved.id, expectedWorkspace: here, expectedCreatedAt: saved.created_at,
+  }] : []);
+});
+
 it('opens the exact saved reply, ignores held Enter and returns to the same result with fresh checks', async () => {
   await open();
   expect(active()).toBe(rows()[0]);
@@ -250,6 +317,82 @@ it('withdraws outstanding file and message results when project scoping starts a
   await key('Enter');
   expect(choose).toHaveBeenCalledWith(remote, source);
   expect(pick).not.toHaveBeenCalled();
+});
+
+it('labels matching message titles by distinct chat, leaving repeated excerpts from one chat alone', async () => {
+  const other = { ...match, id: current.id, title: saved.title };
+  const records = [saved, other];
+  const source = { ...overview, sessions: records };
+  const scope = { ...inventory, source, board: { ...inventory.board, sessions: records, activeSession: other } };
+  search.mockResolvedValue(page([match, other]));
+  await render({ inventory: scope, sessions: records });
+  await type('riverstone');
+  await flush();
+  const ids = () => rows().map(el => el.querySelector('.palette-session-id')?.textContent);
+  expect(ids()).toEqual(['#22222222', '#22222222', '#11111111', '#11111111']);
+  expect(rows()[2]?.getAttribute('aria-label')).toContain('First riverstone');
+  expect(rows()[2]?.getAttribute('aria-label')).toContain('#11111111');
+  expect(rows()[2]?.textContent).not.toContain(here);
+  expect(active()).toBe(rows()[0]);
+  await key('ArrowDown');
+  expect(active()).toBe(rows()[1]);
+  await key('ArrowUp');
+  expect(active()).toBe(rows()[0]);
+  await key('Enter');
+  expect(pick).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    sessionId: saved.id, messageId: MESSAGE_ID,
+  }), source);
+  search.mockResolvedValue(page());
+  await type('riverstones');
+  await flush();
+  expect(ids()).toEqual([undefined, undefined]);
+});
+
+it.each(['keyboard', 'pointer', 'scroll', 'untouched'])('keeps late files below a reviewed message (%s)', async action => {
+  const files = Array.from({ length: 8 }, (_, index) => ({
+    name: index + '.ts', path: 'src/' + index + '.ts', dir: 'src',
+  }));
+  let resolve!: (rows: typeof files) => void;
+  const pending = new Promise<typeof files>(done => { resolve = done; });
+  const openFile = vi.fn();
+  await render({ searchFiles: () => pending, onOpenFile: openFile });
+  await type('riverstone');
+  await flush();
+  const row = rows()[0]!;
+  expect(active()).toBeNull();
+  if (action === 'pointer') {
+    act(() => { row.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 })); });
+  } else if (action !== 'untouched') {
+    await key('ArrowDown');
+    expect(active()).toBe(row);
+    if (action === 'scroll') {
+      const list = row.closest('[role=listbox]')!;
+      vi.spyOn(row, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, -60, 180, 50));
+      act(() => { list.dispatchEvent(new Event('scroll')); });
+      expect(active()).toBeNull();
+    }
+  }
+  const scrolls = vi.mocked(Element.prototype.scrollIntoView).mock.calls.length;
+  await act(async () => resolve(files));
+  const first = host.querySelector('.palette-row');
+  expect(host.querySelectorAll('.palette-file-row')).toHaveLength(8);
+  if (action === 'untouched') {
+    expect(first?.getAttribute('data-path')).toBe(files[0].path);
+    expect(active()).toBe(first);
+    return;
+  }
+  expect(first).toBe(row);
+  expect(Element.prototype.scrollIntoView).toHaveBeenCalledTimes(scrolls);
+  if (action === 'scroll') {
+    await key('Enter');
+    expect(active()).toBeNull();
+    expect(pick).not.toHaveBeenCalled();
+  } else {
+    if (action === 'pointer') act(() => row.click());
+    else await key('Enter');
+    expect(pick).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ messageId: MESSAGE_ID }), overview);
+  }
+  expect(openFile).not.toHaveBeenCalled();
 });
 
 it('allocates a single consumer only at dispatch when randomUUID is absent', async () => {

@@ -88,6 +88,30 @@ function type(value: string, input = node<HTMLInputElement>('.review-path-filter
   });
 }
 
+it('resets the diff on a new tree file and keeps the position on folder and same-file actions', async () => {
+  await render();
+  click(toggle());
+  const body = pane();
+  body.scrollTop = 550;
+  body.scrollLeft = 61;
+  click(item(alpha));
+  expect(selected()).toBe(alpha);
+  expect([body.scrollTop, body.scrollLeft]).toEqual([550, 61]);
+  click(folder(dir));
+  expect([body.scrollTop, body.scrollLeft]).toEqual([550, 61]);
+  click(folder(dir));
+  click(item(beta));
+  expect(selected()).toBe(beta);
+  expect([pane().scrollTop, pane().scrollLeft]).toEqual([0, 0]);
+  pane().scrollTop = 340;
+  pane().scrollLeft = 19;
+  expect(key('ArrowUp')).toBe(true);
+  expect(selected()).toBe(alpha);
+  expect([pane().scrollTop, pane().scrollLeft]).toEqual([0, 0]);
+  expect(document.activeElement).toBe(tree());
+  expect(reviewChanges).toHaveBeenCalledOnce();
+});
+
 it('keeps status grouping by default, original indices, exact selection, and one keyboard stop', async () => {
   await render();
   expect(toggle().getAttribute('aria-pressed')).toBe('false');

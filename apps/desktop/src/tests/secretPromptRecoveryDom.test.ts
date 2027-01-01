@@ -3,6 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
+import { getContextMenuRequest, hideContextMenu } from '../components/ContextMenu';
 import type { PendingSecretRequest } from '../contract';
 import { CHILD_SESSION_ID, MESSAGE_ID, NOW, SESSION_ID_2, session, snapshot, userMessage } from './fixtures';
 
@@ -113,6 +114,131 @@ afterEach(() => {
   vi.unstubAllGlobals();
   localStorage.clear();
   sessionStorage.clear();
+});
+
+describe('Masked field menu ownership', () => {
+  afterEach(() => act(() => hideContextMenu()));
+
+  it.each([true, false])('covers the frame and toasts through promotion (verified %s)', async verified => {
+    await mount();
+    const draft = container.querySelector<HTMLTextAreaElement>('textarea.composer-input')!;
+    const frame = draft.closest('.app-window-frame')!;
+    const toasts = container.querySelector('.toast-stack')!;
+    const covered = (value: boolean) => {
+      expect(frame.hasAttribute('inert')).toBe(value);
+      expect(toasts.hasAttribute('inert')).toBe(value);
+    };
+    const prevented = (target: HTMLElement, modifier: KeyboardEventInit) => {
+      const event = new KeyboardEvent('keydown', { key: 'v', bubbles: true, cancelable: true, ...modifier });
+      target.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    covered(false);
+    await act(async () => draft.focus());
+    await request(verified ? first : { ...first, session_id: 'unverified' });
+    covered(true);
+    const field = input();
+    expect(field.disabled).toBe(!verified);
+    expect(document.activeElement).toBe(verified ? field : button('skip'));
+    for (const mod of [{ ctrlKey: true }, { metaKey: true }]) {
+      expect(prevented(field, mod)).toBe(!verified);
+      expect(prevented(button('skip'), mod)).toBe(true);
+    }
+    await request(second);
+    await resolve(receipt(first, 'cancelled'));
+    covered(true);
+    expect(input()).not.toBe(field);
+    expect(field.value).toBe('');
+    expect(document.activeElement).toBe(input());
+    expect(prevented(input(), { ctrlKey: true })).toBe(false);
+    expect(input().value).toBe('');
+    await resolve(receipt(second, 'cancelled'));
+    covered(false);
+    expect(document.activeElement).toBe(draft);
+    expect(save).not.toHaveBeenCalled();
+    expect(skip).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+  });
+
+  async function open(field: HTMLInputElement, pointer = false) {
+    await act(async () => {
+      field.focus();
+      const options = { bubbles: true, cancelable: true };
+      field.dispatchEvent(pointer
+        ? new MouseEvent('contextmenu', { ...options, button: 2 })
+        : new KeyboardEvent('keydown', { ...options, key: 'F10', shiftKey: true }));
+    });
+    const menu = getContextMenuRequest()!;
+    expect(menu.anchor).toBe(field);
+    expect(menu.sections.flatMap(section => section.items.map(item => item.id))).toEqual(['paste', 'select-all']);
+    expect(document.activeElement?.closest('#edit-context-menu')).not.toBeNull();
+    return menu;
+  }
+
+  it.each([false, true])('retires the exact portal and restores the original draft across promotion (%s)', async queued => {
+    await mount();
+    const draft = container.querySelector<HTMLTextAreaElement>('textarea.composer-input')!;
+    await act(async () => draft.focus());
+    await request();
+    const old = input();
+    const menu = await open(old, queued);
+    await request({ ...first });
+    if (queued) await request(second);
+    expect(getContextMenuRequest()?.id).toBe(menu.id);
+    expect(input()).toBe(old);
+    await resolve(receipt(first, 'cancelled'));
+    expect(old.isConnected).toBe(false);
+    expect(old.value).toBe('');
+    expect(getContextMenuRequest()).toBeNull();
+    expect(document.getElementById('edit-context-menu')).toBeNull();
+    if (queued) {
+      expect(current()).toBe(second.id);
+      expect(document.activeElement).toBe(input());
+      expect(input().value).toBe('');
+      await resolve(receipt(second, 'cancelled'));
+    }
+    expect(document.activeElement).toBe(draft);
+    expect(save).not.toHaveBeenCalled();
+    expect(skip).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('lets the open edit portal handle Tab (reverse %s)', async shiftKey => {
+    await mount();
+    await request();
+    const field = input();
+    await open(field);
+    await act(async () => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'Tab', shiftKey, bubbles: true, cancelable: true,
+      }));
+    });
+    expect(getContextMenuRequest()).toBeNull();
+    expect(document.activeElement).toBe(field);
+    expect(field.value).toBe('');
+    expect(save).not.toHaveBeenCalled();
+    expect(skip).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+  });
+
+  it('leaves a newer edit portal and its keyboard focus alone', async () => {
+    await mount();
+    await request();
+    await open(input());
+    const other = document.createElement('input');
+    other.type = 'password';
+    document.body.append(other);
+    try {
+      const current = await open(other);
+      const focus = document.activeElement;
+      await resolve(receipt(first, 'cancelled'));
+      expect(getContextMenuRequest()?.id).toBe(current.id);
+      expect(getContextMenuRequest()?.anchor).toBe(other);
+      expect(document.activeElement).toBe(focus);
+    } finally {
+      other.remove();
+    }
+  });
 });
 
 describe('Secret request identity and write-only handling', () => {

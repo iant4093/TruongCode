@@ -463,6 +463,115 @@ describe('SecretRequestModal — validation, save, skip and cancel', () => {
 });
 
 describe('SecretRequestModal — focus trap and queued requests', () => {
+  it.each(['ready', 'new focus', 'new dialog', 'detached'])(
+    'returns focus only to an eligible draft after the inert frame commits (%s)', async mode => {
+      const frame = document.createElement('div');
+      const draft = document.createElement('textarea');
+      const next = document.createElement('button');
+      frame.append(draft);
+      document.body.append(frame, next);
+      draft.focus();
+      const h = renderModal();
+      frame.setAttribute('inert', '');
+      const restore = vi.spyOn(draft, 'focus');
+      act(() => h.root.render(null));
+      expect(restore).not.toHaveBeenCalled();
+      frame.removeAttribute('inert');
+      if (mode === 'new focus') next.focus();
+      if (mode === 'new dialog') next.setAttribute('aria-modal', 'true');
+      if (mode === 'detached') draft.remove();
+      await Promise.resolve();
+      expect(restore).toHaveBeenCalledTimes(mode === 'ready' ? 1 : 0);
+      expect(document.activeElement).toBe(mode === 'ready' ? draft : mode === 'new focus' ? next : document.body);
+    },
+  );
+
+  it('keeps native edits local only on the enabled focused field', () => {
+    const h = renderModal();
+    const field = valueInput(h.container);
+    const bubbled = vi.fn();
+    function reachesWindow(key: string, init: KeyboardEventInit) {
+      bubbled.mockClear();
+      const event = new KeyboardEvent('keydown', { key, ...init, bubbles: true, cancelable: true });
+      act(() => { field.dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(false);
+      return bubbled.mock.calls.length !== 0;
+    }
+    window.addEventListener('keydown', bubbled);
+    try {
+      for (const mod of [{ ctrlKey: true }, { metaKey: true }]) {
+        expect(reachesWindow('v', mod)).toBe(false);
+        expect(reachesWindow('V', { ...mod, shiftKey: true })).toBe(false);
+        expect(reachesWindow('z', mod)).toBe(false);
+        expect(reachesWindow('Z', { ...mod, shiftKey: true })).toBe(false);
+        expect(reachesWindow('x', mod)).toBe(true);
+        expect(reachesWindow('v', { ...mod, altKey: true })).toBe(true);
+        expect(reachesWindow('v', { ...mod, isComposing: true })).toBe(true);
+        expect(reachesWindow('v', { ...mod, keyCode: 229 })).toBe(true);
+      }
+      expect(reachesWindow('y', { ctrlKey: true })).toBe(false);
+      expect(reachesWindow('y', { metaKey: true })).toBe(true);
+      expect(reachesWindow('v', { ctrlKey: true, metaKey: true })).toBe(true);
+      button(h.container, '.secret-prompt-skip').focus();
+      expect(reachesWindow('v', { ctrlKey: true })).toBe(true);
+      h.rerender({ busy: true });
+      expect(reachesWindow('v', { ctrlKey: true })).toBe(true);
+      expect(field.value).toBe('');
+      expect(h.onSubmit).not.toHaveBeenCalled();
+      expect(h.onSkip).not.toHaveBeenCalled();
+      expect(h.onCancelTurn).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener('keydown', bubbled);
+    }
+  });
+
+  it.each(['project', 'global'] as const)('cycles only the enabled controls and selected %s scope', scope => {
+    const h = renderModal({ pending: pending({ scope }) });
+    const field = valueInput(h.container);
+    const reveal = button(h.container, '.secret-prompt-reveal');
+    const radio = h.container.querySelector<HTMLInputElement>('input[type="radio"]:checked')!;
+    const save = button(h.container, '.secret-prompt-save');
+    const skip = button(h.container, '.secret-prompt-skip');
+    const cancel = button(h.container, '.secret-prompt-cancel');
+    expect(radio.value).toBe(scope);
+    expect(document.activeElement).toBe(field);
+    function tab(expected: HTMLElement, shiftKey = false) {
+      keydown({ key: 'Tab', shiftKey });
+      expect(document.activeElement).toBe(expected);
+    }
+    for (const item of [reveal, radio, save, skip, cancel, field]) tab(item);
+    for (const item of [cancel, skip, save, radio, reveal, field]) tab(item, true);
+    h.rerender({ canCancel: false });
+    tab(skip, true);
+    tab(field);
+    reveal.hidden = true;
+    tab(radio);
+    expect(radio.checked).toBe(true);
+    expect(field.value).toBe('');
+    expect(h.onSubmit).not.toHaveBeenCalled();
+    expect(h.onSkip).not.toHaveBeenCalled();
+    expect(h.onCancelTurn).not.toHaveBeenCalled();
+  });
+
+  it('keeps dialog Tab scoped during composition, system shortcuts and status checks', () => {
+    const h = renderModal();
+    const field = valueInput(h.container);
+    for (const init of [{ isComposing: true }, { keyCode: 229 }, { ctrlKey: true }, { metaKey: true }, { altKey: true }]) {
+      const event = new KeyboardEvent('keydown', { ...init, key: 'Tab', shiftKey: true, bubbles: true, cancelable: true });
+      act(() => { field.dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(false);
+      expect(document.activeElement).toBe(field);
+    }
+    const check = vi.fn();
+    h.rerender({ busy: true, progress: { phase: 'checking', check } });
+    keydown({ key: 'Tab' });
+    expect(document.activeElement).toBe(dialog(h.container));
+    h.rerender({ progress: { phase: 'unknown', check } });
+    keydown({ key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(button(h.container, '.secret-prompt-check'));
+    expect(check).not.toHaveBeenCalled();
+  });
+
   it('traps Tab / Shift+Tab inside the dialog and restores focus on close', () => {
     const previous = document.createElement('button');
     previous.textContent = 'composer';

@@ -95,6 +95,108 @@ const scopeTab = (label: string) => host.querySelector<HTMLButtonElement>('#quic
 const chooseScope = (label: string) => click('#quick-switch-' + label);
 const selectedScope = () => host.querySelector<HTMLElement>('.quick-switch-tabs [aria-selected=true]')?.textContent;
 
+describe('Visible duplicate session labels', () => {
+  const title = 'خطة العمل';
+  const folder = 'D:/private/second/app';
+  const twin = { ...local, title };
+  const distant = { ...visible, title, workspace_path: folder };
+  const sessionRows = () => [...host.querySelectorAll<HTMLElement>('.palette-session-row')];
+  const info = (alias = 'app') => {
+    const sessions = [twin, distant];
+    const remoteGroup = { ...groups[1]!, path: folder, session_count: 1 };
+    const source = { ...inventory.source, projects: [groups[0]!, remoteGroup], sessions };
+    return {
+      sessions, projects: [projects[0]!, { ...projects[1]!, path: folder, name: alias }],
+      inventory: { ...inventory, source, board: { ...inventory.board, sessions: [twin], activeSession: twin } },
+    };
+  };
+
+  it('uses a confirmed local name or one parent folder without changing the target', async () => {
+    const props = info('Remote beta');
+    await render(props);
+    await chooseScope('sessions');
+    const [near, far] = sessionRows();
+    expect(titles()).toEqual([title, title]);
+    expect(near?.getAttribute('aria-label')).toContain('app');
+    expect(far?.getAttribute('aria-label')).toContain('Remote beta');
+    expect(far?.getAttribute('aria-label')).not.toContain('private');
+    expect(far?.textContent).toContain('Remote beta');
+    expect(far?.title).toContain(folder);
+    expect(far?.querySelector('.palette-row-label')?.getAttribute('dir')).toBe('auto');
+    expect(host.querySelector('.palette-session-id')).toBeNull();
+    const unnamed = info();
+    await render(unnamed);
+    const visible = sessionRows();
+    expect(visible[0]?.textContent).toContain('work / app');
+    expect(visible[1]?.textContent).toContain('second / app');
+    expect(visible[1]?.textContent).not.toContain('private');
+    expect(visible[1]?.querySelector('bdi')?.textContent).toBe('second / app');
+    expect(visible[1]?.getAttribute('aria-label')).toContain('second / app');
+    await key('ArrowDown');
+    await key('Enter');
+    expect(pick).toHaveBeenCalledExactlyOnceWith(distant, unnamed.inventory.source);
+  });
+
+  it.each(['quick', 'all'] as const)('adds distinct short IDs only to current same-folder duplicates in %s', async mode => {
+    const changed = { ...muted, title, id: distant.id.slice(0, -1) + '2', workspace_path: folder };
+    const props = { ...info(), mode, sessions: [distant, changed, local] };
+    await render(props);
+    expect(titles()).toEqual([local.title, title, title]);
+    const [unique, first, second] = sessionRows();
+    expect(first?.querySelector('.palette-session-id')?.textContent).toContain('11111111');
+    expect(second?.querySelector('.palette-session-id')?.textContent).toContain('11111112');
+    expect(first?.getAttribute('aria-label')).not.toBe(second?.getAttribute('aria-label'));
+    expect(first?.title).toContain('11111111');
+    expect(second?.title).toContain('11111112');
+    expect(unique?.querySelector('.palette-session-id')).toBeNull();
+    expect(unique?.hasAttribute('aria-label')).toBe(false);
+    const renamed = { ...changed, title: 'New title' };
+    await render({ ...props, sessions: [distant, renamed, local] });
+    expect(host.querySelector('.palette-session-id')).toBeNull();
+    expect(titles()).toContain('New title');
+    localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ hidden: [changed.id] }));
+    act(() => window.dispatchEvent(new Event('focus')));
+    await render(props);
+    expect(titles()).toEqual([local.title, title]);
+    expect(host.querySelector('.palette-session-id')).toBeNull();
+    expect(sessionRows()[1]?.hasAttribute('aria-label')).toBe(false);
+  });
+
+  it('keeps unconfirmed names, control characters and absolute alias paths out of duplicate metadata', async () => {
+    for (const alias of ['D:/private/second/app', 'Bad\u202ename', 'Unconfirmed']) {
+      const props = info(alias);
+      if (alias === 'Unconfirmed') props.inventory.source.projects.pop();
+      await render(props);
+      const [near, far] = sessionRows();
+      expect(near?.getAttribute('aria-label')).not.toBe(far?.getAttribute('aria-label'));
+      expect(far?.textContent).not.toContain(alias);
+      expect(far?.getAttribute('aria-label')).not.toContain(alias);
+      expect(far?.getAttribute('aria-label')).not.toContain('private');
+    }
+  });
+
+  it('keeps a visible ID when two valid project aliases differ only past the clipped prefix', async () => {
+    const base = 'Engineering west managed projects shard secondary phase ';
+    const props = info(base + 'omega');
+    props.projects[0] = { ...projects[0]!, name: base + 'alpha' };
+    await render(props);
+    const [near, far] = sessionRows();
+    expect(near?.getAttribute('aria-label')).toContain(base + 'alpha');
+    expect(far?.getAttribute('aria-label')).toContain(base + 'omega');
+    expect(near?.querySelector('.palette-session-id')?.textContent).toBe('#10000000');
+    expect(far?.querySelector('.palette-session-id')?.textContent).toBe('#10000001');
+  });
+
+  it('keeps tags compact and unique even when both ends of the IDs repeat', async () => {
+    const sessions = ['10000000', '20000000'].flatMap(prefix => ['0001', '0002'].map(suffix => ({
+      ...twin, id: prefix + '-1111-4111-8111-11111111' + suffix,
+    })));
+    await render({ sessions });
+    const tags = sessionRows().map(row => row.querySelector('.palette-session-id')?.textContent);
+    expect(new Set(tags)).toEqual(new Set(['1000…0001', '1000…0002', '2000…0001', '2000…0002']));
+  });
+});
+
 describe('New session inside a project filter', () => {
   const action = () => host.querySelector<HTMLElement>('.palette-draft-row');
   const filter = async (path: string) => {
@@ -1326,6 +1428,71 @@ describe('partial archive coverage in the session pickers', () => {
     expect(host.querySelector<HTMLSelectElement>('.search-project-select')?.value).toBe('');
     expect(invoke.mock.calls.filter(([name, args]) => name === 'open_session_anywhere' ||
       name === 'replay_session_archives' || (name === 'get_home_overview' && args?.anchor))).toEqual([]);
+  });
+});
+
+describe.each(['quick', 'all'] as const)('ordinary %s chat picks', mode => {
+  const first = { ...local, title: 'Aurora' };
+  const second = { ...visible, title: first.title };
+  const show = async (onOpenSession: (id: string) => void, entries = [first, second]) =>
+    render({ mode, sessions: entries, onOpenSession });
+
+  it.each(['hidden', 'archived'])('keeps Enter off a namesake when a displayed chat becomes %s', async keyName => {
+    const openChat = vi.fn();
+    await show(openChat);
+    await type('Aurora');
+    expect(titles()).toEqual(['Aurora', 'Aurora']);
+    expect(active()?.title).toContain(here);
+    localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ [keyName]: [first.id] }));
+    act(() => { window.dispatchEvent(new StorageEvent('storage', { key: SESSION_STATE_STORAGE_KEY })); });
+    expect(titles()).toEqual(['Aurora']);
+    expect(active()).toBeNull();
+    await key('Enter');
+    expect(openChat).not.toHaveBeenCalled();
+    expect(input().value).toBe('Aurora');
+    await key('ArrowDown');
+    expect(active()?.title).toContain(other);
+    await key('Enter');
+    expect(openChat).toHaveBeenCalledExactlyOnceWith(second.id);
+  });
+
+  it.each(['focus', 'Enter', 'click'])('withdraws a hidden pick on %s before the storage event arrives', async action => {
+    const openChat = vi.fn();
+    await show(openChat);
+    await type('Aurora');
+    await key('ArrowDown');
+    const row = active()!;
+    expect(row.title).toContain(other);
+    localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ hidden: [second.id] }));
+    if (action === 'focus') act(() => { window.dispatchEvent(new Event('focus')); });
+    if (action === 'click') act(() => row.click());
+    else await key('Enter');
+    expect(openChat).not.toHaveBeenCalled();
+    expect(titles()).toEqual(['Aurora']);
+    expect(active()).toBeNull();
+    act(() => host.querySelector<HTMLElement>('.palette-session-row')!.click());
+    expect(openChat).toHaveBeenCalledExactlyOnceWith(first.id);
+  });
+
+  it('replaces the pressed node and requires a fresh pick after recreation or a move', async () => {
+    const openChat = vi.fn();
+    await show(openChat);
+    await type('Aurora');
+    const old = active()!;
+    const replacement = { ...first, created_at: first.created_at + 1 };
+    await show(openChat, [replacement, second]);
+    expect(old.isConnected).toBe(false);
+    act(() => old.click());
+    expect(active()).toBeNull();
+    await key('Enter');
+    await key('ArrowDown');
+    await show(openChat, [{ ...replacement, workspace_path: other }, second]);
+    expect(active()).toBeNull();
+    await key('Enter');
+    expect(openChat).not.toHaveBeenCalled();
+    await key('ArrowDown');
+    await key('Enter');
+    expect(openChat).toHaveBeenCalledExactlyOnceWith(first.id);
   });
 });
 

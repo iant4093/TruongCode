@@ -724,3 +724,132 @@ async fn directory_guidance_follows_persisted_restrictions_from_a_second_window(
         chat.runtime.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn root_guidance_honors_new_saved_restrictions_without_activating_new_grants() {
+    use PermissionEffect::{Allow, Ask, Deny};
+    for change in [
+        "logical",
+        "absolute",
+        "physical",
+        "ask",
+        "pinned",
+        "fallback",
+        "unrelated",
+        "grant",
+    ] {
+        let chat = Chat::new(if change == "grant" { "ask" } else { "allow" }).await;
+        let main = chat.runtime.runner_for(&chat.owner);
+        let command = chat
+            .runtime
+            .runner_for_command(&chat.owner, Some("review"), Some("local"))
+            .unwrap();
+        main.run_turn("first").await.unwrap();
+        assert!(chat
+            .recorder
+            .last()
+            .system_prompt
+            .ends_with("STARTUP_PROJECT"));
+        let absolute = opencode_core::normalize_path(&chat.agent);
+        let (pattern, effect) = match change {
+            "absolute" => (absolute.as_str(), Deny),
+            "ask" => (absolute.as_str(), Ask),
+            "physical" => ("aGeNts.Md", Deny),
+            "fallback" => ("CLAUDE.md", Deny),
+            "unrelated" => ("other.txt", Deny),
+            "grant" => (absolute.as_str(), Allow),
+            _ => ("AGENTS.md", Deny),
+        };
+        let peer = SqliteRepository::open_existing(&chat.runtime.db_path)
+            .unwrap()
+            .unwrap();
+        peer.upsert_approval(
+            &chat.runtime.workspace_key,
+            PermissionAction::Read,
+            pattern,
+            effect,
+        )
+        .unwrap();
+        let mut expected = "FIXED_GLOBAL";
+        match change {
+            "pinned" => {}
+            "physical" => {
+                fs::remove_file(&chat.agent).unwrap();
+                fs::write(chat.agent.with_file_name(pattern), [0xff; 4]).unwrap();
+                if !chat.agent.exists() {
+                    // A case-sensitive disk still has a genuinely absent primary.
+                    expected = "FALLBACK_PROJECT";
+                }
+            }
+            "fallback" => {
+                fs::remove_file(&chat.agent).unwrap();
+                fs::write(&chat.fallback, [0xff; 4]).unwrap();
+            }
+            "unrelated" => {
+                fs::write(&chat.agent, "NEW_PROJECT").unwrap();
+                expected = "NEW_PROJECT";
+            }
+            _ => fs::write(&chat.agent, [0xff; 4]).unwrap(),
+        }
+        for runner in [&main, &command] {
+            runner.run_turn("after").await.unwrap();
+            let prompt = chat.recorder.last().system_prompt;
+            assert!(prompt.ends_with(expected), "{change}");
+            assert!(!prompt.contains("STARTUP_PROJECT"));
+            assert_eq!(
+                prompt.contains("FALLBACK_PROJECT"),
+                expected == "FALLBACK_PROJECT"
+            );
+        }
+        chat.runtime.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn root_guidance_drops_a_sample_if_saved_reads_change_during_review() {
+    struct Revoke {
+        peer: SqliteRepository,
+        key: String,
+        armed: AtomicBool,
+    }
+    #[async_trait]
+    impl PermissionRequester for Revoke {
+        fn is_explicitly_denied(&self, action: PermissionAction, target: &str) -> bool {
+            if action == PermissionAction::Read
+                && target.ends_with("/AGENTS.md")
+                && self.armed.swap(false, Ordering::AcqRel)
+            {
+                self.peer
+                    .upsert_approval(&self.key, action, "AGENTS.md", PermissionEffect::Deny)
+                    .unwrap();
+            }
+            false
+        }
+        async fn request(
+            &self,
+            _: PermissionRequest,
+        ) -> Result<PermissionDecision, PermissionError> {
+            panic!("guidance must not ask for a new grant")
+        }
+    }
+    let chat = Chat::new("allow").await;
+    let mut config = chat.runtime.runner_for(&chat.owner).config().clone();
+    let revoke = Arc::new(Revoke {
+        peer: SqliteRepository::open_existing(&chat.runtime.db_path)
+            .unwrap()
+            .unwrap(),
+        key: chat.runtime.workspace_key.clone(),
+        armed: AtomicBool::new(true),
+    });
+    config.permission_requester = revoke.clone();
+    let refresh = chat
+        .runtime
+        .instruction_source(&chat.owner, None, &config, "base".into());
+    fs::write(&chat.agent, "MUST_NOT_FORWARD").unwrap();
+    assert!(refresh().is_none());
+    assert!(!revoke.armed.load(Ordering::Acquire));
+    let next = refresh().unwrap();
+    assert!(next.ends_with("FIXED_GLOBAL"));
+    assert!(!next.contains("MUST_NOT_FORWARD") && !next.contains("FALLBACK_PROJECT"));
+    chat.runtime.shutdown().await;
+}

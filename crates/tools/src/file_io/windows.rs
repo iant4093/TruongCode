@@ -8,10 +8,10 @@ use std::io;
 use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Storage::FileSystem::{
-    FileDispositionInfo, GetFileInformationByHandle, SetFileInformationByHandle,
-    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FileBasicInfo, FileDispositionInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_BASIC_INFO,
+    FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
 pub(crate) struct Directory {
@@ -136,9 +136,9 @@ fn volume_index(info: &BY_HANDLE_FILE_INFORMATION) -> (u64, u64) {
     )
 }
 
-/// Identify a canonical scan root without reading content or preventing
-/// other applications from editing and moving it during a queued search.
-pub(crate) fn metadata_identity(path: &Path) -> io::Result<(u64, u64)> {
+/// Request attributes only. Do not follow the leaf or prevent edits and
+/// moves during a queued search or permission prompt.
+fn metadata_handle(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
@@ -147,7 +147,34 @@ pub(crate) fn metadata_identity(path: &Path) -> io::Result<(u64, u64)> {
     if linked(&file.metadata()?) {
         return Err(super::invalid_target());
     }
+    Ok(file)
+}
+
+pub(crate) fn metadata_identity(path: &Path) -> io::Result<(u64, u64)> {
+    let file = metadata_handle(path)?;
     Ok(volume_index(&handle_info(&file)?))
+}
+
+/// LastWriteTime can be restored after an edit. Read the change time and
+/// file identity from one attributes-only handle.
+pub(crate) fn instruction_stamp(path: &Path) -> io::Result<(u64, u64, i64)> {
+    let file = metadata_handle(path)?;
+    let (volume, index) = volume_index(&handle_info(&file)?);
+    let mut info = FILE_BASIC_INFO::default();
+    // SAFETY: the live file owns the handle. FileBasicInfo writes exactly
+    // one FILE_BASIC_INFO into this correctly sized and aligned buffer.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&raw mut info).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((volume, index, info.ChangeTime))
 }
 
 pub(super) fn regular_identity(file: &File, single_link: bool) -> io::Result<Identity> {

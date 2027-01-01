@@ -102,8 +102,18 @@ impl Discovery {
                 Ok(meta) if meta.is_file() && !linked(&meta) => meta,
                 _ => return None,
             };
+            // A checkout can preserve both size and mtime. Distinguish an
+            // atomic replacement by identity and an in-place edit by its
+            // change time. Only the opaque tag enters the conversation.
+            #[cfg(unix)]
+            let stamp = {
+                use std::os::unix::fs::MetadataExt;
+                (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+            };
+            #[cfg(windows)]
+            let stamp = crate::file_io::instruction_stamp(&file.canonical).ok()?;
             let key = format!(
-                "{}:{}:{:?}",
+                "{}:{}:{:?}:{stamp:?}",
                 normalize_path(&file.canonical),
                 meta.len(),
                 meta.modified().ok()?

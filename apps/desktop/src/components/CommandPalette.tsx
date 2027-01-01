@@ -95,7 +95,7 @@ import type { SidebarProject } from '../lib/sidebarProjects';
 import { edgeScope, quickArchiveOwner, quickMessageKey, SCOPE_LABELS, type QuickScope } from '../lib/quickSwitch';
 import { useQuickMessages } from '../lib/quickSwitchMessages';
 import type { SearchTarget } from '../lib/search';
-import { useQuickSwitchRows } from '../lib/quickSwitchRows';
+import { quickSessionLabels, usePaletteSessions, useQuickSwitchRows } from '../lib/quickSwitchRows';
 import { QUICK_RESULTS, quickScopeId, QuickSwitchTabs } from './QuickSwitchTabs';
 import {
   PALETTE_FILE_DEBOUNCE_MS,
@@ -452,8 +452,8 @@ export function CommandPalette({
   const archiveList = restoreChat || mode === 'archived';
   const checkedArchive = restoreChat || (mode === 'archived' && !!inventory);
   const canFilter = switcher && selected !== 'commands' && selected !== 'projects';
-  const choices = useMemo(() => canFilter || checkouts || drill ? projectChoices(inventory, projects) : [],
-    [canFilter, !!checkouts, drill, inventory, projects]);
+  const listProjects = canFilter || !!checkouts || !!drill || currentMode === 'all';
+  const choices = useMemo(() => listProjects ? projectChoices(inventory, projects) : [], [listProjects, inventory, projects]);
   const filterProjects = useMemo(() => choices.map(({ project }) => project), [choices]);
   const reserved = canFilter && /(?:^|\s)project:/i.test(query);
   const inline = reserved && !pick ? projectToken(query, caret, text =>
@@ -463,6 +463,8 @@ export function CommandPalette({
   const options = useMemo(() => needle === undefined ? null : projectOptions(choices, needle), [choices, needle]);
   const selectedProject = canFilter && !picker ? filter : null;
   const project = drill ?? selectedProject;
+  const ordinary = !project && !picker && (currentMode === 'quick' || currentMode === 'all');
+  const recent = usePaletteSessions(ordinary, sessions);
   const verifySelection = !project && !picker && (restoreChat || (switcher && selected === 'sessions'));
   const staleArchive = checkedArchive && (archiveVisit !== owner || (mode === 'archived' && !fileOwner));
   const scoped = useQuickSwitchRows(verifySelection || (checkedArchive && !switcher), archiveList,
@@ -594,14 +596,14 @@ export function CommandPalette({
     () => options ?? chats.results ??
       paletteResults(
         commands,
-        verifySelection ? scoped.filtered : sessions,
+        verifySelection ? scoped.filtered : recent.rows,
         trimmedQuery,
         pinnedIds,
         !fileQuery ? [] : full ? exactFileRows(full, fileResults) : fileResults,
         { mode: currentMode, directFile, projects, projectBlocked, archived: checkedArchive ? scoped.filtered : archived,
           recentFiles, closedSearch, workers, workerBlocked, includeSettings, settingsBlocked, showLanguageServers, inventory, verifySelection, showQuickActions },
       ),
-    [options, chats.results, commands, sessions, pinnedIds, trimmedQuery, fileQuery, full, directFile, fileResults, currentMode, projects, projectBlocked,
+    [options, chats.results, commands, recent.rows, pinnedIds, trimmedQuery, fileQuery, full, directFile, fileResults, currentMode, projects, projectBlocked,
       archived, recentFiles, closedSearch, workers, workerBlocked, includeSettings, settingsBlocked, showLanguageServers, inventory,
       verifySelection, scoped.filtered, checkedArchive, showQuickActions],
   );
@@ -618,13 +620,24 @@ export function CommandPalette({
     choices.some(({ project }) => project.path === selectedProject.path && project.isCurrent === selectedProject.isCurrent) &&
     selectedProject.isCurrent === (selectedProject.path === inventory.board.workspacePath)
     ? selectedProject : null;
+  // Show the file status below existing choices. Once the user picks a
+  // result that files would displace, leave new files there for this search.
+  // Keep only the group order. All rows still come from the current results.
+  const search = useMemo(() => ({}), [owner, currentMode, query, fileQuery]);
+  const [filesLast, setFilesLast] = useState<object | null>(null);
+  const waitingForFiles = !!fileQuery && filesLoading;
+  const appendFiles = filesLast === search;
   const entries = useMemo<PaletteEntry[]>(() => {
     if (draftProject) return [{ kind: 'draft', project: draftProject }, ...results.entries];
-    return !requestedId && messages.rows.length ? [...results.entries, ...messages.rows] : results.entries;
-  }, [results.entries, messages.rows, requestedId, draftProject]);
-  const order: PaletteGroup[] = draftProject ? ['draft', ...results.order] : messages.pending || messages.failed || messages.rows.length
+    const rows = !requestedId && messages.rows.length ? [...results.entries, ...messages.rows] : results.entries;
+    return appendFiles ? [...rows.filter(row => row.kind !== 'file'), ...rows.filter(row => row.kind === 'file')] : rows;
+  }, [results.entries, messages.rows, requestedId, draftProject, appendFiles]);
+  const groups: PaletteGroup[] = draftProject ? ['draft', ...results.order] : messages.pending || messages.failed || messages.rows.length
     ? [...results.order, 'message'] : results.order;
+  const order: PaletteGroup[] = waitingForFiles || appendFiles
+    ? [...groups.filter(group => group !== 'file'), 'file'] : groups;
   const sections = useMemo(() => paletteSectionStarts(entries), [entries]);
+  const labels = useMemo(() => quickSessionLabels(entries, choices), [entries, choices]);
   const checkingClosed = currentMode === 'closed' && closedSearch?.checking === true;
 
   // Default to the first available row only until a deliberate selection.
@@ -751,7 +764,7 @@ export function CommandPalette({
         (activeEntry.kind === 'command' && boundCommand(activeEntry.command.id)) ||
         (directFile && activeEntry.kind === 'file') ||
         activeEntry.kind === 'message' ||
-        (activeEntry.kind === 'session' && (activeEntry.reference || activeEntry.verified)))) {
+        (activeEntry.kind === 'session' && (ordinary || activeEntry.reference || activeEntry.verified)))) {
       setActiveKey(selectionKey(activeEntry));
     }
     const origin = restore.current;
@@ -759,7 +772,7 @@ export function CommandPalette({
     restore.current = null;
     inputRef.current?.focus();
     inputRef.current?.setSelectionRange(origin.start, origin.end, origin.direction);
-  }, [activeEntry, activeKey, drill, trees, project, query, pick, draftProject, requestedRoot, directFile]);
+  }, [activeEntry, activeKey, drill, trees, project, query, pick, draftProject, requestedRoot, directFile, ordinary]);
 
   function browse(entry: Extract<PaletteEntry, { kind: 'project' }>) {
     const input = inputRef.current;
@@ -838,10 +851,19 @@ export function CommandPalette({
     document.getElementById(activeOptionId)?.scrollIntoView({ block: 'nearest' });
   }, [activeOptionId, trees]);
 
+  function mayMove(entry: PaletteEntry) {
+    return waitingForFiles && (entry.kind === 'message' || (currentMode === 'all' && entry.kind === 'session'));
+  }
+
+  function highlight(entry: PaletteEntry) {
+    if (mayMove(entry)) setFilesLast(search);
+    setActiveKey(selectionKey(entry));
+  }
+
   function activate(index: number) {
     const entry = entries[index];
     if (entry && isPaletteEntrySelectable(entry)) {
-      setActiveKey(selectionKey(entry));
+      highlight(entry);
       if (generation && inventory && entry.kind === 'session' && (entry.verified || entry.scoped) &&
           quickArchiveOwner(entry.session, inventory)) {
         const pick = { generation, index, row: entry.session, key: selectionKey(entry), title: entry.session.title };
@@ -926,6 +948,10 @@ export function CommandPalette({
     } else if (entry.reference && inventory) {
       if (inventory.source && entries.includes(entry)) onPickProjectChat?.(entry.session, inventory.source);
     } else {
+      if (!entries.includes(entry) || !recent.current(entry.session)) {
+        setActiveKey(SCROLLED_AWAY);
+        return;
+      }
       onOpenSession(entry.session.id);
     }
   }
@@ -1090,7 +1116,11 @@ export function CommandPalette({
         // WebKit can emit mousemove on the row scrolling under a still pointer.
         if (pointer.current?.x === x && pointer.current.y === y) return;
         pointer.current = { x, y };
-        if (!disabled && (!restoreChat || picker) && !requestedId && !draftScope && !(showQuickActions && entry.kind === 'command')) setActiveKey(selectionKey(entry));
+        if (!disabled && (!restoreChat || picker) && !requestedId && !draftScope && !(showQuickActions && entry.kind === 'command')) highlight(entry);
+      },
+      onPointerDownCapture: (event: React.PointerEvent) => {
+        if (mayMove(entry) && !disabled && !event.button && !event.ctrlKey && !event.metaKey && !event.altKey &&
+            !event.shiftKey && !composing.current && optionVisible(entry)) highlight(entry);
       },
       onClick: () => execute(entry),
     };
@@ -1194,13 +1224,22 @@ export function CommandPalette({
       );
     }
     if (entry.kind === 'message') {
+      const tag = labels.get(entry)?.id;
+      const title = <span className="palette-row-label" dir="auto">{entry.title}</span>;
       return (
-        <div key={key} {...common} onClick={(event) => {
-          if (!event.button && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) execute(entry);
-        }}>
+        <div key={key} {...common}
+          aria-label={tag ? `${entry.title} ${tag} — ${entry.parts.map(part => part.text).join('')}` : undefined}
+          onClick={(event) => {
+            if (!event.button && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) execute(entry);
+          }}>
           <span className="palette-row-icon" aria-hidden="true"><MessageSquare size={15} /></span>
           <span className="palette-message-body">
-            <span className="palette-row-label" dir="auto">{entry.title}</span>
+            {tag ? (
+              <span className="palette-message-title">
+                {title}
+                <bdi className="palette-session-id" dir="ltr">{tag}</bdi>
+              </span>
+            ) : title}
             <span className="palette-message-excerpt" dir="auto">
               {entry.parts.map((part, i) => part.match ? <mark key={i}>{part.text}</mark> : part.text)}
             </span>
@@ -1254,8 +1293,11 @@ export function CommandPalette({
     const title = homeSessionTitle(session);
     const relative = formatRelativeTime(session.updated_at, now);
     const match = entry.reference ? 'ID match · ' : requestedId ? 'Text match · ' : '';
+    const label = labels.get(entry);
+    const named = label?.id ? title + ' ' + label.id : title;
     return (
-      <div key={requestedId ? selectionKey(entry) : key} {...common} title={`${title} — ${match}${session.workspace_path} · ${relative}`}
+      <div key={requestedId || ordinary ? selectionKey(entry) : key} {...common} title={`${named} — ${match}${session.workspace_path} · ${relative}`}
+        aria-label={label ? `${named} — ${match}${label.project} · ${relative}` : undefined}
         aria-description={archiveBar ? 'Enter to restore and open. Shift Enter to unarchive without opening.' : undefined}
         onMouseDown={checkedArchive ? event => event.preventDefault() : undefined}
         onPointerDown={event => {
@@ -1299,8 +1341,9 @@ export function CommandPalette({
           execute(entry);
         }}>
         <span className="palette-row-icon" aria-hidden="true"><MessageSquare size={15} strokeWidth={1.7} /></span>
-        <span className="palette-row-label">{title}</span>
-        <span className="palette-row-meta">{match}{homeSessionProject(session)} · {relative}</span>
+        <span className="palette-row-label" dir={label ? 'auto' : undefined}>{title}</span>
+        {label?.id && <bdi className="palette-session-id" dir="ltr">{label.id}</bdi>}
+        <span className="palette-row-meta">{match}{label ? <bdi>{label.project}</bdi> : homeSessionProject(session)} · {relative}</span>
       </div>
     );
   }

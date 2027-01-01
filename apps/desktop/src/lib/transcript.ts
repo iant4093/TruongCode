@@ -27,10 +27,23 @@ export function transcriptShortcuts(bindings?: Bindings): string | undefined {
   return ['F6', 'Shift+F6'].filter((key) => !bindings?.byChord[key]).join(' ') || undefined;
 }
 
-const overlays = '[aria-modal="true"], [role="dialog"], [role="alertdialog"], dialog[open], ' +
-  '[role="menu"], .composer-popup, .dropdown-menu, .prompt-history, [data-question-dock]';
+const popups = '[aria-modal="true"], [role="dialog"], [role="alertdialog"], dialog[open], ' +
+  '[role="menu"], .composer-popup, .dropdown-menu, .prompt-history';
+const overlays = popups + ', [data-question-dock]';
 const inactive = '[hidden], [inert], [aria-hidden="true"], [aria-disabled="true"], :disabled';
 const controls = 'button, a[href], [tabindex="0"]';
+
+// Jump scrolls the same transcript without entering or answering the
+// question. All other focus commands still treat the dock as an overlay.
+function inlineQuestion(owner: HTMLElement, question: HTMLElement, id: string | undefined): boolean {
+  const stage = owner.nextElementSibling;
+  return !!id && question.dataset.questionId === id && owner.ownerDocument.hasFocus() &&
+    owner.ownerDocument.querySelectorAll('[data-question-dock]').length === 1 &&
+    !question.closest(inactive) && !question.matches('[data-background], [aria-busy="true"], .is-busy') &&
+    owner.matches('.workbench-shell > .workbench-scroll-wrap:not([data-session-find])') &&
+    stage !== null && stage.matches('section.composer-stage') &&
+    stage.querySelector(':scope > div > .composer-dock > .view-content > section.question-dock[data-question-dock]') === question;
+}
 
 /** Hand focus to the log before removing its Jump to latest button.
  * Do this synchronously so neither a late reply nor a completed scroll
@@ -39,17 +52,23 @@ export function prepareLatestJump(button: HTMLButtonElement, log: HTMLElement | 
   if (!log?.isConnected || !button.isConnected || button.closest(inactive) || log.closest(inactive)) return false;
   const owner = log.parentElement;
   const doc = log.ownerDocument;
-  if (!owner || doc.hidden || doc.querySelector(overlays + ', [data-context-menu], .plus-menu, .composer-access-menu')) return false;
+  const covered = () => doc.hidden || doc.querySelector(popups + ', [data-context-menu], .plus-menu, .composer-access-menu');
+  if (!owner || covered()) return false;
   const container = button.parentElement;
   const attached = owner.matches('main.chat-window')
     ? container?.parentElement === owner && container.matches('.chat-window-tools')
     : container === owner && owner.matches('.workbench-scroll-wrap');
   if (!attached) return false;
 
+  const question = doc.querySelector<HTMLElement>('[data-question-dock]');
+  const id = question?.dataset.questionId;
+  if (question && !inlineQuestion(owner, question, id)) return false;
   if (doc.activeElement === button) {
     if (!doc.hasFocus()) return false;
     log.focus({ preventScroll: true });
-    return doc.activeElement === log;
+    // The focus handoff can synchronously replace or cover the form.
+    return doc.activeElement === log && (!question ||
+      (button.parentElement === owner && log.parentElement === owner && !covered() && inlineQuestion(owner, question, id)));
   }
   return true;
 }

@@ -80,10 +80,20 @@ impl LoadedConfig {
         workspace: &Path,
         policy: impl Fn(&Path, &Path) -> opencode_core::PermissionEffect + Send + Sync + 'static,
     ) -> impl Fn() -> Option<String> + Send + Sync + 'static {
+        let instructions = self.root_instructions(workspace);
+        move || instructions(&policy)
+    }
+
+    /// Reuse the pinned startup sources while each turn supplies its own
+    /// read policy. Only explicit grants may fetch new project bytes.
+    pub fn root_instructions(
+        &self,
+        workspace: &Path,
+    ) -> impl Fn(&DirectoryPolicy<'_>) -> Option<String> + Send + Sync + 'static {
         let root = self.root_instructions.clone();
         let files = self.instructions.files.clone();
         let workspace = workspace.to_owned();
-        move || root.as_ref()?.refresh(&workspace, &files, &policy)
+        move |policy| root.as_ref()?.refresh(&workspace, &files, &policy)
     }
 
     /// Read bounded instructions for one selected workspace subdirectory.

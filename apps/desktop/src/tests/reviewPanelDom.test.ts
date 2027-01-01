@@ -213,6 +213,133 @@ describe('ReviewPanel diff navigation', () => {
     });
   }
 
+  it.each(['ArrowDown', 'ArrowUp', 'Home', 'End'])(
+    'keeps Enter and Shift+Enter on the visible file after a row click and %s', async key => {
+      const insert = vi.fn();
+      const prepare = vi.fn(() => ({ card: container, current: () => true, insert }));
+      await renderPanel({ workspacePath: '/project', prepareMention: prepare });
+      const files = visible();
+      const index = key === 'ArrowDown' ? 3 : key === 'ArrowUp' ? 1 : key === 'Home' ? 0 : files.length - 1;
+      const target = files[index]!;
+      const clicked = list().querySelectorAll<HTMLButtonElement>('.review-row')[2]!;
+      act(() => { clicked.focus(); clicked.click(); });
+      expect(current()).toBe(files[2]);
+      const focused = () => document.activeElement as HTMLElement;
+      expect(arrow(key, focused())).toBe(true);
+      expect(current()).toBe(target);
+      expect(focused()).toBe(list());
+      expect(document.getElementById(list().getAttribute('aria-activedescendant')!)?.dataset.reviewPath).toBe(target);
+      expect(clicked.getAttribute('aria-selected')).toBe('false');
+      expect(arrow('Enter', focused(), { shiftKey: true })).toBe(target !== 'src/legacy/removed.ts');
+      if (target === 'src/legacy/removed.ts') {
+        expect(prepare).not.toHaveBeenCalled();
+        expect(insert).not.toHaveBeenCalled();
+      } else {
+        expect(prepare).toHaveBeenCalledExactlyOnceWith('review', '/project', target);
+        expect(insert).toHaveBeenCalledOnce();
+      }
+      expect(arrow('Enter', focused())).toBe(true);
+      expect(focused()).toBe(pane());
+      expect(current()).toBe(target);
+      expect(reviewChanges).toHaveBeenCalledOnce();
+    },
+  );
+
+  it('uses the live filtered file order and ignores stale row mentions after reordering', async () => {
+    const insert = vi.fn();
+    const prepare = vi.fn(() => ({ card: container, current: () => true, insert }));
+    await renderPanel({ workspacePath: '/project', prepareMention: prepare });
+    const row = (index: number) => list().querySelectorAll<HTMLButtonElement>('.review-row')[index]!;
+    const stale = row(1);
+    act(() => { stale.focus(); stale.click(); });
+    expect(current()).toBe(FILES[1]!.path);
+    vi.mocked(reviewChanges).mockResolvedValue({ ...REVIEW, files: [FILES[3]!, FILES[1]!, FILES[2]!, FILES[0]!] });
+    await rerender({ refreshKey: 1 });
+    type('packages');
+    const live = row(1);
+    expect(visible()).toEqual([FILES[3]!.path, FILES[1]!.path, FILES[2]!.path]);
+    act(() => { live.focus(); live.click(); });
+    expect(arrow('ArrowDown', document.activeElement as HTMLElement, { isComposing: true })).toBe(false);
+    expect(arrow('ArrowUp', document.activeElement as HTMLElement, { keyCode: 229 })).toBe(false);
+    expect(arrow('End', document.activeElement as HTMLElement, {}, true)).toBe(false);
+    expect(current()).toBe(FILES[1]!.path);
+    expect(arrow('ArrowUp', document.activeElement as HTMLElement)).toBe(true);
+    expect(current()).toBe(FILES[3]!.path);
+    expect(document.activeElement).toBe(list());
+    arrow('Enter', stale, { shiftKey: true });
+    arrow('Enter', live, { shiftKey: true });
+    expect(insert).not.toHaveBeenCalled();
+    expect(arrow('Enter', list(), { shiftKey: true })).toBe(true);
+    expect(prepare).toHaveBeenCalledExactlyOnceWith('review', '/project', FILES[3]!.path);
+    expect(insert).toHaveBeenCalledOnce();
+    expect(reviewChanges).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['click', 'Home', 'End'])('starts a different diff at the first change on %s after a delayed review', async via => {
+    let release!: (value: SessionReview) => void;
+    vi.mocked(reviewChanges).mockReturnValueOnce(new Promise(done => { release = done; }));
+    await renderPanel();
+    expect(list()).toBeNull();
+    await act(async () => release(REVIEW));
+    const files = visible();
+    const row = (index: number) => list().querySelectorAll<HTMLButtonElement>('.review-row')[index]!;
+    act(() => row(2).click());
+    const body = pane();
+    body.scrollLeft = -36;
+    body.scrollTop = 708;
+    slot().scrollTop = 12;
+    act(() => row(2).click());
+    expect(current()).toBe(files[2]);
+    expect([body.scrollLeft, body.scrollTop]).toEqual([-36, 708]);
+    if (via === 'click') act(() => row(1).click());
+    else {
+      list().focus();
+      expect(arrow(via, list())).toBe(true);
+    }
+    expect(current()).toBe(files[via === 'click' ? 1 : via === 'Home' ? 0 : files.length - 1]);
+    expect([pane().scrollLeft, pane().scrollTop]).toEqual([0, 0]);
+    expect(slot().scrollTop).toBe(12);
+    expect(reviewChanges).toHaveBeenCalledOnce();
+  });
+
+  it.each([90, 100, 110, 120])('reveals only the clipped edge of keyboard choices at %i percent zoom', async percent => {
+    await renderPanel();
+    const scale = percent / 100;
+    const rounding = percent === 100 ? 0 : 1;
+    const area = list();
+    const rows = Array.from(area.querySelectorAll<HTMLButtonElement>('.review-row'));
+    const top = 34;
+    const bottom = top + 140 * scale;
+    area.getBoundingClientRect = () => new DOMRect(0, top, 400 * scale, 140 * scale);
+    Object.defineProperty(area, 'currentCSSZoom', { value: scale });
+    const position = (row: HTMLElement, y: number) => {
+      row.getBoundingClientRect = () => new DOMRect(0, y, 350 * scale, 26 * scale);
+    };
+    const state = () => [area.scrollTop, area.scrollLeft, slot().scrollTop];
+    area.focus();
+    area.scrollTop = 120;
+    area.scrollLeft = 13;
+    slot().scrollTop = 45;
+    position(rows[1]!, top + 8 * scale);
+    expect(arrow('ArrowDown', area)).toBe(true);
+    expect(state()).toEqual([120, 13, 45]);
+    position(rows[2]!, bottom - (26 - 14.4) * scale);
+    expect(arrow('ArrowDown', area)).toBe(true);
+    expect(state()).toEqual([135 + rounding, 13, 45]);
+    position(rows[1]!, top - 9.2 * scale);
+    expect(arrow('ArrowUp', area)).toBe(true);
+    expect(state()).toEqual([125, 13, 45]);
+    position(rows.at(-1)!, bottom + (204.6 - 26) * scale);
+    expect(arrow('End', area)).toBe(true);
+    expect(state()).toEqual([330 + rounding, 13, 45]);
+    position(rows[0]!, top - 301.1 * scale);
+    expect(arrow('Home', area)).toBe(true);
+    expect(state()).toEqual([28, 13, 45]);
+    expect(document.activeElement).toBe(area);
+    expect(current()).toBe(LONG_PATH);
+    expect(reviewChanges).toHaveBeenCalledOnce();
+  });
+
   it('remembers an explicit choice by path across closes and remounts without restoring filters or Find', async () => {
     const owner = { workspacePath: '/project', sessionCreatedAt: 14, fileMemory: new Map() };
     await renderPanel(owner);

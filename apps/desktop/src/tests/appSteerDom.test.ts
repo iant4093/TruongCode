@@ -21,6 +21,7 @@ const bridge = vi.hoisted(() => ({
   invoke: vi.fn(), steer: vi.fn(), withdraw: vi.fn(), resolve: vi.fn(), run: vi.fn(), delivered: vi.fn(),
   receive: null as null | ((event: { payload: AgentEvent }) => void),
   question: null as null | ((event: { payload: unknown }) => void),
+  register: vi.fn<(name: string) => Promise<void> | undefined>(),
 }));
 vi.mock('@tauri-apps/api/core', () => bridge);
 vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '1.0.0' }));
@@ -28,6 +29,8 @@ vi.mock('@tauri-apps/api/event', () => ({
   listen: async (name: string, callback: typeof bridge.question) => {
     if (name === 'agent-event') bridge.receive = callback;
     if (name === 'question-asked') bridge.question = callback;
+    const wait = bridge.register(name);
+    if (wait) await wait;
     return () => {};
   },
 }));
@@ -71,6 +74,7 @@ beforeEach(() => {
   document.body.append(host);
   root = createRoot(host);
   bridge.receive = null;
+  bridge.register.mockReset();
   commands = [];
   bridge.steer.mockReset().mockResolvedValue(accepted);
   bridge.withdraw.mockReset().mockResolvedValue(true);
@@ -922,6 +926,57 @@ it.each(['pending', 'refused', 'accepted'])('holds only the worker owner’s que
   expect(sends()).toEqual([['send_prompt', { prompt: 'Visible follow-up', queueTarget: pendingChat() }]]);
   expect(queueForSession(loadQueueStore(), SESSION_ID_2)).toEqual(hidden);
   expect(queued()).toEqual([]);
+});
+
+const recovery = [
+  { event: 'question-asked', command: 'pending_questions', visible: '.question-dock',
+    body: { questions: [{ header: 'Choose', question: 'Proceed?', custom: false, multiple: false,
+      options: [{ label: 'Continue' }, { label: 'Decline' }] }] } },
+  { event: 'secret-requested', command: 'pending_secret_requests', visible: '.secret-prompt-cancel',
+    body: { name: 'SAMPLE_METADATA', scope: 'project' } },
+];
+
+it.each(recovery)('recovers $event after its resolution listener, independently of the other queue', async row => {
+  let release!: () => void;
+  let live = true;
+  const registered = new Promise<void>(resolve => { release = resolve; });
+  bridge.register.mockImplementation(event => event === row.event ? registered : undefined);
+  const request = { ...row.body, id: 'request', call_id: 'call', session_id: SESSION_ID, created_at: 1 };
+  const invoke = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation(async (name, args) =>
+    name === row.command ? (live ? [request] : []) : invoke(name, args));
+  await mount();
+  const reads = () => bridge.invoke.mock.calls.map(([name]) => name).filter(name => name.startsWith('pending_'));
+  expect(host.querySelector('.composer-input')).toBeTruthy();
+  expect(reads()).toEqual(recovery.filter(other => other !== row).map(other => other.command));
+  // The host withdrew the request before subscription to its resolution completed.
+  live = false;
+  await act(async () => release());
+  expect(reads()).toHaveLength(2);
+  expect(reads().at(-1)).toBe(row.command);
+  expect(host.querySelector(row.visible)).toBeNull();
+  expect(bridge.invoke.mock.calls.filter(([name]) => /reply|answer|set_secret|skip_/.test(name))).toEqual([]);
+});
+
+it.each(recovery)('retains queue recovery if the $event subscription fails', async row => {
+  bridge.register.mockImplementation(event =>
+    event === row.event ? Promise.reject(new Error('Listener unavailable')) : undefined);
+  const request = { ...row.body, id: 'request', call_id: 'call', session_id: SESSION_ID, created_at: 1 };
+  const invoke = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation(async (name, args) => name === row.command ? [request] : invoke(name, args));
+  await mount();
+  expect(bridge.invoke.mock.calls.filter(([name]) => name === row.command)).toHaveLength(1);
+  expect(host.querySelector(row.visible)).toBeTruthy();
+});
+
+it('drops pending queue recovery when a starting window unmounts before listeners finish', async () => {
+  let release!: () => void;
+  const registered = new Promise<void>(resolve => { release = resolve; });
+  bridge.register.mockImplementation(event => recovery.some(row => row.event === event) ? registered : undefined);
+  await mount();
+  await act(async () => root.render(null));
+  await act(async () => release());
+  expect(bridge.invoke.mock.calls.filter(([name]) => name.startsWith('pending_'))).toEqual([]);
 });
 
 async function mountQuestion(session_id: string, mcp = false, running = [SESSION_ID, SESSION_ID_2]) {

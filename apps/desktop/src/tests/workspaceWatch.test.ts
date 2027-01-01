@@ -171,6 +171,52 @@ describe('T105 open-file matching', () => {
     expect(matchWorkspaceChange(event([{ path: 'src/app.ts', kind: 'changed' }]), '/abs/src/app.ts')).toBeNull();
   });
 
+  it('treats case-only file reports as hints and preserves both original names', () => {
+    const batch = parseWorkspaceFilesChangedEvent({
+      workspace: WORKSPACE,
+      paths: [{ path: 'Docs\\aGeNts.Md', kind: 'removed' }],
+    });
+    expect(batch?.paths).toEqual([{ path: 'Docs/aGeNts.Md', kind: 'removed' }]);
+    if (!batch) throw new Error('Missing workspace event');
+    expect(matchWorkspaceChange(batch, 'Docs/AGENTS.md')).toBe('any');
+    expect(matchWorkspaceChange(batch, 'docs\\AGENTS.md')).toBe('any');
+    // These two files can coexist on a case-sensitive volume.
+    expect(matchWorkspaceChange(batch, 'Docs/aGeNts.Md')).toBe('removed');
+    expect(batch.paths[0].path).toBe('Docs/aGeNts.Md');
+    expect(matchWorkspaceChange(event([{ path: 'École/Claude.MD', kind: 'created' }]), 'école/CLAUDE.md'))
+      .toBe('any');
+  });
+
+  it('checks both rename endpoints and complete ancestor segments without guessing identity', () => {
+    const move = event([{ path: 'New/Agents.md', from: 'Old/Agents.md', kind: 'renamed' }]);
+    expect(matchWorkspaceChange(move, 'new/AGENTS.md')).toBe('any');
+    expect(matchWorkspaceChange(move, 'old/AGENTS.md')).toBe('any');
+    const folder = event([{ path: 'New', from: 'Old', kind: 'renamed' }]);
+    expect(matchWorkspaceChange(folder, 'new/AGENTS.md')).toBe('any');
+    expect(matchWorkspaceChange(folder, 'old/AGENTS.md')).toBe('any');
+    expect(matchWorkspaceChange(folder, 'newer/AGENTS.md')).toBeNull();
+    expect(matchWorkspaceChange(folder, 'old-copy/AGENTS.md')).toBeNull();
+    for (const path of ['other/agents.md', 'docs/.agents.md', 'docs/agents.md.bak', 'docs/agents.md/x']) {
+      expect(matchWorkspaceChange(event([{ path, kind: 'changed' }]), 'Docs/AGENTS.md')).toBeNull();
+    }
+  });
+
+  it('keeps exact and ancestor decisions ahead of possible aliases in either order', () => {
+    const alias = { path: 'docs/agents.md', kind: 'removed' } as const;
+    const exact = { path: 'Docs/AGENTS.md', kind: 'changed' } as const;
+    const parent = { path: 'Docs', kind: 'removed' } as const;
+    for (const paths of [[alias, exact], [exact, alias]]) {
+      expect(matchWorkspaceChange(event(paths), exact.path)).toBe('changed');
+      expect(matchWorkspaceChange(event(paths), alias.path)).toBe('removed');
+    }
+    for (const paths of [[alias, parent], [parent, alias]]) {
+      expect(matchWorkspaceChange(event(paths), exact.path)).toBe('removed');
+    }
+    const renamed = event([{ path: alias.path, from: exact.path, kind: 'renamed' }]);
+    expect(matchWorkspaceChange(renamed, exact.path)).toBe('removed');
+    expect(matchWorkspaceChange(renamed, alias.path)).toBe('renamed');
+  });
+
   it('maps paired and unpaired renames for the open path', () => {
     // Renamed away: the old side is the open file → treated as removed.
     const away = event([
@@ -272,6 +318,20 @@ describe('T105 surface targeting', () => {
         event: event([{ path: 'src/app.ts', kind: 'changed' }]),
       }),
     ).toEqual({ viewer: 'changed', tree: true, quickOpen: true, palette: true });
+  });
+
+  it('limits a case-only hint to the open viewer in the exact workspace', () => {
+    const options = {
+      ...base,
+      viewerPath: 'Src/App.ts',
+      event: event([{ path: 'src/app.ts', kind: 'changed' }]),
+    };
+    expect(workspaceWatchTargets(options).viewer).toBe('any');
+    expect(options.viewerPath).toBe('Src/App.ts');
+    expect(workspaceWatchTargets({ ...options, viewerOpen: false }).viewer).toBeNull();
+    expect(workspaceWatchTargets({ ...options, viewerPath: '../Src/App.ts' }).viewer).toBeNull();
+    expect(workspaceWatchTargets({ ...options, currentWorkspace: WORKSPACE.toUpperCase() }))
+      .toEqual({ viewer: null, tree: false, quickOpen: false, palette: false });
   });
 
   it('ignores other workspaces completely', () => {

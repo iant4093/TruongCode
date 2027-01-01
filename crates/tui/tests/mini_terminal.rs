@@ -11088,6 +11088,107 @@ fn terminal_typeahead_cannot_save_a_private_transcript() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_root_guidance_stops_reading_after_forgetting_an_approval() {
+    use opencode_core::{PermissionAction, PermissionEffect};
+    for mini in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let cassette = root.path().join("guidance.jsonl");
+        let reply = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+            .lines()
+            .nth(3)
+            .unwrap();
+        fs::write(
+            &cassette,
+            format!(
+                "{}\n{}\n",
+                reply.replace("All done", "EARLIER_RESULT"),
+                reply.replace("All done", "LATER_RESULT")
+            ),
+        )
+        .unwrap();
+        let server = MockCassetteServer::start(cassette).await;
+        let flags: &[&str] = if mini {
+            &["mini", "--scrollback"]
+        } else {
+            &["tui"]
+        };
+        let command = Pty::fixture_command(
+            root.path(),
+            server.base_url(),
+            flags,
+            None,
+            None,
+            None,
+            None,
+        );
+        let project = canonicalize_workspace(&root.path().join("project")).unwrap();
+        let guide = project.join("AGENTS.md");
+        fs::write(&guide, "EARLY_GUIDANCE").unwrap();
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            project.clone(),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let key = normalize_path(&project);
+        db.upsert_approval(
+            &key,
+            PermissionAction::Read,
+            &normalize_path(&guide),
+            PermissionEffect::Allow,
+        )
+        .unwrap();
+        let mut term = Pty::attach(command, false);
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        fs::write(&guide, "APPROVED_GUIDANCE").unwrap();
+        term.send(b"first check\r");
+        term.wait("EARLIER_RESULT");
+        if mini {
+            term.wait("Scrollback on");
+        } else {
+            term.wait("\x1b[?25h");
+        }
+        term.send(b"/approvals\r");
+        term.wait("Saved project approvals");
+        term.wait("Read files");
+        term.wait("Enter Review");
+        term.wait("\x1b[?25l");
+        term.send(b"\r");
+        term.wait("Ctrl+Y Forget");
+        term.wait("\x1b[?25l");
+        term.send(b"\x19");
+        if mini {
+            term.wait("Scrollback on");
+        } else {
+            term.wait("\x1b[?25h");
+        }
+        assert!(db.list_approvals(&key).unwrap().is_empty());
+        fs::write(&guide, "REVOKED_GUIDANCE").unwrap();
+        term.send(b"second check\r");
+        term.wait("LATER_RESULT");
+        if mini {
+            term.wait("Scrollback on");
+        } else {
+            term.wait("\x1b[?25h");
+        }
+        term.shutdown();
+        let calls = server.recorded_requests();
+        assert_eq!(calls.len(), 2);
+        let first = calls[0].json()["system"].to_string();
+        assert!(first.contains("APPROVED_GUIDANCE") && !first.contains("EARLY_GUIDANCE"));
+        let last = calls[1].json().to_string();
+        for text in ["EARLY_GUIDANCE", "APPROVED_GUIDANCE", "REVOKED_GUIDANCE"] {
+            assert!(!last.contains(text));
+            assert!(!String::from_utf8_lossy(&term.bytes).contains(text));
+        }
+        server.shutdown().await;
+    }
+}
+
 #[test]
 fn terminal_project_approvals_require_visible_confirmation_and_stay_out_of_scrollback() {
     use opencode_core::{PermissionAction, PermissionEffect};

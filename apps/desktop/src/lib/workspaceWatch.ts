@@ -170,6 +170,13 @@ function isStrictAncestor(candidate: string, target: string): boolean {
   return candidate.length > 0 && target.startsWith(`${candidate}/`);
 }
 
+// A watch can report the on-disk spelling on a case-insensitive volume.
+// Compare only for invalidation. The viewer still probes its own exact path.
+function mayAlias(candidate: string, foldedTarget: string): boolean {
+  const folded = candidate.toLowerCase();
+  return folded === foldedTarget || isStrictAncestor(folded, foldedTarget);
+}
+
 /**
  * Decide whether a `workspace-files-changed` batch affects the open workspace
  * file `openPath`, and how.
@@ -181,6 +188,8 @@ function isStrictAncestor(candidate: string, target: string): boolean {
  *    wildcard, or a truncated batch that may omit the path → `removed` only for
  *    a removed ancestor, otherwise `any` (the FileViewer confirms with the
  *    T83 stat probe before refreshing or showing the removed badge);
+ *  * a case-only match of the file or an ancestor → `any` (the names
+ *    can also be distinct files on a case-sensitive volume);
  *  * anything else → null (the FileViewer is left alone).
  *
  * Exact matches win over ancestor/wildcard matches. The FileViewer still
@@ -194,6 +203,8 @@ export function matchWorkspaceChange(
 ): WorkspaceWatchMatch | null {
   const target = normalizeRelativeWatchPath(openPath);
   if (target === null) return null;
+  const foldedTarget = target.toLowerCase();
+  let possibleAlias = false;
   let fallback: WorkspaceWatchMatch | null = null;
   for (const change of event.paths ?? []) {
     if (!isRecord(change) || typeof change.path !== 'string' || !isChangeKind(change.kind)) {
@@ -215,9 +226,13 @@ export function matchWorkspaceChange(
     ) {
       fallback = 'removed';
     }
+    if (fallback === null && !possibleAlias) {
+      possibleAlias = mayAlias(path, foldedTarget) ||
+        (kind === 'renamed' && typeof change.from === 'string' && mayAlias(change.from, foldedTarget));
+    }
   }
   if (fallback !== null) return fallback;
-  if (event.truncated) return 'any';
+  if (event.truncated || possibleAlias) return 'any';
   return null;
 }
 

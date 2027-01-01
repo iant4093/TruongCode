@@ -21,7 +21,7 @@ impl Change {
         self.before.as_ref().map(|original| original.version)
     }
 
-    fn unchanged(&self) -> bool {
+    pub(crate) fn unchanged(&self) -> bool {
         self.before
             .as_ref()
             .map(|original| original.bytes.as_slice())

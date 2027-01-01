@@ -1596,6 +1596,38 @@ it('moves keyboard focus to the transcript before Jump to latest unmounts withou
   expect(document.activeElement).toBe(draft);
 });
 
+it.each([false, true])('jumps above an inline question while preserving both drafts (minimized %s)', async minimized => {
+  const fallback = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation(async (name, args) => name === 'pending_questions' ? [{
+    id: 'inline', session_id: SESSION_ID, call_id: 'test', created_at: NOW,
+    questions: [{ header: 'Location', question: 'Where?', multiple: false, custom: true, options: [] }],
+  }] : fallback(name, args));
+  await mount({ reduceMotion: 'on' }, { busy: true });
+  const log = get('.workbench-scroll');
+  const draft = get('.composer-input') as HTMLTextAreaElement;
+  const field = get('.question-other-input') as HTMLTextAreaElement;
+  await type('.composer-input', 'Local draft');
+  draft.setSelectionRange(1, 6, 'backward');
+  await type('.question-other-input', 'Local answer');
+  if (minimized) await click('.question-toggle');
+  Object.defineProperties(log, { scrollHeight: { value: 1000 }, clientHeight: { value: 300 } });
+  const move = log.scrollTo = vi.fn();
+  await act(async () => { log.scrollTop = 180; log.dispatchEvent(new Event('scroll')); });
+  const latest = get('.jump-latest');
+  await act(async () => { latest.focus(); });
+  await click('.jump-latest');
+  expect(move).toHaveBeenCalledExactlyOnceWith({ top: 1000, behavior: 'auto' });
+  expect(latest.isConnected).toBe(false);
+  expect(document.activeElement).toBe(log);
+  expect(get('.question-dock').hasAttribute('data-minimized')).toBe(minimized);
+  expect(get('.question-other-input')).toBe(field);
+  expect(field.value).toBe('Local answer');
+  expect([draft.value, draft.selectionStart, draft.selectionEnd, draft.selectionDirection])
+    .toEqual(['Local draft', 1, 6, 'backward']);
+  expect(bridge.invoke.mock.calls.some(([name]) =>
+    ['answer_question', 'skip_question', 'send_prompt', 'steer_prompt', 'cancel_turn'].includes(name))).toBe(false);
+});
+
 it('keeps the prompt caret on pointer Jump to latest and refuses a covered button', async () => {
   await mount({}, { busy: true });
   const log = get('.workbench-scroll');

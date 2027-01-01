@@ -7423,6 +7423,20 @@ body:has(> .context-menu) .toast-stack:not([inert]) {
   gap: 2px;
 }
 
+.palette-message-title {
+  display: flex;
+  min-width: 0;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.palette-session-id {
+  flex: none;
+  color: var(--text-secondary);
+  font: 11.5px var(--font-mono);
+  white-space: nowrap;
+}
+
 .palette-message-excerpt {
   color: var(--text-secondary);
   overflow-wrap: anywhere;
@@ -15134,7 +15148,7 @@ html[data-zoom] #root > .palette-backdrop > .palette-panel,
 html[data-zoom] #root > div:not(.app-window-frame, [hidden], [inert], [aria-hidden="true"]) > .palette-backdrop > .message-nav,
 html[data-zoom] #root > .model-picker-backdrop > .model-picker-panel,
 html[data-zoom] #root > .modal-backdrop > :is(.rename-dialog, .delete-dialog[aria-labelledby="delete-session-title"],
-    .side-question, .move-session-dialog, .fork-review, .workspace-dialog) {
+    .side-question, .move-session-dialog, .fork-review, .workspace-dialog, .secret-prompt-dialog) {
   zoom: var(--ui-zoom, 1);
 }
 
@@ -28421,6 +28435,33 @@ html[data-resolved-scheme='light'] .browser-tab-close:hover {
   overflow: clip;
 }
 
+/* Shift+Tab exits the question into Jump or a transcript action. Keep
+   that row visible and leave the actions clear of Jump in the end gutter.
+   Find reserves its own row and places Jump beside the search field. */
+.workbench-shell:has(.question-dock:not([data-minimized])) .workbench-scroll-wrap:not([data-session-find]) {
+  flex: 1 0 56px;
+}
+
+.workbench-shell:has(.question-dock:not([data-minimized])) .workbench-scroll-wrap:not([data-session-find]) > .jump-latest {
+  inset: auto;
+  inset-inline-end: 2px;
+  inset-block-end: 4px;
+  width: 24px;
+  height: 24px;
+  min-height: 24px;
+  padding: 0;
+  gap: 0;
+  font-size: 0;
+  outline-offset: 0;
+}
+
+/* Subtract the same row from the protected form budget. A single
+   ordinary question still needs room for its two-line answer field. */
+.workbench-scroll-wrap:not([data-session-find]) ~ .composer-stage {
+  --question-transcript-height: 56px;
+  --single-question-min-height: 220px;
+}
+
 .composer-stage .composer-dock:has(.question-dock:not([data-minimized])) {
   min-height: 0;
   flex-shrink: 1;
@@ -28460,7 +28501,7 @@ html[data-resolved-scheme='light'] .browser-tab-close:hover {
 }
 
 .question-dock:not([data-question-multi]) {
-  min-height: 166px;
+  min-height: var(--single-question-min-height, 166px);
 }
 
 .question-dock[data-minimized] {
@@ -28967,7 +29008,7 @@ html[data-resolved-scheme='light'] .browser-tab-close:hover {
    names and consecutive spaces identify different recipients. */
 .question-dock[data-mcp-form]:not([data-minimized]) {
   min-height: 0;
-  max-height: clamp(274px, calc(100dvh / var(--ui-zoom, 1) - 156px), 520px);
+  max-height: clamp(274px, calc(100dvh / var(--ui-zoom, 1) - 156px - var(--question-transcript-height, 0px)), 520px);
   flex-shrink: 0;
 }
 
@@ -36792,6 +36833,11 @@ html[data-resolved-scheme='light'] .browser-dl-notice.is-error {
   border-top: 1px solid var(--border-subtle);
 }
 
+/* Include the storage warning when the browser scrolls to a decision. */
+.secret-prompt-actions button {
+  scroll-margin-block-end: 6rem;
+}
+
 .secret-prompt-keys-hint {
   margin-left: auto;
   color: var(--text-muted);
@@ -36848,6 +36894,14 @@ html[data-resolved-scheme='light'] .secret-prompt-helper > svg {
   }
 }
 
+/* Let longer reasons use spare width so the name and owner fit alongside
+   the storage warning, including at the highest zoom. */
+@media (max-height: 780px) {
+  .secret-prompt-dialog:has(.secret-prompt-reason) {
+    width: min(720px, 100%);
+  }
+}
+
 @media (max-height: 700px) {
   .secret-prompt-dialog {
     padding: 16px;
@@ -36856,6 +36910,22 @@ html[data-resolved-scheme='light'] .secret-prompt-helper > svg {
 
   .secret-prompt-meta {
     padding: 8px 10px;
+    gap: 4px;
+    margin-bottom: 8px;
+  }
+
+  .secret-prompt-value-field,
+  .secret-prompt-scope-field {
+    margin-bottom: 4px;
+  }
+
+  .secret-prompt-dialog :is(.secret-prompt-helper, .secret-prompt-note) {
+    margin: 6px 0 0;
+  }
+
+  .secret-prompt-actions {
+    margin-top: 2px;
+    padding-top: 8px;
   }
 }
 

@@ -52,6 +52,66 @@ it('confines Jump to latest to the connected visible region that owns its button
   expect(prepareLatestJump(latest, log)).toBe(false);
 });
 
+it('lets only the adjacent live inline question coexist with Jump, without opening other focus shortcuts', () => {
+  document.body.innerHTML = '<div class="workbench-shell">' +
+    '<div class="workbench-scroll-wrap"><div class="workbench-scroll" tabindex="0"></div><button>Latest</button></div>' +
+    '<section class="composer-stage"><div><div class="composer-dock"><div class="view-content">' +
+    '<section class="question-dock" data-question-dock data-question-id="current"></section>' +
+    '</div></div></div></section></div>';
+  const latest = document.querySelector('button')!;
+  const log = document.querySelector<HTMLElement>('.workbench-scroll')!;
+  const dock = document.querySelector<HTMLElement>('.question-dock')!;
+  latest.focus();
+  const blocked = () => {
+    expect(prepareLatestJump(latest, log)).toBe(false);
+    expect(document.activeElement).toBe(latest);
+  };
+  for (const [attribute, value] of [
+    ['hidden', ''], ['inert', ''], ['aria-hidden', 'true'], ['aria-busy', 'true'], ['data-background', ''],
+  ]) {
+    dock.setAttribute(attribute, value);
+    blocked();
+    dock.removeAttribute(attribute);
+  }
+  dock.removeAttribute('data-question-id');
+  blocked();
+  dock.dataset.questionId = 'current';
+  dock.classList.add('is-busy');
+  blocked();
+  dock.classList.remove('is-busy');
+  log.parentElement!.dataset.sessionFind = 'true';
+  blocked();
+  delete log.parentElement!.dataset.sessionFind;
+  for (const marker of ['role="menu"', 'data-context-menu', 'aria-modal="true"', 'data-question-dock']) {
+    document.body.insertAdjacentHTML('beforeend', '<aside ' + marker + '></aside>');
+    blocked();
+    document.body.lastElementChild!.remove();
+  }
+  const page = dock.parentElement!;
+  document.body.append(dock);
+  blocked();
+  page.append(dock);
+  const stage = dock.closest('section.composer-stage')!;
+  document.body.append(stage);
+  blocked();
+  log.parentElement!.after(stage);
+  const detached = document.createElement('main');
+  detached.className = 'chat-window';
+  detached.innerHTML = '<div class="chat-window-tools"><button>Latest</button></div><div class="log" tabindex="0"></div>';
+  document.body.append(detached);
+  expect(prepareLatestJump(detached.querySelector('button')!, detached.querySelector('.log'))).toBe(false);
+  detached.remove();
+  promptFocus(log, latest, true, null)?.();
+  expect(document.activeElement).toBe(latest);
+  dock.dataset.minimized = 'true';
+  dock.dataset.mcpForm = 'true';
+  expect(prepareLatestJump(latest, log)).toBe(true);
+  expect(document.activeElement).toBe(log);
+  latest.focus();
+  log.addEventListener('focus', () => { dock.dataset.questionId = 'replacement'; }, { once: true });
+  expect(prepareLatestJump(latest, log)).toBe(false);
+});
+
 describe('Find focus boundaries', () => {
   function search() {
     document.body.innerHTML =

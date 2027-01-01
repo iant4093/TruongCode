@@ -271,6 +271,29 @@ describe('CommandPalette — T69 Files section', () => {
     expect(harness.container.querySelector('.palette-files')).toBeNull();
   });
 
+  it('keeps late files below an explicit chat choice only for the current query', async () => {
+    const pending = deferred<WorkspaceFileMatch[]>();
+    const next = { ...SESSION, id: 'session-2', title: 'Session notes two', updated_at: SESSION.updated_at - 1 };
+    const h = renderPalette({ commands: [], sessions: [SESSION, next], searchFiles: () => pending.promise });
+    h.type('notes');
+    await h.advance();
+    h.key('ArrowDown');
+    const selected = activeRow(h.container);
+    expect(selected?.textContent).toContain(next.title);
+    await act(async () => pending.resolve([file('src/notes.txt')]));
+    expect(headings(h.container)).toEqual(['Recent sessions', 'Files']);
+    expect(activeRow(h.container)).toBe(selected);
+    h.key('ArrowDown');
+    expect(activeRow(h.container)).toBe(fileRows(h.container)[0]);
+    h.key('ArrowUp');
+    h.key('Enter');
+    expect(h.onOpenSession).toHaveBeenCalledExactlyOnceWith(next.id);
+    h.type('note');
+    await h.advance();
+    expect(headings(h.container)).toEqual(['Files', 'Recent sessions']);
+    expect(h.onOpenFile).not.toHaveBeenCalled();
+  });
+
   it('debounces the query, shows a subtle loading row, then Commands → Files → Recent sessions', async () => {
     const pending = deferred<WorkspaceFileMatch[]>();
     const harness = renderPalette({

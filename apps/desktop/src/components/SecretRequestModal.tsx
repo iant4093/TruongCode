@@ -28,6 +28,8 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import type { EnvSecretScope, PendingSecretRequest } from '../contract';
+import { getContextMenuRequest, hideContextMenu } from './ContextMenu';
+import { acceptsDialogKey } from '../lib/dialogTab';
 import { replyStatusMessage, type ReplyStatus } from '../lib/pendingReply';
 import type { SecretOwner, SecretSubmitResult } from '../lib/secretPromptReview';
 import {
@@ -84,10 +86,17 @@ function focusables(panel: HTMLElement | null): HTMLElement[] {
   if (!panel) return [];
   return Array.from(
     panel.querySelectorAll<HTMLElement>(
-      'input:not([disabled]), button:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
+      'input:enabled:not([type="hidden"]), button:enabled, [href], [tabindex]',
     ),
-  ).filter((element) => element.getAttribute('aria-hidden') !== 'true');
+  ).filter(element => element.tabIndex >= 0 &&
+    !element.closest('[hidden], [inert], [aria-hidden="true"], [aria-disabled="true"], :disabled') &&
+    element.checkVisibility?.({ visibilityProperty: true }) !== false &&
+    (!(element instanceof HTMLInputElement) || element.type !== 'radio' || element.checked));
 }
+
+// React removes a dialog before clearing inert on the underlying frame.
+// A replacement in this same root can inherit its focus return for one commit.
+const pendingFocus = new WeakMap<HTMLElement, { from: Element | null; target: HTMLElement }>();
 
 export function SecretRequestModal({
   pending,
@@ -138,17 +147,40 @@ export function SecretRequestModal({
   // Keep the write-only bytes out of React props, saved state and the DOM
   // value attribute. Clear even a detached input held by an old event target.
   useLayoutEffect(() => {
-    const previous = document.activeElement;
     const input = valueRef.current;
     const panel = panelRef.current;
+    const root = panel?.closest('[data-secret-prompt-backdrop]')?.parentElement;
+    const source = document.activeElement;
+    const transfer = root && pendingFocus.get(root);
+    if (root) pendingFocus.delete(root);
+    const previous = transfer && (transfer.from === source || source === document.body) ? transfer.target : source;
     const initial = input?.disabled ? focusables(panel)[0] ?? panel : input;
     initial?.focus();
     return () => {
       if (input) input.value = '';
-      if (previous instanceof HTMLElement && previous.isConnected &&
-          (panel?.contains(document.activeElement) || document.activeElement === document.body)) {
+      // The Edit portal sits outside the panel. Retire only this field's menu.
+      const menu = getContextMenuRequest();
+      const active = document.activeElement;
+      const ownedEdit = input && menu?.menuId === 'edit-context-menu' && menu.anchor === input;
+      const inPortal = ownedEdit && active?.closest('#edit-context-menu[data-context-menu]');
+      if (ownedEdit) hideContextMenu();
+      if (!(previous instanceof HTMLElement) || !previous.isConnected || getContextMenuRequest() ||
+          (!inPortal && !panel?.contains(active) && active !== document.body)) return;
+      if (!root || (!inPortal && !previous.closest('[inert]'))) {
         previous.focus({ preventScroll: true });
+        return;
       }
+      const handoff = { from: active, target: previous };
+      pendingFocus.set(root, handoff);
+      queueMicrotask(() => {
+        if (pendingFocus.get(root) !== handoff) return;
+        pendingFocus.delete(root);
+        if (!root.isConnected || !previous.isConnected || document.hidden ||
+            previous.closest('[inert], [hidden], [aria-hidden="true"], :disabled') ||
+            getContextMenuRequest() || document.querySelector('[aria-modal="true"], [role="alertdialog"], dialog[open]') ||
+            (document.activeElement !== active && (active?.isConnected || document.activeElement !== document.body))) return;
+        previous.focus({ preventScroll: true });
+      });
     };
   }, []);
 
@@ -224,28 +256,15 @@ export function SecretRequestModal({
         return;
       }
       if (event.key === 'Tab') {
-        const items = focusables(panelRef.current);
-        if (items.length === 0) {
-          event.preventDefault();
-          panelRef.current?.focus();
-          return;
-        }
-        const first = items[0] as HTMLElement;
-        const last = items[items.length - 1] as HTMLElement;
-        const active = document.activeElement;
-        const inside =
-          panelRef.current !== null &&
-          active instanceof Node &&
-          panelRef.current.contains(active);
-        if (event.shiftKey) {
-          if (!inside || active === first) {
-            event.preventDefault();
-            last.focus();
-          }
-        } else if (!inside || active === last) {
-          event.preventDefault();
-          first.focus();
-        }
+        const panel = panelRef.current;
+        if (!acceptsDialogKey(panel, event) || getContextMenuRequest()) return;
+        // WebKit can skip every button between the native fields. Keep
+        // the selected scope as one stop and leave its arrows native.
+        const items = focusables(panel);
+        const at = items.findIndex(item => item === document.activeElement);
+        const next = event.shiftKey ? (at <= 0 ? items.length - 1 : at - 1) : at + 1;
+        event.preventDefault();
+        (items[next] ?? items[0] ?? panel).focus();
         return;
       }
       if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.altKey) {
@@ -280,6 +299,20 @@ export function SecretRequestModal({
     if (claimed.current === 'dismiss' && !busy) claimed.current = null;
     if (fieldError !== null) setFieldError(null);
     onClearError?.();
+  }
+
+  function keepNativeEdit(event: React.KeyboardEvent<HTMLInputElement>) {
+    const field = event.currentTarget;
+    if (readOnly || field.disabled || field.readOnly || field !== document.activeElement ||
+        event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229 ||
+        event.altKey || event.getModifierState('AltGraph') || event.ctrlKey === event.metaKey ||
+        getContextMenuRequest()) return;
+    const key = event.key.toLowerCase();
+    // Let the focused field perform its own edits. Otherwise the window's
+    // modal shortcut guard cancels the browser default before it can run.
+    if (key === 'v' || key === 'z' || (key === 'y' && event.ctrlKey && !event.shiftKey)) {
+      event.stopPropagation();
+    }
   }
 
   function updateScope(next: EnvSecretScope) {
@@ -395,6 +428,7 @@ export function SecretRequestModal({
                 autoCorrect="off"
                 spellCheck={false}
                 onChange={updateValue}
+                onKeyDown={keepNativeEdit}
               />
               <button
                 type="button"

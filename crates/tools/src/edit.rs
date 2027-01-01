@@ -263,6 +263,13 @@ impl Tool for EditTool {
             .await?;
         let (new_content, original) =
             commit_text(ctx, guarded, Some(original), new_content).await?;
+        // The formatter may have restored the original bytes. The
+        // transaction rechecked the target but skipped the identical write.
+        if original.as_deref() == Some(new_content.as_bytes()) {
+            return Err(ToolError::InvalidInput(format!(
+                "No changes to apply: formatting leaves {display} unchanged"
+            )));
+        }
         let source = original
             .as_deref()
             .map(String::from_utf8_lossy)

@@ -525,48 +525,7 @@ impl Tool for ApplyPatchTool {
             }
         }
 
-        // Build the returned diff and categorize files while everything is still in memory.
-        let mut diff = LiveDiff::new();
-        let mut created: Vec<String> = Vec::new();
-        let mut modified: Vec<String> = Vec::new();
-        let mut deleted: Vec<String> = Vec::new();
-        for (index, (path, next)) in final_states.iter().enumerate() {
-            let display = display_path(ctx, path);
-            let original = originals.get(index).and_then(|(_, bytes)| bytes.as_deref());
-            let before = original.map(String::from_utf8_lossy).unwrap_or_default();
-            let after = next.as_deref().unwrap_or("");
-            let kind = match (original, next) {
-                (None, Some(_)) => DiffKind::Created,
-                (Some(_), None) => DiffKind::Deleted,
-                _ => DiffKind::Modified,
-            };
-            if kind == DiffKind::Modified && before == after {
-                if self_updates.contains(path) {
-                    return Err(ToolError::InvalidInput(format!(
-                        "same-file move leaves {display} unchanged"
-                    )));
-                }
-                continue;
-            }
-            diff.file(&display, &before, after, kind);
-            let logical = &paths[index];
-            match kind {
-                DiffKind::Created => created.push(normalize_path(logical)),
-                DiffKind::Deleted => deleted.push(normalize_path(logical)),
-                DiffKind::Modified => modified.push(normalize_path(logical)),
-            }
-        }
-
-        if ctx.cancel.is_cancelled() {
-            return Err(ToolError::Cancelled);
-        }
-        // One snapshot covering every touched path, taken before any write or delete.
-        ctx.snapshots
-            .snapshot(ctx.session_id, ctx.message_id, &snapshot_paths)
-            .await
-            .map_err(|error| ToolError::Snapshot(error.to_string()))?;
-
-        let changes = originals
+        let changes: Vec<Change> = originals
             .into_iter()
             .zip(final_states)
             .zip(&paths)
@@ -580,7 +539,68 @@ impl Tool for ApplyPatchTool {
                 after,
             })
             .collect();
-        let completed = file_io::commit(ctx, changes).await?;
+
+        // Recheck every reviewed input in the transaction, including files
+        // whose edits cancelled out. Only actual byte or existence changes
+        // belong in undo, diagnostics, the tracker and the model receipt.
+        let mut undo = Vec::new();
+        let mut changed = Vec::new();
+        let mut unchanged = Vec::new();
+        let mut diff = LiveDiff::new();
+        let mut created = Vec::new();
+        let mut modified = Vec::new();
+        let mut deleted = Vec::new();
+        for (change, snapshot) in changes.iter().zip(snapshot_paths) {
+            let path = &change.target.canonical;
+            let display = display_path(ctx, path);
+            let logical = normalize_path(&change.target.logical);
+            if change.unchanged() {
+                if self_updates.contains(path) {
+                    return Err(ToolError::InvalidInput(format!(
+                        "same-file move leaves {display} unchanged"
+                    )));
+                }
+                unchanged.push(logical);
+                continue;
+            }
+            let kind = match (&change.before, &change.after) {
+                (None, Some(_)) => DiffKind::Created,
+                (Some(_), None) => DiffKind::Deleted,
+                _ => DiffKind::Modified,
+            };
+            let before = change
+                .before
+                .as_deref()
+                .map(String::from_utf8_lossy)
+                .unwrap_or_default();
+            let after = change.after.as_deref().unwrap_or("");
+            diff.file(&display, &before, after, kind);
+            undo.push(snapshot);
+            changed.push(logical.clone());
+            match kind {
+                DiffKind::Created => created.push(logical),
+                DiffKind::Deleted => deleted.push(logical),
+                DiffKind::Modified => modified.push(logical),
+            }
+        }
+
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+        if changed.is_empty() {
+            return Err(ToolError::InvalidInput(
+                "No changes to apply: the patch leaves all files unchanged".into(),
+            ));
+        }
+        ctx.snapshots
+            .snapshot(ctx.session_id, ctx.message_id, &undo)
+            .await
+            .map_err(|error| ToolError::Snapshot(error.to_string()))?;
+
+        let mut completed = file_io::commit(ctx, changes).await?;
+        if !unchanged.is_empty() {
+            completed.retain(|change| !change.unchanged());
+        }
         for change in &completed {
             let logical = &change.target.logical;
             match &change.after {
@@ -590,16 +610,17 @@ impl Tool for ApplyPatchTool {
                 None => ctx.file_tracker.invalidate(logical),
             }
         }
-        for path in &paths {
-            publish_diagnostics(ctx, path).await;
+        for change in &completed {
+            publish_diagnostics(ctx, &change.target.logical).await;
         }
 
-        let file_count = paths.len();
+        let file_count = changed.len();
         let plural = if file_count == 1 { "" } else { "s" };
         Ok(diff.finish(
             report.describe(format!("Applied patch to {file_count} file{plural}")),
             json!({
-                "files": paths.iter().map(|path| normalize_path(path)).collect::<Vec<_>>(),
+                "files": changed,
+                "unchanged": unchanged,
                 "created": created,
                 "modified": modified,
                 "deleted": deleted,

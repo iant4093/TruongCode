@@ -199,6 +199,7 @@ import { ReviewFolders, revealReviewTarget, type FolderFile } from './ReviewFold
 import { ReviewUntrackedFolder, UntrackedChooser } from './ReviewUntrackedFolder';
 import { untrackedChoices } from '../lib/reviewUntracked';
 import { folderOrder } from '../lib/reviewFolders';
+import { findScale } from '../lib/findDom';
 import { forgetDraft, MAX_REVIEW_DRAFTS, useReviewDraftMemory, type ReviewDraftMemory } from '../lib/reviewDrafts';
 import { registerCommentPane } from '../lib/reviewSelectionComment';
 import { savedReviewTarget, useReviewCommentStorage } from '../lib/reviewCommentStorage';
@@ -1730,10 +1731,14 @@ export function ReviewPanel({
     if (!list || !node) return;
     const listRect = list.getBoundingClientRect();
     const rowRect = node.getBoundingClientRect();
+    // Rects include interface zoom, but scrollTop uses unscaled pixels.
+    const scale = findScale(list, listRect);
+    // Fractional zoom can round a requested offset back past the edge.
+    const rounding = scale === 1 ? 0 : 1;
     if (rowRect.top < listRect.top) {
-      list.scrollTop -= listRect.top - rowRect.top;
+      list.scrollTop += Math.floor((rowRect.top - listRect.top) / scale) - rounding;
     } else if (rowRect.bottom > listRect.bottom) {
-      list.scrollTop += rowRect.bottom - listRect.bottom;
+      list.scrollTop += Math.ceil((rowRect.bottom - listRect.bottom) / scale) + rounding;
     }
   }, [open, activeIndex, paths.files, inList, byFolder]);
 
@@ -1856,8 +1861,22 @@ export function ReviewPanel({
   const chooseFile = (path: string) => {
     if (pinnedComment) return;
     find.dismiss();
+    // The diff pane is shared by all files. Reset only for an explicit
+    // change here. Find, comment and timeline jumps position their own hit.
+    const pane = diffRef.current;
+    if (pane && path !== selectedPath) {
+      pane.scrollTop = 0;
+      pane.scrollLeft = 0;
+    }
     if (fileMemory && canOpenFile && review && !fileRequest) rememberReviewFile(fileMemory, view, review, path);
     setSelectedPath(path);
+    // Pointer selection can leave focus on a row button. Hand it back to
+    // the list so Enter and Shift+Enter follow its active descendant.
+    const list = listRef.current;
+    const focused = list?.ownerDocument.activeElement;
+    if (!byFolder && focused?.matches('button[data-review-index]') && list?.contains(focused)) {
+      list.focus({ preventScroll: true });
+    }
   };
 
   // A staged comment has its own destination, independent of file memory.
@@ -2054,11 +2073,6 @@ export function ReviewPanel({
   const stepFile = (forward: boolean) => {
     const next = forward ? paths.next : paths.previous;
     if (!canStep || !next || next.path === selectedPath) return;
-    const pane = diffRef.current;
-    if (pane) {
-      pane.scrollTop = 0;
-      pane.scrollLeft = 0;
-    }
     chooseFile(next.path);
   };
   function clearPathFilter() {

@@ -4831,6 +4831,117 @@ async fn directory_guidance_excludes_file_link_target_parents_and_unsafe_leaves(
     }
 }
 
+fn rewrite_guidance(path: &Path, text: &str, replace: bool) {
+    let original = path.metadata().unwrap();
+    assert_eq!(original.len(), text.len() as u64);
+    let target = if replace {
+        path.with_extension("pending")
+    } else {
+        path.to_path_buf()
+    };
+    std::fs::write(&target, text).unwrap();
+    let file = std::fs::File::options().write(true).open(&target).unwrap();
+    file.set_modified(original.modified().unwrap()).unwrap();
+    drop(file);
+    if replace {
+        std::fs::rename(target, path).unwrap();
+    }
+    let updated = path.metadata().unwrap();
+    assert_eq!(original.len(), updated.len());
+    assert_eq!(original.modified().unwrap(), updated.modified().unwrap());
+}
+
+#[tokio::test]
+async fn directory_guidance_rechecks_preserved_dates_before_reusing_a_claim() {
+    use opencode_tools::read::instructions;
+    use std::collections::HashSet;
+
+    let h = Harness::new(AgentMode::Explore);
+    h.write_fixture("pkg/source", "body");
+    h.write_fixture("pkg/CLAUDE.md", "NO_FALLBACK");
+    let rules = h.write_fixture("pkg/AGENTS.md", "ORIGINAL");
+    let mut versions = HashSet::new();
+    for (step, expected) in [
+        ("first", Some("ORIGINAL")),
+        ("unchanged", None),
+        ("atomic", Some("REPLACED")),
+        ("unchanged", None),
+        ("in place", Some("MODIFIED")),
+        ("unchanged", None),
+        ("denied", None),
+    ] {
+        match step {
+            "atomic" => rewrite_guidance(&rules, "REPLACED", true),
+            "in place" => {
+                // Leave a clock tick between two writes to this same file.
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                rewrite_guidance(&rules, "MODIFIED", false);
+            }
+            "denied" => {
+                h.permissions.deny_target_containing("pkg/AGENTS.md");
+                rewrite_guidance(&rules, "REJECTED", true);
+            }
+            _ => {}
+        }
+        let mut out = ReadTool::for_agent()
+            .execute(json!({"path":"pkg/source"}), &h.ctx)
+            .await
+            .unwrap();
+        let before = h.permissions.requests().len();
+        instructions::attach(&h.ctx, &mut out, |tag| {
+            assert_eq!(tag.len(), 24);
+            assert!(tag.bytes().all(|b| b.is_ascii_hexdigit()));
+            versions.insert(tag.to_owned())
+        })
+        .await
+        .unwrap();
+        if let Some(text) = expected {
+            assert!(out.content.starts_with(instructions::HEADER));
+            assert!(out.content.contains(text), "{step}: {}", out.content);
+        } else {
+            assert_eq!(out.content, "1: body\n", "{step}");
+        }
+        assert_eq!(
+            h.permissions.requests().len() - before,
+            usize::from(step != "unchanged")
+        );
+        assert!(out.content.ends_with("1: body\n"));
+        assert!(!out.content.contains("NO_FALLBACK"));
+    }
+    assert_eq!(versions.len(), 4);
+}
+
+#[tokio::test]
+async fn directory_guidance_rejects_an_in_place_edit_while_waiting_for_approval() {
+    struct Revise(PathBuf);
+    #[async_trait]
+    impl PermissionRequester for Revise {
+        async fn request(
+            &self,
+            request: PermissionRequest,
+        ) -> Result<PermissionDecision, PermissionError> {
+            assert!(request.target.ends_with("/pkg/AGENTS.md"));
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            rewrite_guidance(&self.0, "MODIFIED", false);
+            Ok(PermissionDecision::Allow)
+        }
+    }
+    let mut h = Harness::new(AgentMode::Explore);
+    let path = h.write_fixture("pkg/AGENTS.md", "ORIGINAL");
+    h.write_fixture("pkg/CLAUDE.md", "NO_FALLBACK");
+    h.write_fixture("pkg/source", "body");
+    let mut out = ReadTool::for_agent()
+        .execute(json!({"path":"pkg/source"}), &h.ctx)
+        .await
+        .unwrap();
+    h.ctx.permission_requester = Arc::new(Revise(path.clone()));
+    opencode_tools::read::instructions::attach(&h.ctx, &mut out, |_| true)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "MODIFIED");
+    assert_eq!(out.content, "1: body\n");
+}
+
 #[tokio::test]
 async fn directory_guidance_drops_replaced_files_after_approval_even_with_identical_metadata() {
     use opencode_tools::read::instructions;
@@ -6003,6 +6114,134 @@ fn test_formatter(mode: &str) -> opencode_tools::formatter::Formatter {
         ]
         .into_iter()
         .collect(),
+    }
+}
+
+#[tokio::test]
+async fn identical_write_is_idempotent_without_publishing_an_empty_change() {
+    let mut h = Harness::new(AgentMode::Build);
+    let path = h.write_fixture("notes.txt", "\u{feff}current\r\n");
+    let lsp = h.enable_lsp();
+    let result = WriteTool::new()
+        .execute(json!({"path":"notes.txt","content":"current\r\n"}), &h.ctx)
+        .await
+        .unwrap();
+    assert_eq!(h.read_fixture("notes.txt"), "\u{feff}current\r\n");
+    assert!(result.content.starts_with("Unchanged notes.txt"));
+    assert_eq!(result.metadata["bytes"], "\u{feff}current\r\n".len());
+    assert_eq!(result.metadata["created"], false);
+    assert_eq!(result.metadata["changed"], false);
+    assert!(result.diff.is_none() && !result.truncated);
+    assert!(lsp.calls().is_empty());
+    assert_eq!(
+        h.tracker.get(&path).unwrap().hash,
+        hash_of("\u{feff}current\r\n".as_bytes())
+    );
+    let created = WriteTool::new()
+        .execute(json!({"path":"new.txt","content":""}), &h.ctx)
+        .await
+        .unwrap();
+    assert_eq!(created.metadata["created"], true);
+    assert_eq!(created.metadata["changed"], true);
+    assert!(created.diff.unwrap().contains("+++ b/new.txt"));
+    assert!(h.exists("new.txt"));
+}
+
+#[tokio::test]
+async fn formatter_restoring_the_original_bytes_cannot_claim_an_edit() {
+    use opencode_tools::formatter::Formatters;
+    let mut h = Harness::new(AgentMode::Build);
+    let path = h.write_fixture("source.txt", "\u{feff}SAME\r\n");
+    read_file(&h, "source.txt").await;
+    let hash = h.tracker.get(&path).unwrap().hash;
+    let lsp = h.enable_lsp();
+    let error = EditTool::new()
+        .with_formatters(Formatters::new(vec![test_formatter("uppercase")]))
+        .execute(
+            json!({"path":"source.txt","oldString":"SAME","newString":"same"}),
+            &h.ctx,
+        )
+        .await
+        .unwrap_err();
+    assert!(expect_invalid_input(error).contains("formatting leaves source.txt unchanged"));
+    assert_eq!(h.read_fixture("source.txt"), "\u{feff}SAME\r\n");
+    assert_eq!(h.tracker.get(&path).unwrap().hash, hash);
+    assert!(lsp.calls().is_empty());
+}
+
+#[tokio::test]
+async fn patch_rejects_identical_and_cancelled_out_changes_without_undo_or_tracking() {
+    let mut h = Harness::new(AgentMode::Build);
+    let unchanged = h.write_fixture("keep.txt", "one\n");
+    let lsp = h.enable_lsp();
+    for body in [
+        "*** Update File: keep.txt\n@@\n-one\n+one",
+        "*** Update File: keep.txt\n@@\n-one\n+two\n*** Update File: keep.txt\n@@\n-two\n+one",
+        "*** Add File: transient.txt\n+temporary\n*** Delete File: transient.txt",
+    ] {
+        let patch = format!("*** Begin Patch\n{body}\n*** End Patch");
+        let error = ApplyPatchTool::new()
+            .execute(json!({"patchText":patch}), &h.ctx)
+            .await
+            .unwrap_err();
+        assert!(expect_invalid_input(error).contains("leaves all files unchanged"));
+    }
+    assert_eq!(h.read_fixture("keep.txt"), "one\n");
+    assert!(!h.exists("transient.txt"));
+    assert!(h.tracker.get(&unchanged).is_none());
+    assert!(h.snapshots.calls().is_empty() && lsp.calls().is_empty());
+    assert_eq!(h.permissions.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn patch_reports_and_snapshots_only_net_changes_but_rechecks_every_approved_input() {
+    use opencode_tools::formatter::Formatters;
+    for race in [false, true] {
+        let mut h = Harness::new(AgentMode::Build);
+        let keep = h.write_fixture("keep.txt", "UPPER\n");
+        let changed = h.write_fixture("other.txt", "before\n");
+        let lsp = h.enable_lsp();
+        if race {
+            let same = keep.clone();
+            *h.snapshots.before_return.lock().unwrap() = Some(Box::new(move || {
+                std::fs::write(same, "external save\n").unwrap();
+            }));
+        }
+        let patch="*** Begin Patch\n*** Update File: keep.txt\n@@\n-UPPER\n+upper\n*** Update File: other.txt\n@@\n-before\n+after\n*** End Patch";
+        let output = ApplyPatchTool::new()
+            .with_formatters(Formatters::new(vec![test_formatter("uppercase")]))
+            .execute(json!({"patch":patch}), &h.ctx)
+            .await;
+        let calls = h.snapshots.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].paths, std::slice::from_ref(&changed));
+        assert!(h.tracker.get(&keep).is_none());
+        assert_eq!(
+            h.permissions
+                .requests()
+                .iter()
+                .filter(|(a, _)| *a == PermissionAction::Edit)
+                .count(),
+            2
+        );
+        if race {
+            assert!(matches!(output, Err(ToolError::StaleFile(_))));
+            assert_eq!(h.read_fixture("keep.txt"), "external save\n");
+            assert_eq!(h.read_fixture("other.txt"), "before\n");
+            assert!(lsp.calls().is_empty() && h.tracker.get(&changed).is_none());
+        } else {
+            let output = output.unwrap();
+            assert_eq!(h.read_fixture("keep.txt"), "UPPER\n");
+            assert_eq!(h.read_fixture("other.txt"), "AFTER\n");
+            assert!(output.content.lines().next() == Some("Applied patch to 1 file"));
+            assert_eq!(output.metadata["files"], json!([normalize_path(&changed)]));
+            assert_eq!(output.metadata["modified"], output.metadata["files"]);
+            assert_eq!(output.metadata["unchanged"], json!([normalize_path(&keep)]));
+            let diff = output.diff.unwrap();
+            assert!(diff.contains("+AFTER") && !diff.contains("keep.txt"));
+            assert_eq!(lsp.calls(), std::slice::from_ref(&changed));
+            assert_eq!(h.tracker.get(&changed).unwrap().hash, hash_of(b"AFTER\n"));
+        }
     }
 }
 

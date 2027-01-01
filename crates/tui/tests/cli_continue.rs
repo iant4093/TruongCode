@@ -3608,6 +3608,77 @@ async fn directory_run(
 }
 
 #[tokio::test]
+async fn read_guidance_notices_preserved_date_edits_across_cli_continuations() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    env.write_workspace_file("src/file", "SOURCE_TEXT");
+    env.write_workspace_file("src/CLAUDE.md", "FALLBACK");
+    // On a sensitive filesystem this is a distinct file and must never
+    // displace either exact name. Else it is the primary file itself.
+    env.write_workspace_file("src/aGeNts.Md", "ORIGINAL");
+    let path = env.workspace.join("src/AGENTS.md");
+    let same_name = path.exists();
+    let session = directory_session(&env);
+    let read = |id: &str| tool_use_turn(id, "read", &json!({"path":"src/file"}));
+    let (first, _) =
+        directory_run(&env, session, vec![alongside(read("one"), read("two"))], 0).await;
+    assert_eq!(first.len(), 2);
+    let expected = if same_name { "ORIGINAL" } else { "FALLBACK" };
+    assert_eq!(
+        first
+            .iter()
+            .filter(|(_, text)| text.contains(expected))
+            .count(),
+        1
+    );
+    assert!(first
+        .iter()
+        .all(|(error, text)| !*error && text.contains("SOURCE_TEXT")));
+    if !same_name {
+        assert!(first.iter().all(|(_, text)| !text.contains("ORIGINAL")));
+        env.write_workspace_file("src/AGENTS.md", "ORIGINAL");
+        let (primary, _) = directory_run(&env, session, vec![read("priority")], 0).await;
+        assert!(primary[0].1.contains("ORIGINAL"));
+    }
+    let stamp = path.metadata().unwrap().modified().unwrap();
+    for (step, change) in [
+        ("saved", None),
+        ("in_place", Some("MODIFIED")),
+        ("replaced", Some("REPLACED")),
+        ("repeat", None),
+    ] {
+        if let Some(text) = change {
+            let target = if step == "replaced" {
+                path.with_extension("new")
+            } else {
+                path.clone()
+            };
+            std::fs::write(&target, text).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&target)
+                .unwrap()
+                .set_modified(stamp)
+                .unwrap();
+            if target != path {
+                std::fs::rename(target, &path).unwrap();
+            }
+            assert_eq!(path.metadata().unwrap().modified().unwrap(), stamp);
+        }
+        let (tools, _) = directory_run(&env, session, vec![read(step)], 0).await;
+        let [(false, output)] = tools.as_slice() else {
+            panic!("one successful read required: {tools:?}")
+        };
+        assert!(output.contains("SOURCE_TEXT") && !output.contains("FALLBACK"));
+        if let Some(text) = change {
+            assert!(output.contains(text), "{step}: {output}");
+        } else {
+            assert!(!output.contains("[Directory guidance "), "{step}: {output}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn cd_applies_next_step_and_reopens_with_guidance_without_crossing_sessions() {
     let env = TestEnv::new();
     env.write_project_config("ask");

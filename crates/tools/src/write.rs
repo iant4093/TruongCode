@@ -273,6 +273,9 @@ impl Tool for WriteTool {
             .map(|pages| (pages, guarded.clone()));
         let (content, existing) = commit_text(ctx, guarded, existing, proposal).await?;
 
+        // A verified idempotent write still establishes the exact bytes
+        // for later edits. Do not publish a change that never happened.
+        let changed = existing.as_deref() != Some(content.as_bytes());
         let existed = existing.is_some();
         let before = existing
             .as_deref()
@@ -293,21 +296,31 @@ impl Tool for WriteTool {
                 .record_write(ctx, guarded, hash, &args.path, content.len())
                 .await;
         }
-        publish_diagnostics(ctx, &resolved).await;
+        if changed {
+            publish_diagnostics(ctx, &resolved).await;
+        }
 
         let bytes_written = content.len();
-        let content = if existed {
+        let content = if !changed {
+            format!("Unchanged {display} ({bytes_written} bytes)")
+        } else if existed {
             format!("Wrote {display} ({bytes_written} bytes)")
         } else {
             format!("Created {display} ({bytes_written} bytes)")
         };
-        Ok(diff.finish(
-            report.describe(content),
-            json!({
-                "path": target,
-                "bytes": bytes_written,
-                "created": !existed,
-            }),
-        ))
+        let summary = report.describe(content);
+        let metadata = json!({
+            "path": target,
+            "bytes": bytes_written,
+            "created": !existed,
+            "changed": changed,
+        });
+        if !changed {
+            return Ok(ToolOutput {
+                metadata,
+                ..ToolOutput::text(summary)
+            });
+        }
+        Ok(diff.finish(summary, metadata))
     }
 }

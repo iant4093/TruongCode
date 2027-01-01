@@ -2842,6 +2842,9 @@ export function App() {
   const chipMenuSequence = useRef(0);
   const sessionCopy = useRef<AbortController | null>(null);
   const questionLoad = useRef(0);
+  // Waiting for one queue must never hold up bootstrap or the other queue.
+  const questionSubscription = useRef<Promise<void> | null>(null);
+  const secretSubscription = useRef<Promise<void> | null>(null);
   useEffect(() => () => {
     replyMount.current += 1;
     sessionCopy.current?.abort();
@@ -9756,6 +9759,8 @@ export function App() {
   /** A bootstrap snapshot may arrive after a live ask, reply or cancellation. */
   async function refreshPendingQuestions() {
     const ticket = ++questionLoad.current;
+    await questionSubscription.current;
+    if (ticket !== questionLoad.current || ref.current.phase !== 'ready') return;
     const before = ref.current.questions;
     try {
       const result = await pendingQuestions();
@@ -9927,6 +9932,8 @@ export function App() {
   /** Do not let an earlier snapshot displace a live or newly settled request. */
   async function refreshPendingSecretRequests() {
     const ticket = ++secretLoad.current;
+    await secretSubscription.current;
+    if (ticket !== secretLoad.current || ref.current.phase !== 'ready') return;
     const before = ref.current.secretRequests;
     try {
       const snapshot = await pendingSecretRequests();
@@ -10951,6 +10958,7 @@ export function App() {
     }));
     void refreshHomeOverview('startup');
     void refreshPendingQuestions();
+    void refreshPendingSecretRequests();
     pushToast(
       'success',
       reconfigured ? 'Setup saved — your new model is active.' : "You're all set — start a thread.",
@@ -18359,6 +18367,34 @@ export function App() {
       (anchor?.isConnected ? anchor : scrollerRef.current)?.focus({ preventScroll: true });
       if (turnId) navigatePrompt(id, turnId);
     });
+  }
+
+  function openPaletteSession(sessionId: string) {
+    const row = paletteSessions.visible.find(session => session.id === sessionId);
+    const mount = replyMount.current;
+    const cur = ref.current;
+    if (!row || !cur.paletteOpen || cur.paletteMode !== state.paletteMode) return;
+    const target = { sessionId, workspace: row.workspace_path, createdAt: row.created_at };
+    // Recheck after a pending deletion as well. Unlike a project switch,
+    // opening a verified chat may leave the current turn running.
+    const current = () => {
+      const live = ref.current;
+      const stored = readSessionState();
+      return mount === replyMount.current && !streamDocumentHidden() &&
+        live.composerOwner === state.composerOwner && live.preferences.activeTabId === state.preferences.activeTabId &&
+        live.view === state.view && live.board.workspacePath === state.board.workspacePath &&
+        (row.workspace_path === live.board.workspacePath || !!live.overview?.sessions.some(item => item.id === sessionId)) &&
+        searchOwnerMatches(row, live.board, live.overview) &&
+        !live.pendingDelete?.hiddenIds.includes(sessionId) && !previousHidden.current.includes(sessionId) &&
+        !!stored && !searchPreferenceIds([...stored.hidden, ...stored.archived, ...live.sessionUi.hidden,
+          ...live.sessionUi.archived]).includes(sessionId);
+    };
+    if (!current()) {
+      pushToast('info', 'The chat changed. Choose a chat again.');
+      return;
+    }
+    closePalette(false);
+    void handleOpenSession(sessionId, { searchMatch: { target, current } });
   }
 
   function openQuickMessage(target: SearchTarget, source: HomeOverview) {
@@ -26148,6 +26184,9 @@ export function App() {
   const showQueuePicker = !!queuePicker && !otherModalOpen && queuePicker.source.items === activeQueue &&
     queuePicker.current();
   const modalOpen = otherModalOpen || showQueuePicker;
+  // A masked request can arrive independently of a workspace dialog.
+  // Native keyboard navigation must also skip the covered frame and toasts.
+  const backgroundInert = modalOpen || activeSecretRequest !== null;
   useLayoutEffect(() => {
     if (queuePicker && !showQueuePicker) setQueuePicker(undefined);
   }, [queuePicker, showQueuePicker]);
@@ -27463,10 +27502,10 @@ export function App() {
       })
       .catch(() => undefined);
 
-    // T43: question lifecycle events. Registered before `loadInitial` so a
-    // question asked while the shell is booting is not lost; the pending
-    // query inside `loadInitial` covers anything emitted before listeners exist.
-    void listenQuestionEvents(
+    // Each listener pair registers in two steps. Read the saved queue only
+    // once we can hear resolutions too, or fall back to the snapshot if
+    // registration fails. Otherwise a withdrawal can be lost during startup.
+    questionSubscription.current = listenQuestionEvents(
       (payload) => actionsRef.current.handleQuestionAsked(payload),
       (payload) => actionsRef.current.handleQuestionResolved(payload),
     )
@@ -27479,11 +27518,7 @@ export function App() {
       })
       .catch(() => undefined);
 
-    // T111: masked secret-request lifecycle events. Registered before
-    // `loadInitial` so a request asked while the shell is booting is not lost;
-    // the `pending_secret_requests` query inside `loadInitial` covers anything
-    // emitted before listeners exist.
-    void listenSecretRequestEvents(
+    secretSubscription.current = listenSecretRequestEvents(
       (payload) => actionsRef.current.handleSecretRequested(payload),
       (payload) => actionsRef.current.handleSecretResolved(payload),
     )
@@ -29532,7 +29567,7 @@ export function App() {
   return (
     <ProjectIconContext value={state.projectIcons}>
     <ApplicationMenu value={applicationMenu}>
-      <div className={frameClass} inert={modalOpen}
+      <div className={frameClass} inert={backgroundInert}
         {...(showRail && sidebarPeek.enabled ? sidebarPeek.edgeEvents : {})}
       >
         {windowsCaption && (
@@ -30397,8 +30432,7 @@ export function App() {
               if (rows.length === 1 && state.overview) openArchivedFromPalette(rows[0]!, state.overview);
               return;
             }
-            closePalette(false);
-            void handleOpenSession(sessionId);
+            openPaletteSession(sessionId);
           }}
         />
       )}
@@ -30494,7 +30528,7 @@ export function App() {
         className="toast-stack"
         aria-live="polite"
         ref={toastStackRef}
-        inert={modalOpen}
+        inert={backgroundInert}
         onMouseDown={(event) => {
           // A toast button can disappear on click. Skip the mouse focus transfer
           // so typing continues in the same control unless the action moves focus.

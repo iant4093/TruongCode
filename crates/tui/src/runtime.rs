@@ -2229,6 +2229,55 @@ impl Runtime {
         AgentPermissionPolicy::new(scope, definition.permissions.clone())
     }
 
+    fn only_project_read_denial(rules: &[PermissionRule]) -> bool {
+        let mut denied = rules.iter().filter(|rule| {
+            rule.action == PermissionAction::Read && rule.effect == PermissionEffect::Deny
+        });
+        denied
+            .next()
+            .is_some_and(|rule| rule.scope == PermissionScope::Project && rule.pattern == "*")
+            && denied.next().is_none()
+    }
+
+    fn saved_reads(repo: &SqliteRepository, key: &str) -> Option<Vec<ApprovalRecord>> {
+        let mut rows = repo.list_approvals(key).ok()?;
+        rows.retain(|rule| rule.action == PermissionAction::Read);
+        Some(rows)
+    }
+
+    // An additional veto, never an alternative source of permission. In
+    // particular, a new grant in another window cannot widen this runner.
+    fn saved_instruction_policy(
+        root: &Path,
+        events: &EventBus,
+        mode: PermissionMode,
+        permissions: &[PermissionRule],
+        rows: &[ApprovalRecord],
+    ) -> Option<impl Fn(&Path, &Path) -> PermissionEffect> {
+        use opencode_tools::path_guard::DenyFilter;
+        let action = PermissionAction::Read;
+        let rules = permissions
+            .iter()
+            .cloned()
+            .chain(rows.iter().map(ApprovalRecord::to_rule));
+        let saved = Arc::new(PermissionEngine::new(events.clone(), rules, mode).ok()?);
+        let filter = DenyFilter::for_workspace(saved.clone(), action, root).ok()?;
+        Some(move |logical: &Path, physical: &Path| {
+            if filter.selection_blocked(logical, physical) {
+                return PermissionEffect::Deny;
+            }
+            let mut result = PermissionEffect::Allow;
+            for path in [logical, physical] {
+                match saved.evaluate(action, &opencode_core::normalize_path(path)) {
+                    PermissionEffect::Allow => {}
+                    PermissionEffect::Ask => result = PermissionEffect::Ask,
+                    PermissionEffect::Deny => return PermissionEffect::Deny,
+                }
+            }
+            result
+        })
+    }
+
     // Only an explicit read grant for the actual target may supply new
     // bytes. A custom primary can narrow it but cannot grant a new read.
     fn instruction_policy(
@@ -2250,24 +2299,15 @@ impl Runtime {
         // does not undo the configuration already loaded at startup.
         // Any further veto (including a specific path or live change)
         // must still exclude even the startup copy.
-        let only_project_default = |rules: &[PermissionRule]| {
-            let mut denied = rules.iter().filter(|rule| {
-                rule.action == PermissionAction::Read && rule.effect == PermissionEffect::Deny
-            });
-            denied
-                .next()
-                .is_some_and(|rule| rule.scope == PermissionScope::Project && rule.pattern == "*")
-                && denied.next().is_none()
-        };
         let startup_only = primary.is_none()
             && Arc::ptr_eq(&base, &effective)
-            && only_project_default(self.loaded.config.permission_rules());
+            && Self::only_project_read_denial(self.loaded.config.permission_rules());
         move |logical, physical| {
             let action = PermissionAction::Read;
             let Ok(policy) = &custom else {
                 return PermissionEffect::Deny;
             };
-            if startup_only && only_project_default(&engine.rules()) {
+            if startup_only && Self::only_project_read_denial(&engine.rules()) {
                 // Ask reuses the pinned, unchanged source. It cannot
                 // read new bytes, a replacement or a fallback file.
                 return PermissionEffect::Ask;
@@ -2313,7 +2353,6 @@ impl Runtime {
     ) -> impl Fn(&Path) -> Option<String> + Send + Sync + 'static {
         let root = self.workspace_root.clone();
         use opencode_integrations::config::{load_config, load_custom_agents};
-        use opencode_tools::path_guard::DenyFilter;
         let instructions = self.loaded.directory_instructions(&root);
         let policy = self.instruction_policy(primary, config);
         let paths = self.loaded.paths.clone();
@@ -2328,7 +2367,6 @@ impl Runtime {
         let launch = config.working_dir.clone();
         let secrets = self.env_secret_provider.clone();
         move |folder| {
-            let action = PermissionAction::Read;
             // Directory guidance is optional. A stale owner, agent or
             // read policy means skip the file without prompting.
             let current = || {
@@ -2350,26 +2388,13 @@ impl Runtime {
                         return None;
                     }
                 }
-                let mut saved = repo.list_approvals(&key).ok()?;
-                saved.retain(|rule| rule.action == action);
-                Some(saved)
+                Self::saved_reads(&repo, &key)
             };
-            // Include reductions saved in other windows since the cached
-            // runner was constructed. They can never grant a new read.
             let before = current()?;
-            let rules = permissions
-                .iter()
-                .cloned()
-                .chain(before.iter().map(|item| item.to_rule()));
-            let saved = Arc::new(PermissionEngine::new(events.clone(), rules, mode).ok()?);
-            let filter = DenyFilter::for_workspace(saved.clone(), action, &root).ok()?;
+            let saved =
+                Self::saved_instruction_policy(&root, &events, mode, &permissions, &before)?;
             let text = instructions(folder, &|logical, physical| {
-                if filter.selection_blocked(logical, physical)
-                    || [logical, physical].into_iter().any(|path| {
-                        saved.evaluate(action, &opencode_core::normalize_path(path))
-                            != PermissionEffect::Allow
-                    })
-                {
+                if saved(logical, physical) != PermissionEffect::Allow {
                     return PermissionEffect::Deny;
                 }
                 policy(logical, physical)
@@ -2386,31 +2411,56 @@ impl Runtime {
         config: &AgentRunnerConfig,
         prefix: String,
     ) -> impl Fn() -> Option<String> + Send + Sync + 'static {
-        let instructions = self.loaded.turn_instructions(
-            &self.workspace_root,
-            self.instruction_policy(primary, config),
-        );
+        let root = self.workspace_root.clone();
+        let instructions = self.loaded.root_instructions(&root);
+        let policy = self.instruction_policy(primary, config);
+        let permissions = self.loaded.config.permissions.clone();
+        let mode = self.permission_engine.mode();
+        let events = self.events.clone();
         let repository = self.repository.clone();
         let key = self.workspace_key.clone();
         let id = session.id;
         let created = session.created_at;
         move || {
             let current = || {
-                repository
-                    .get_session(id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|row| {
-                        row.parent_id.is_none()
-                            && row.workspace_path == key
-                            && row.created_at == created
-                    })
+                let row = repository.get_session(id).ok()??;
+                if row.parent_id.is_some() || row.workspace_path != key || row.created_at != created
+                {
+                    return None;
+                }
+                Self::saved_reads(&repository, &key)
             };
-            if !current() {
-                return None;
-            }
-            let text = instructions()?;
-            current().then(|| compose_system_prompt(&prefix, &text))
+            let before = current()?;
+            // Existing grants are already checked live by the active engine.
+            // A newly saved Ask or Deny can be absent from that engine.
+            let text = if before
+                .iter()
+                .all(|row| row.effect == PermissionEffect::Allow)
+            {
+                instructions(&policy)?
+            } else {
+                let saved =
+                    Self::saved_instruction_policy(&root, &events, mode, &permissions, &before)?;
+                // Only the original blanket project denial can retain the
+                // pinned startup text. A later denial always overrides it.
+                let startup_only = Self::only_project_read_denial(&permissions)
+                    && before
+                        .iter()
+                        .all(|row| row.effect != PermissionEffect::Deny);
+                instructions(&|logical, physical| {
+                    use PermissionEffect::{Allow, Ask, Deny};
+                    let active = policy(logical, physical);
+                    if startup_only && active == Ask {
+                        return Ask;
+                    }
+                    match (active, saved(logical, physical)) {
+                        (Deny, _) | (_, Deny) => Deny,
+                        (Allow, Allow) => Allow,
+                        _ => Ask,
+                    }
+                })?
+            };
+            (before == current()?).then(|| compose_system_prompt(&prefix, &text))
         }
     }
 

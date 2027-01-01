@@ -1074,6 +1074,7 @@ describe('document application: zoom, reduce motion, colour scheme', () => {
       <div class="app-window-frame" id="frame">
         <div class="modal-backdrop"><div class="side-question"></div></div>
         <div class="modal-backdrop"><div class="workspace-dialog"></div></div>
+        <div class="modal-backdrop"><div class="secret-prompt-dialog"></div></div>
         <div class="palette-backdrop"><div class="palette-panel message-nav queue-picker"></div></div>
         <div class="palette-backdrop"><div class="palette-panel mcp-picker"></div></div>
         <div class="palette-backdrop"><div class="palette-panel palette-worktrees"></div></div>
@@ -1095,13 +1096,16 @@ describe('document application: zoom, reduce motion, colour scheme', () => {
         <div class="move-session-dialog" id="move"></div><div class="fork-review" id="review"></div>
         <div class="workspace-dialog" id="workspace"><button class="workspace-browse"></button></div>
       </div>
+      <div class="modal-backdrop secret-prompt-backdrop">
+        <div class="confirm-dialog secret-prompt-dialog" id="masked"></div>
+      </div>
       <div class="context-menu"></div><div class="toast-stack"></div>
     </main><div class="palette-backdrop"><div class="palette-panel message-nav"></div></div>
     <div class="modal-backdrop"><div class="workspace-dialog"></div></div></body></html>`);
     try {
       const scaled = () => [...window.document.querySelectorAll(selectors.join(','))].map(element => element.id);
       const visible = ['frame', 'command', 'files', 'jump', 'queue', 'mcp', 'worktrees', 'fork',
-        'models', 'rename', 'ask', 'delete', 'move', 'review', 'workspace'];
+        'models', 'rename', 'ask', 'delete', 'move', 'review', 'workspace', 'masked'];
       expect(scaled()).toEqual(visible);
       const wrapper = window.document.getElementById('wrapper')!;
       for (const state of ['hidden', 'inert', 'aria-hidden']) {

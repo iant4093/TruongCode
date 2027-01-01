@@ -7,7 +7,7 @@ const css = readFileSync(new URL('../styles/workbench.css', import.meta.url), 'u
 // With CSS zoom the visible area is the scaled backdrop. At 120%, a
 // 100vh-based panel can put the entire confirmation row beyond that area.
 const panels = [
-  '.permission-dialog', '.terminal-paste-dialog', '.move-session-dialog',
+  '.permission-dialog', '.terminal-paste-dialog', '.move-session-dialog', '.secret-prompt-dialog',
   '.permission-replace', '.settings-import-dialog', '.workspace-access-dialog',
   '.tab-snooze-dialog', '.project-name-dialog', '.tab-section-dialog',
   '.palette-panel', '.palette-panel.reference-picker', '.quick-open-panel',
@@ -51,6 +51,13 @@ function panelRules(source: string) {
 }
 
 const rules = panelRules(css);
+it('keeps the masked request scrollable and makes room for the warning below its actions', () => {
+  const panel = rules.get('.secret-prompt-dialog')?.join('\n');
+  expect(panel).toMatch(/overflow-y:\s*auto/);
+  const actions = /\.secret-prompt-actions\s+button\s*\{([^}]*)\}/.exec(css)?.[1];
+  expect(actions).toMatch(/scroll-margin-block-end:\s*6rem/);
+});
+
 it.each(panels)('constrains %s to the scaled window', (panel) => {
   const declarations = rules.get(panel) ?? [];
   expect(declarations.length).toBeGreaterThan(0);

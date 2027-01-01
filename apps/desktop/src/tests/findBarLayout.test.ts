@@ -123,6 +123,64 @@ it('keeps Jump at the trailing edge on short screens and out of the Find input a
   }
 });
 
+it('leaves a reachable transcript row beside an expanded question without shrinking Find or a single answer field', async () => {
+  const css = await workbenchStyles();
+  const style = document.createElement('style');
+  const rules = [
+    /^(?:\.workbench-scroll-wrap(?:\[data-session-find\])?|\.jump-latest|\.session-find-bar ~ \.jump-latest) \{[^}]*\}/gm,
+    /^\.workbench-shell:has\(\.question-dock[^{\n]+ \{[^}]*\}/gm,
+    /^\.workbench-scroll-wrap:not\(\[data-session-find\]\) ~ \.composer-stage \{[^}]*\}/gm,
+    /^\.question-dock[^ {\n]* \{[^}]*\}/gm,
+  ];
+  style.textContent = rules.flatMap(rule => css.match(rule) ?? []).join('\n');
+  const shell = document.createElement('div');
+  shell.className = 'workbench-shell';
+  shell.style.setProperty('--ui-zoom', '1.2');
+  shell.innerHTML = '<div class="workbench-scroll-wrap"><div class="workbench-scroll"></div><button class="jump-latest"></button></div>' +
+    '<section class="composer-stage"><div class="composer-dock"><div class="question-dock"></div></div></section>';
+  document.head.append(style);
+  document.body.append(shell);
+  try {
+    const wrap = shell.querySelector<HTMLElement>('.workbench-scroll-wrap')!;
+    const dock = shell.querySelector<HTMLElement>('.question-dock')!;
+    const jump = shell.querySelector('button')!;
+    expect(getComputedStyle(wrap).flexBasis).toBe('56px');
+    expect(getComputedStyle(wrap).flexShrink).toBe('0');
+    expect(getComputedStyle(dock).minHeight).toBe('220px');
+    expect(getComputedStyle(jump).width).toBe('24px');
+    expect(getComputedStyle(jump).insetInlineEnd).toBe('2px');
+    expect(getComputedStyle(jump).outlineOffset).toBe('0px');
+    expect(getComputedStyle(jump).fontSize).toBe('0px');
+    dock.dataset.questionMulti = 'true';
+    expect(getComputedStyle(dock).minHeight).toBe('220px');
+    dock.dataset.mcpForm = 'true';
+    const cap = parseFloat(getComputedStyle(dock).maxHeight);
+    expect(cap).toBeGreaterThan(274);
+    expect(getComputedStyle(wrap).flexBasis).toBe('56px');
+    dock.dataset.minimized = 'true';
+    expect(getComputedStyle(wrap).flexBasis).toBe('0px');
+    expect(getComputedStyle(dock).minHeight).toBe('0px');
+    expect(getComputedStyle(jump).fontSize).not.toBe('0px');
+    delete dock.dataset.minimized;
+    wrap.dataset.sessionFind = 'true';
+    wrap.insertAdjacentHTML('afterbegin', '<div class="session-find-bar"></div>');
+    expect(getComputedStyle(wrap).minHeight).toBe('94px');
+    expect(parseFloat(getComputedStyle(dock).maxHeight) - cap).toBeCloseTo(56);
+    expect(getComputedStyle(jump).insetInlineStart).toBe('10px');
+    delete dock.dataset.mcpForm;
+    delete dock.dataset.questionMulti;
+    expect(getComputedStyle(dock).minHeight).toBe('166px');
+    delete wrap.dataset.sessionFind;
+    wrap.firstElementChild!.remove();
+    dock.remove();
+    expect(getComputedStyle(wrap).flexBasis).toBe('auto');
+    expect(getComputedStyle(jump).fontSize).not.toBe('0px');
+  } finally {
+    shell.remove();
+    style.remove();
+  }
+});
+
 it('reserves the Find row above the scrollport and keeps Jump to latest clear of hits', async () => {
   // Vitest stubs CSS imports. Use the real transcript rules, excluding
   // unrelated and container-specific overrides that jsdom cannot measure.
