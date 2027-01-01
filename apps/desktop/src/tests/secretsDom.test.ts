@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { listEnvSecrets, removeEnvSecret, setEnvSecret } from '../contract';
 import type { EnvSecretDto, EnvSecretInput, EnvSecretsOverview } from '../contract';
 import { SecretsPanel } from '../components/SecretsPanel';
+import { ContextMenuHost, getContextMenuRequest, hideContextMenu, openEditContextMenu } from '../components/ContextMenu';
 import { setFieldValue } from '../lib/fieldEdit';
 
 vi.mock('../contract', async (importOriginal) => {
@@ -114,6 +115,261 @@ describe('SecretsPanel — list (T107)', () => {
     });
     await flush();
   }
+
+  describe('Settings editor keyboard', () => {
+    function press(key: string, init: KeyboardEventInit = {}) {
+      const event = new KeyboardEvent('keydown', { key, ...init, bubbles: true, cancelable: true });
+      act(() => { document.activeElement!.dispatchEvent(event); });
+      return event;
+    }
+
+    afterEach(() => {
+      act(() => hideContextMenu());
+      for (const key of ['Escape', 'Enter']) window.dispatchEvent(new KeyboardEvent('keyup', { key }));
+      expect(setMock).not.toHaveBeenCalled();
+      expect(removeMock).not.toHaveBeenCalled();
+    });
+
+    it.each([['MacIntel', '⌘Enter'], ['Win32', 'Ctrl+Enter'], ['Linux x86_64', 'Ctrl+Enter']])(
+      'shows the %s save shortcut and keeps storage details above the actions',
+      async (platform, chord) => {
+        vi.spyOn(navigator, 'platform', 'get').mockReturnValue(platform);
+        const name = 'W'.repeat(64);
+        listMock.mockResolvedValueOnce(overview({ project: [row({ name, scope: 'project' })] }));
+        await renderPanel();
+        for (const trigger of [buttonByText(container, 'Add secret'), buttonByAria(container, `Rotate ${name}`)]) {
+          act(() => trigger.click());
+          const panel = container.querySelector<HTMLElement>('.secrets-dialog')!;
+          const disclosure = panel.querySelector('.secrets-dialog-note')!;
+          const actions = panel.querySelector('.commands-dialog-actions')!;
+          expect(disclosure.textContent).toContain('not encrypted at rest');
+          expect(disclosure.compareDocumentPosition(actions) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+          expect(actions.querySelector('.commands-shortcut-hint')?.textContent).toBe(`${chord} to save · Esc to cancel`);
+          expect(input(panel, 'secret-value').value).toBe('');
+          press('Escape');
+          window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape' }));
+        }
+      },
+    );
+
+    it.each(['toolbar', 'project', 'global', 'rotate'])('returns to the exact %s trigger after intentional dismissal', async mode => {
+      if (mode === 'project' || mode === 'global') listMock.mockResolvedValueOnce(overview({ global: [], project: [] }));
+      await renderPanel();
+      const trigger = mode === 'rotate' ? buttonByAria(container, 'Rotate DEPLOY_TOKEN')
+        : buttonByText(container, mode === 'toolbar' ? 'Add secret' : `Add a ${mode} secret`);
+      for (const route of ['Escape', 'Cancel', 'Close', 'backdrop']) {
+        await act(async () => trigger.click());
+        const panel = container.querySelector<HTMLElement>('.secrets-dialog')!;
+        const masked = input(panel, 'secret-value');
+        masked.focus();
+        if (route === 'Escape') {
+          expect(press('Escape').defaultPrevented).toBe(true);
+        } else if (route === 'backdrop') {
+          const event = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+          act(() => { panel.parentElement!.dispatchEvent(event); });
+          expect(event.defaultPrevented).toBe(true);
+        } else {
+          const button = route === 'Close' ? buttonByAria(panel, 'Close secret editor') : buttonByText(panel, 'Cancel');
+          button.focus();
+          act(() => button.click());
+        }
+        expect(panel.isConnected).toBe(false);
+        expect(masked.value).toBe('');
+        expect(document.activeElement).toBe(trigger);
+        if (route !== 'backdrop') {
+          expect(press('Enter', { repeat: route !== 'Escape' }).defaultPrevented).toBe(true);
+          window.dispatchEvent(new KeyboardEvent('keyup', { key: route === 'Escape' ? 'Escape' : 'Enter' }));
+        }
+        expect(press('Enter').defaultPrevented).toBe(false);
+      }
+    });
+
+    it('distinguishes matching Rotate labels in the global and project lists', async () => {
+      listMock.mockResolvedValueOnce(overview({ global: [row({ name: 'DEPLOY_TOKEN', scope: 'global' })] }));
+      await renderPanel();
+      const triggers = container.querySelectorAll<HTMLButtonElement>('.secrets-rotate');
+      expect(triggers).toHaveLength(2);
+      expect(triggers[0].ariaLabel).toBe(triggers[1].ariaLabel);
+      for (const trigger of triggers) {
+        await act(async () => trigger.click());
+        expect(input(container, 'secret-value').value).toBe('');
+        press('Escape');
+        window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape' }));
+        expect(document.activeElement).toBe(trigger);
+      }
+    });
+
+    it.each(['replaced', 'disabled', 'hidden', 'new focus'])('skips focus return for %s', async condition => {
+      await renderPanel();
+      const trigger = buttonByText(container, 'Add secret');
+      await act(async () => trigger.click());
+      const panel = container.querySelector<HTMLElement>('.secrets-dialog')!;
+      const cancel = buttonByText(panel, 'Cancel');
+      const outside = buttonByAria(container, 'Rotate DEPLOY_TOKEN');
+      if (condition === 'replaced') {
+        await renderPanel({ phase: 'setup' });
+        listMock.mockResolvedValueOnce(overview({ workspace_path: '/work/another' }));
+        await renderPanel();
+        expect(buttonByText(container, 'Add secret')).not.toBe(trigger);
+      } else if (condition === 'disabled') {
+        await renderPanel({ locked: true });
+      } else if (condition === 'hidden') {
+        trigger.setAttribute('inert', '');
+      } else {
+        outside.focus();
+      }
+      act(() => cancel.click());
+      await flush();
+      expect(panel.isConnected).toBe(false);
+      expect(document.activeElement).not.toBe(trigger);
+      expect(document.activeElement).not.toBe(buttonByText(container, 'Add secret'));
+      if (condition === 'new focus') expect(document.activeElement).toBe(outside);
+    });
+
+    it.each(['project', 'global', 'rotate'])('cycles all enabled %s controls and only the checked scope', async mode => {
+      if (mode === 'global') listMock.mockResolvedValueOnce(overview({ global: [] }));
+      await renderPanel();
+      const trigger = mode === 'rotate' ? buttonByAria(container, 'Rotate DEPLOY_TOKEN')
+        : buttonByText(container, mode === 'global' ? 'Add a global secret' : 'Add secret');
+      await act(async () => trigger.click());
+      const panel = container.querySelector<HTMLElement>('.secrets-dialog')!;
+      const masked = input(panel, 'secret-value');
+      const radio = input(panel, mode === 'global' ? 'secret-scope-global' : 'secret-scope-project');
+      const close = buttonByAria(panel, 'Close secret editor');
+      const stops = [
+        close, input(panel, 'secret-name'), ...(mode === 'rotate' ? [] : [radio]), masked,
+        buttonByAria(panel, 'Show value'), buttonByText(panel, 'Cancel'), panel.querySelector('.secrets-save')!,
+      ];
+      close.focus();
+      for (const shiftKey of [false, true]) {
+        for (let i = 1; i <= stops.length; i++) {
+          expect(press('Tab', { shiftKey }).defaultPrevented).toBe(true);
+          expect(document.activeElement).toBe(stops[(shiftKey ? stops.length - i : i) % stops.length]);
+        }
+      }
+      expect(masked.value).toBe('');
+      expect(radio.checked).toBe(true);
+    });
+
+    it('ignores modified, composing, consumed or repeated dismissal keys', async () => {
+      await renderPanel();
+      await act(async () => buttonByText(container, 'Add secret').click());
+      const field = input(container, 'secret-value');
+      field.focus();
+      for (const init of [{ isComposing: true }, { keyCode: 229 }, { ctrlKey: true }, { altKey: true }, { metaKey: true }]) {
+        expect(press('Tab', init).defaultPrevented).toBe(false);
+        expect(press('Escape', init).defaultPrevented).toBe(false);
+      }
+      expect(press('Escape', { shiftKey: true }).defaultPrevented).toBe(false);
+      press('Escape', { repeat: true });
+      const consumed = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+      consumed.preventDefault();
+      act(() => { field.dispatchEvent(consumed); });
+      expect(document.activeElement).toBe(field);
+      expect(field.value).toBe('');
+      expect(press('Escape').defaultPrevented).toBe(true);
+      expect(field.isConnected).toBe(false);
+    });
+
+    it('keeps native WebKit Option+Tab re-entry inside the active Settings editor only', async () => {
+      const agent = vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Macintosh AppleWebKit/605');
+      container.className = 'app-window-frame';
+      await renderPanel();
+      const trigger = buttonByText(container, 'Add secret');
+      await act(async () => trigger.click());
+      const panel = container.querySelector<HTMLElement>('.secrets-dialog')!;
+      const close = buttonByAria(panel, 'Close secret editor');
+      const save = panel.querySelector<HTMLButtonElement>('.secrets-save')!;
+      const masked = input(panel, 'secret-value');
+      save.focus();
+      expect(press('Tab', { altKey: true }).defaultPrevented).toBe(false);
+      save.blur();
+      window.dispatchEvent(new Event('blur'));
+      expect(document.activeElement).toBe(document.body);
+      expect(press('Tab', { altKey: true }).defaultPrevented).toBe(false);
+      trigger.focus();
+      expect(document.activeElement).toBe(close);
+      expect(press('Tab', { altKey: true, shiftKey: true }).defaultPrevented).toBe(false);
+      trigger.focus();
+      expect(document.activeElement).toBe(save);
+      for (const event of [new Event('blur'), new Event('pointerdown'), new KeyboardEvent('keyup', { key: 'Tab' })]) {
+        masked.focus();
+        press('Tab', { altKey: true });
+        window.dispatchEvent(event);
+        trigger.focus();
+        expect(document.activeElement).toBe(trigger);
+      }
+      masked.focus();
+      press('Tab', { altKey: true });
+      close.focus();
+      trigger.focus();
+      expect(document.activeElement).toBe(trigger);
+      masked.focus();
+      press('Tab', { altKey: true });
+      act(() => openEditContextMenu(masked, { x: 2, y: 2 }));
+      trigger.focus();
+      expect(document.activeElement).toBe(trigger);
+      act(() => hideContextMenu());
+      const newer = document.createElement('div');
+      newer.setAttribute('role', 'dialog');
+      newer.tabIndex = -1;
+      container.append(newer);
+      masked.focus();
+      press('Tab', { altKey: true });
+      newer.focus();
+      expect(document.activeElement).toBe(newer);
+      newer.remove();
+      masked.focus();
+      press('Tab', { altKey: true }).preventDefault();
+      trigger.focus();
+      expect(document.activeElement).toBe(trigger);
+      agent.mockReturnValue('Windows NT AppleWebKit/537.36 Chrome/131');
+      masked.focus();
+      expect(press('Tab', { altKey: true }).defaultPrevented).toBe(false);
+      trigger.focus();
+      expect(document.activeElement).toBe(trigger);
+      expect(masked.value).toBe('');
+    });
+
+    it.each(['Escape', 'Tab'])('lets the Edit menu handle %s before the masked editor', async key => {
+      await renderPanel();
+      await act(async () => buttonByText(container, 'Add secret').click());
+      const hostNode = document.createElement('div');
+      document.body.append(hostNode);
+      const host = createRoot(hostNode);
+      try {
+        await act(async () => host.render(createElement(ContextMenuHost)));
+        const field = input(container, 'secret-value');
+        field.focus();
+        press('F10', { shiftKey: true });
+        expect(getContextMenuRequest()?.anchor).toBe(field);
+        press(key);
+        await flush();
+        expect(getContextMenuRequest()).toBeNull();
+        expect(document.activeElement).toBe(field);
+        expect(field.value).toBe('');
+      } finally {
+        act(() => host.unmount());
+        hostNode.remove();
+      }
+    });
+
+    it.each([true, false])('retires an unmounted field menu only for its own field (%s)', async own => {
+      await renderPanel();
+      await act(async () => buttonByText(container, 'Add secret').click());
+      const field = own ? input(container, 'secret-value') : document.createElement('input');
+      if (!own) document.body.append(field);
+      try {
+        act(() => openEditContextMenu(field, { x: 8, y: 8 }));
+        const request = getContextMenuRequest();
+        expect(request?.anchor).toBe(field);
+        act(() => root.render(null));
+        expect(getContextMenuRequest()).toBe(own ? null : request);
+      } finally {
+        if (!own) field.remove();
+      }
+    });
+  });
 
   it('lists Global and Project sections with masked values, badges, Updated labels and actions', async () => {
     // Shared global name to prove the "Overrides global" badge.

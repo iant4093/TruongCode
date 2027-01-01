@@ -201,6 +201,16 @@ pub trait MessageStore: Send + Sync {
         Ok(None)
     }
 
+    /// Optionally isolate a resume turn before its first input. This does not
+    /// claim a notice or authorize a provider call. A durable view can bind
+    /// each subsequently saved steer or job notice in its write transaction.
+    fn bind_background_turn(
+        &self,
+        _session_id: Uuid,
+    ) -> Result<Option<std::sync::Arc<dyn MessageStore>>, AgentError> {
+        Ok(None)
+    }
+
     /// Revalidate this turn before a new request or tool action. Unbound
     /// stores retain their existing behavior. A successful check does not
     /// replace validation in the transaction that persists a reply.

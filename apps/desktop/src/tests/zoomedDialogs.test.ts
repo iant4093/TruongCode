@@ -51,6 +51,19 @@ function panelRules(source: string) {
 }
 
 const rules = panelRules(css);
+it('keeps Settings storage details in the scrollable form above the action row', () => {
+  expect(rules.get('.confirm-dialog.commands-dialog')?.join('\n')).toMatch(/overflow-y:\s*auto/);
+  const actions = /\.secrets-dialog \.commands-dialog-actions\s*\{([^}]*)\}/.exec(css)?.[1];
+  expect(actions).toMatch(/position:\s*static/);
+  const buttons = /\.secrets-dialog \.commands-dialog-actions button\s*\{([^}]*)\}/.exec(css)?.[1];
+  expect(buttons).toMatch(/scroll-margin-block:\s*6rem 20px/);
+  const captions = /\.secrets-dialog \.secrets-caption-field\s*\{([^}]*)\}/.exec(css)?.[1];
+  expect(captions).toMatch(/grid-template-columns:\s*max-content minmax\(0, 1fr\)/);
+  const range = /@media \(min-width: (\d+)px\) and \(max-height: (\d+)px\)\s*\{\s*\.confirm-dialog\.commands-dialog\.secrets-dialog/.exec(css);
+  expect(Number(range?.[1])).toBeLessThanOrEqual(740);
+  expect(Number(range?.[2])).toBeGreaterThanOrEqual(620);
+});
+
 it('keeps the masked request scrollable and makes room for the warning below its actions', () => {
   const panel = rules.get('.secret-prompt-dialog')?.join('\n');
   expect(panel).toMatch(/overflow-y:\s*auto/);

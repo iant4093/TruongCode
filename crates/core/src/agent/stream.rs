@@ -384,7 +384,9 @@ impl Drop for InputProgress<'_> {
 /// function returns [`StreamStop::Cancelled`] promptly and drops the stream
 /// (which cancels the in-flight provider request). A stream that ends without
 /// a `Done` chunk is a truncated response and becomes a
-/// [`ProviderError::Stream`] failure.
+/// [`ProviderError::Stream`] failure. A revoked prompt returns a local error
+/// before publishing the next delta. It must never look like a transport
+/// interruption eligible for a retry or a partial history write.
 pub(crate) async fn consume_provider_stream(
     stream: &mut ProviderStream,
     cancel: &CancellationToken,
@@ -392,7 +394,8 @@ pub(crate) async fn consume_provider_stream(
     session_id: Uuid,
     message_id: Uuid,
     events: &EventBus,
-) -> StreamStop {
+    check: impl Fn() -> Result<(), super::AgentError>,
+) -> Result<StreamStop, super::AgentError> {
     let mut progress = InputProgress {
         events,
         session_id,
@@ -403,44 +406,62 @@ pub(crate) async fn consume_provider_stream(
     };
     let timer = tokio::time::sleep(Duration::ZERO);
     tokio::pin!(timer);
-    loop {
-        tokio::select! {
+    let stop = loop {
+        let item = tokio::select! {
             biased;
-            _ = cancel.cancelled() => return StreamStop::Cancelled,
-            _ = &mut timer, if progress.deadline.is_some()=> progress.report(accumulator),
-            item = stream.next() => match item {
-                Some(Ok(StreamChunk::Done { stop_reason })) => {
-                    // A compatible provider may forward the raw terminal marker.
-                    if stop_reason.trim().eq_ignore_ascii_case("schema_enforcement_failed") {
-                        return StreamStop::Failed(ProviderError::SchemaEnforcementFailed);
-                    }
-                    return StreamStop::Done(super::continuation::Finish::classify(&stop_reason));
+            _ = cancel.cancelled() => break StreamStop::Cancelled,
+            _ = &mut timer, if progress.deadline.is_some() => {
+                check()?;
+                progress.report(accumulator);
+                continue;
+            }
+            item = stream.next() => item,
+        };
+        // A peer can replace the prompt while this poll is pending, even
+        // after an earlier chunk was displayed. Check after waking and
+        // before the accumulator can expose text or start tool progress.
+        check()?;
+        match item {
+            Some(Ok(StreamChunk::Done { stop_reason })) => {
+                // A compatible provider may forward the raw terminal marker.
+                if stop_reason
+                    .trim()
+                    .eq_ignore_ascii_case("schema_enforcement_failed")
+                {
+                    break StreamStop::Failed(ProviderError::SchemaEnforcementFailed);
                 }
-                Some(Ok(chunk)) => {
-                    let changed=matches!(chunk, StreamChunk::ToolCallStart{..}|StreamChunk::ToolCallArgsDelta{..}|StreamChunk::ToolCallDiscarded{..});
-                    let speaking=matches!(&chunk,StreamChunk::TextDelta(s)|StreamChunk::ReasoningDelta(s) if !s.is_empty());
-                    if let Err(error) = accumulator.apply(chunk, session_id, message_id, events) {
-                        return StreamStop::Failed(error);
-                    }
-                    if changed || speaking {
-                        let previous=progress.deadline;
-                        progress.changed(!speaking && accumulator.has_tool_calls());
-                        if previous.is_none(){
-                            if let Some(deadline)=progress.deadline {
-                                timer.as_mut().reset(deadline);
-                            }
+                break StreamStop::Done(super::continuation::Finish::classify(&stop_reason));
+            }
+            Some(Ok(chunk)) => {
+                let changed = matches!(
+                    chunk,
+                    StreamChunk::ToolCallStart { .. }
+                        | StreamChunk::ToolCallArgsDelta { .. }
+                        | StreamChunk::ToolCallDiscarded { .. }
+                );
+                let speaking = matches!(&chunk,StreamChunk::TextDelta(s)|StreamChunk::ReasoningDelta(s) if !s.is_empty());
+                if let Err(error) = accumulator.apply(chunk, session_id, message_id, events) {
+                    break StreamStop::Failed(error);
+                }
+                if changed || speaking {
+                    let previous = progress.deadline;
+                    progress.changed(!speaking && accumulator.has_tool_calls());
+                    if previous.is_none() {
+                        if let Some(deadline) = progress.deadline {
+                            timer.as_mut().reset(deadline);
                         }
                     }
                 }
-                Some(Err(error)) => return StreamStop::Failed(error),
-                None => {
-                    return StreamStop::Failed(ProviderError::Stream {
-                        message: "provider stream ended before a Done chunk".to_owned(),
-                    });
-                }
+            }
+            Some(Err(error)) => break StreamStop::Failed(error),
+            None => {
+                break StreamStop::Failed(ProviderError::Stream {
+                    message: "provider stream ended before a Done chunk".to_owned(),
+                });
             }
         }
-    }
+    };
+    Ok(stop)
 }
 
 #[cfg(test)]
@@ -580,6 +601,97 @@ mod tests {
         assert_eq!(step.pending.len(), 1);
     }
 
+    #[tokio::test]
+    async fn revoked_stream_never_applies_late_content_or_misreports_a_transport_error() {
+        use std::cell::Cell;
+        for late in [
+            Some(Ok(StreamChunk::TextDelta("withheld".into()))),
+            Some(Ok(StreamChunk::ReasoningDelta("withheld".into()))),
+            Some(Ok(StreamChunk::ToolCallStart {
+                call_id: "late".into(),
+                name: "write".into(),
+            })),
+            Some(Ok(StreamChunk::Done {
+                stop_reason: "stop".into(),
+            })),
+            Some(Err(ProviderError::Stream {
+                message: "transport fault".into(),
+            })),
+            None,
+        ] {
+            let events = EventBus::new(8);
+            let mut rx = events.subscribe();
+            let mut step = StepAccumulator::new();
+            let checks = Cell::new(0);
+            let items = std::iter::once(Ok(StreamChunk::TextDelta("earlier".into()))).chain(late);
+            let mut stream: ProviderStream = Box::pin(futures::stream::iter(items));
+            let stop = consume_provider_stream(
+                &mut stream,
+                &CancellationToken::new(),
+                &mut step,
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                &events,
+                || {
+                    let prior = checks.replace(checks.get() + 1);
+                    if prior == 0 {
+                        Ok(())
+                    } else {
+                        Err(super::super::AgentError::Storage("revoked".into()))
+                    }
+                },
+            )
+            .await;
+            assert!(
+                matches!(stop,Err(super::super::AgentError::Storage(reason)) if reason=="revoked")
+            );
+            assert_eq!(checks.get(), 2);
+            assert_eq!(step.parts, [MessagePart::text("earlier")]);
+            assert!(step.pending.is_empty());
+            assert!(
+                matches!(rx.try_recv().unwrap(),AgentEvent::TextDelta{delta,..} if delta=="earlier")
+            );
+            assert!(rx.is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn revoked_pending_input_does_not_start_a_late_progress_indicator() {
+        let events = EventBus::new(8);
+        let rx = events.subscribe();
+        let mut step = StepAccumulator::new();
+        let first = Ok(StreamChunk::ToolCallStart {
+            call_id: "once".into(),
+            name: "read".into(),
+        });
+        let mut stream: ProviderStream =
+            Box::pin(futures::stream::iter([first]).chain(futures::stream::pending()));
+        let seen = std::cell::Cell::new(false);
+        let stop = tokio::time::timeout(
+            Duration::from_secs(2),
+            consume_provider_stream(
+                &mut stream,
+                &CancellationToken::new(),
+                &mut step,
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                &events,
+                || {
+                    if seen.replace(true) {
+                        Err(super::super::AgentError::Storage("rewound".into()))
+                    } else {
+                        Ok(())
+                    }
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(stop,Err(super::super::AgentError::Storage(reason)) if reason=="rewound"));
+        assert_eq!(step.pending.len(), 1);
+        assert!(rx.is_empty());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn tool_input_progress_counts_only_live_utf8_bytes_and_coalesces_then_clears() {
         use tokio::time::advance;
@@ -598,8 +710,10 @@ mod tests {
                 session_id,
                 message_id,
                 &events,
+                || Ok(()),
             )
-            .await;
+            .await
+            .unwrap();
             (stop, step)
         });
         let start = |id: &str| StreamChunk::ToolCallStart {
@@ -676,8 +790,10 @@ mod tests {
                     Uuid::new_v4(),
                     Uuid::new_v4(),
                     &events,
+                    || Ok(()),
                 )
                 .await
+                .unwrap()
             });
             let emit = |chunk| send.unbounded_send(Ok(chunk)).unwrap();
             emit(StreamChunk::ToolCallStart {

@@ -34,12 +34,14 @@ import { pointFromElement } from '../lib/fieldEdit';
 import type { InboxGroupKey } from '../lib/sidebarCollapse';
 import { SESSION_MENU_ID } from './SessionMenu';
 
-export interface InboxArchive {
+export interface InboxDestination {
   sessionId: string;
   workspace: string;
   createdAt: number;
   current: () => boolean;
 }
+
+export type InboxArchive = InboxDestination;
 
 export interface InboxListProps {
   model: InboxModel;
@@ -60,6 +62,7 @@ export interface InboxListProps {
   overviewTruncated: boolean;
   onSelectSession: (sessionId: string) => void;
   onOpenInboxArchive?: (archive: InboxArchive) => void;
+  onOpenInboxProject?: (target: InboxDestination) => void;
   onOpenNewThreadDraft: () => void;
   onDismissRow?: DismissRow;
   onOpenSessionMenu: (sessionId: string, anchor: HTMLElement, point?: ContextMenuPoint) => void;
@@ -96,6 +99,7 @@ export function InboxList({
   overviewTruncated,
   onSelectSession,
   onOpenInboxArchive,
+  onOpenInboxProject,
   onOpenNewThreadDraft,
   onDismissRow,
   onOpenSessionMenu,
@@ -177,7 +181,9 @@ export function InboxList({
   const isCollapsed = (id: InboxGroupKey) => collapsedGroups.includes(id);
 
   function select(id: string, row: InboxSessionRow | InboxDraftRow, button: HTMLButtonElement) {
-    if (!row.archived || !onOpenInboxArchive) {
+    const open = row.archived ? onOpenInboxArchive
+      : row.workspacePath !== model.workspacePath ? onOpenInboxProject : undefined;
+    if (!open) {
       onSelectSession(id);
       return;
     }
@@ -186,8 +192,9 @@ export function InboxList({
     // The wrapper key includes identity and archive status. Removing or
     // replacing the row while reviewing it invalidates the original press.
     const current = () => button.isConnected && !button.closest('[hidden],[inert],[aria-hidden="true"]') &&
-      button.dataset.sessionId === id && button.dataset.projectPath === workspace && button.dataset.archived === 'true';
-    if (current()) onOpenInboxArchive({ sessionId: id, workspace, createdAt: session.created_at, current });
+      button.dataset.sessionId === id && button.dataset.projectPath === workspace &&
+      (button.dataset.archived === 'true') === row.archived;
+    if (current()) open({ sessionId: id, workspace, createdAt: session.created_at, current });
   }
 
   function renderSessionRow(row: InboxSessionRow, section: 'needs' | 'working' | 'pinned' | 'recent' | 'archived') {

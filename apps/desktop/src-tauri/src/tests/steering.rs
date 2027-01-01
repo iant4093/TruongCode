@@ -376,3 +376,52 @@ async fn steering_withdrawal_only_claims_the_exact_visible_pending_receipt_and_k
     host.shutdown().await;
     provider.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rewinding_an_injected_steer_stops_the_delayed_reply_even_after_restoring_the_row() {
+    for restore in [false, true] {
+        let (first, go) = ScriptedTurn::gated(text_turn("first answer"));
+        let (second, finish) = ScriptedTurn::gated(text_turn("reply to removed input"));
+        let provider = MockProvider::start(vec![first, second]).await;
+        let fixture = WorkspaceFixture::new(&provider.base_url);
+        let (host, _) = start_runtime(&fixture).await;
+        let owner = host.new_session().await.unwrap().session.id;
+        let db = opencode_storage::repository::SqliteRepository::open(import_file_path(&fixture))
+            .unwrap();
+        host.send_prompt("first question").await.unwrap();
+        wait_for_turn_requests(&provider, 1, EVENT_TIMEOUT).await;
+        let earlier = host
+            .steer_prompt("also check the first result")
+            .await
+            .unwrap();
+        let last = host
+            .steer_prompt("this second request changes the answer")
+            .await
+            .unwrap();
+        go.send(()).unwrap();
+        wait_for_turn_requests(&provider, 2, EVENT_TIMEOUT).await;
+        assert!(non_title_requests(&provider)[1].contains("this second request"));
+        let other = host.new_session().await.unwrap().session.id;
+        assert_ne!(owner, other);
+        let before = db.load_messages(owner).unwrap();
+        assert_eq!(before.last().unwrap().id, last.message_id);
+        let plan = db.plan_rewind_to_message(owner, last.message_id).unwrap();
+        db.apply_rewind(&plan).unwrap();
+        if restore {
+            db.append_message(before.last().unwrap()).unwrap();
+        }
+        let retained = db.load_messages(owner).unwrap();
+        assert!(retained.iter().any(|m| m.id == earlier.message_id));
+        assert_eq!(retained.iter().any(|m| m.id == last.message_id), restore);
+        finish.send(()).unwrap();
+        let state = wait_until_idle(&host, EVENT_TIMEOUT).await;
+        assert_eq!(state.session.unwrap().id, other);
+        assert!(state.messages.is_empty());
+        assert_eq!(db.load_messages(owner).unwrap(), retained);
+        let back = host.load_session(&owner.to_string()).await.unwrap();
+        assert_eq!(back.messages.len(), retained.len());
+        assert_eq!(non_title_requests(&provider).len(), 2);
+        host.shutdown().await;
+        provider.shutdown().await;
+    }
+}

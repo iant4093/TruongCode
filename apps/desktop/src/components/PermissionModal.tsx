@@ -41,6 +41,12 @@ function choiceClass(tone: PermissionTone): string {
   }
 }
 
+function actionKey(event: React.KeyboardEvent<HTMLButtonElement>) {
+  guardStopKey(event);
+  if ((event.key === 'Enter' || event.key === ' ') &&
+      (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)) event.preventDefault();
+}
+
 function reviewKey(event: React.KeyboardEvent<HTMLElement>) {
   if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey ||
       event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
@@ -87,6 +93,7 @@ export function PermissionModal({
   reviewedDecline?: {
     check: () => Promise<boolean>;
     deny: () => Promise<{ ok: boolean; message?: string }>;
+    denyStepReads: () => Promise<{ ok: boolean; message?: string }>;
   };
   /** T60: effective access mode of the request's root chat, shown for context. */
   accessMode?: AccessMode;
@@ -114,7 +121,8 @@ export function PermissionModal({
   const stopTrigger = useRef<HTMLButtonElement>(null);
   const stopFailed = useRef(false);
   const [awaiting, setAwaiting] = useState(false);
-  const [chosen, setChosen] = useState<PermissionDecision | 'accept-all' | null>(null);
+  const stepFailed = useRef(false);
+  const [chosen, setChosen] = useState<PermissionDecision | 'accept-all' | 'step-reads' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const token = useFeedbackToken(request, feedback);
   const batch = useFeedbackToken(request, reviewedDecline);
@@ -282,13 +290,17 @@ export function PermissionModal({
     if (editing !== token) composing.current = false;
   }, [editing, token]);
 
-  async function decide(decision: PermissionDecision | 'accept-all', note?: string) {
+  async function decide(decision: PermissionDecision | 'accept-all' | 'step-reads', note?: string) {
     // Both keyboard and pointer events can arrive before React re-renders.
     if (previewing || returnKey.current || expanded || resizing.current || opening.current || claimed.current || submitting || awaiting ||
         (note === undefined ? !!editing : (!editing || editing !== token || !feedback ||
           composing.current || document.hidden || decision !== 'deny')) ||
-        (approvalDisabled && decision !== 'deny') ||
+        (approvalDisabled && decision !== 'deny' && decision !== 'step-reads') ||
         (decision === 'accept-all' && !onAcceptAllInChat)) return;
+    const batchDeny = (decision === 'deny' || decision === 'step-reads') && note === undefined &&
+      reviewedDeny && !document.hidden && panelRef.current?.isConnected &&
+      !panelRef.current.closest('[inert], [hidden], [aria-hidden="true"]');
+    if (decision === 'step-reads' && (!batchDeny || composing.current)) return;
     claimed.current = true;
     setSubmitting(true);
     setChosen(decision);
@@ -296,11 +308,10 @@ export function PermissionModal({
     try {
       // A rejected or uncertain write never retries itself. Require a
       // separate user choice and drop this review's expanded scope.
-      const batchDeny = decision === 'deny' && note === undefined && reviewedDeny && !document.hidden &&
-        panelRef.current?.isConnected && !panelRef.current.closest('[inert], [hidden], [aria-hidden="true"]');
       if (batchDeny) setUsedBatch(batch);
       const result = note !== undefined ? await feedback?.deny(note)
         : decision === 'accept-all' ? await onAcceptAllInChat?.()
+        : decision === 'step-reads' ? await reviewedDecline?.denyStepReads()
         : batchDeny && reviewedDeny ? await reviewedDeny() : await onDecide(decision);
       if (destroyed.current) return;
       if (result?.ok) {
@@ -313,6 +324,7 @@ export function PermissionModal({
       if (destroyed.current) return;
       setError('Unexpected error while sending the decision.');
     }
+    stepFailed.current = decision === 'step-reads';
     claimed.current = false;
     setSubmitting(false);
     setChosen(null);
@@ -459,7 +471,10 @@ export function PermissionModal({
 
   useEffect(() => {
     if (error !== null && !editing) {
-      if (stopFailed.current) {
+      if (stepFailed.current) {
+        stepFailed.current = false;
+        panelRef.current?.querySelector<HTMLButtonElement>('[data-decision="deny"]')?.focus();
+      } else if (stopFailed.current) {
         stopFailed.current = false;
         (stopTrigger.current ?? panelRef.current)?.focus();
       } else {
@@ -671,7 +686,7 @@ export function PermissionModal({
               </Fragment>
             );
           })}
-          {((!expanded && token) || onStop) && <div className="permission-actions">
+          {((!expanded && (token || reviewedDeny || chosen === 'step-reads')) || onStop) && <div className="permission-actions">
             {!expanded && token && (
               <button ref={noteTrigger} type="button" className="button button-quiet permission-note-trigger"
                 disabled={submitting || awaiting}
@@ -684,17 +699,27 @@ export function PermissionModal({
                 <MessageSquare size={14} aria-hidden /> Deny with note
               </button>
             )}
+            {!expanded && (reviewedDeny || chosen === 'step-reads') && (
+              <button type="button" className="button button-quiet button-danger-quiet permission-step-reads"
+                disabled={submitting || awaiting}
+                title="Deny this request and queued file reads and searches in the same step. Later requests still ask."
+                onKeyDown={actionKey}
+                onClick={event => {
+                  if (event.detail < 2 && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+                      event.currentTarget.isConnected && !event.currentTarget.closest('[hidden], [inert], [aria-hidden="true"]')) {
+                    void decide('step-reads');
+                  }
+                }}>
+                Deny reads in this step
+              </button>
+            )}
             {onStop && (
               <button type="button" ref={stopTrigger}
                 className="button button-quiet button-danger-quiet permission-stop"
                 disabled={submitting || awaiting}
                 aria-label="Stop the requesting turn" aria-keyshortcuts="Control+G"
                 title="Stop the requesting turn without answering this request"
-                onKeyDown={event => {
-                  guardStopKey(event);
-                  if ((event.key === 'Enter' || event.key === ' ') &&
-                      (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)) event.preventDefault();
-                }}
+                onKeyDown={actionKey}
                 onClick={event => {
                   if (event.detail < 2 && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) void stop();
                 }}>

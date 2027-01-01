@@ -3,6 +3,8 @@
 //! destinations and the tool can authorize all paths before reading files.
 use super::{join_text_lines, malformed, split_text_lines, Body, FileAction, FilePatch, TextLine};
 use opencode_core::ToolError;
+use std::borrow::Cow;
+use unicode_normalization::UnicodeNormalization;
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct Chunk {
@@ -136,8 +138,27 @@ pub(super) fn parse(patch: &str) -> Result<Vec<FilePatch>, ToolError> {
     Err(malformed("missing End Patch".into()))
 }
 
-fn identity(text: &str) -> &str {
-    text
+fn normalized(text: &str) -> Cow<'_, str> {
+    let text = text.trim();
+    if text.is_ascii() {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.nfc().map(crate::edit::fold_punctuation).collect())
+    }
+}
+
+// Match whole lines. The prefix table lets a repeated or overlapping
+// context reuse earlier comparisons without normalizing each window.
+fn advance(pattern: &[Cow<'_, str>], prefix: &[usize], mut count: usize, line: &str) -> usize {
+    loop {
+        if pattern[count] == line {
+            return count + 1;
+        }
+        if count == 0 {
+            return 0;
+        }
+        count = prefix[count - 1];
+    }
 }
 
 fn locate(
@@ -155,30 +176,64 @@ fn locate(
     } else {
         cursor
     };
-    // Prefer exact text. Only fall back to whitespace-tolerant matching if
-    // no exact match exists. Never guess between indistinguishable edits.
-    for normalize in [identity as fn(&str) -> &str, str::trim_end, str::trim] {
-        let mut matches = source[start..]
-            .windows(old.len())
-            .enumerate()
-            .filter(|(_, window)| {
-                window
-                    .iter()
-                    .zip(old)
-                    .all(|(line, want)| normalize(&line.text) == normalize(want))
-            });
-        if let Some((index, _)) = matches.next() {
-            if matches.next().is_some() {
-                return Err(ToolError::InvalidInput(format!(
-                    "ambiguous context in {path}; include more surrounding lines or an @@ anchor"
-                )));
+    // Weaker tiers cannot make a stronger match ambiguous. Use the
+    // normalized view only to find offsets, never for writing context.
+    let tiers: [fn(&str) -> Cow<'_, str>; 4] = [
+        |s| Cow::Borrowed(s),
+        |s| Cow::Borrowed(s.trim_end()),
+        |s| Cow::Borrowed(s.trim()),
+        normalized,
+    ];
+    for view in tiers {
+        let pattern: Vec<_> = old.iter().map(|s| view(s)).collect();
+        let mut prefix = vec![0; pattern.len()];
+        for i in 1..pattern.len() {
+            prefix[i] = advance(&pattern, &prefix, prefix[i - 1], &pattern[i]);
+        }
+        let mut count = 0;
+        let mut found = None;
+        for (i, line) in source[start..].iter().enumerate() {
+            count = advance(&pattern, &prefix, count, &view(&line.text));
+            if count == pattern.len() {
+                if found.is_some() {
+                    return Err(ToolError::InvalidInput(format!(
+                        "ambiguous context in {path}; include more surrounding lines or an @@ anchor"
+                    )));
+                }
+                found = Some(start + i + 1 - count);
+                count = prefix[count - 1];
             }
-            return Ok(start + index);
+        }
+        if let Some(index) = found {
+            return Ok(index);
         }
     }
     Err(ToolError::InvalidInput(format!(
         "context not found in {path}; re-read the file and retry"
     )))
+}
+
+// Context patches use normalized line text. Pick a separator next to
+// the insertion, skipping a possible unterminated last line. Each
+// replacement still takes its own endings from the matched source run.
+fn nearby_ending(source: &[TextLine], start: usize) -> &'static str {
+    let (left, right) = source.split_at(start);
+    match left
+        .iter()
+        .rev()
+        .chain(right)
+        .find(|line| !line.ending.is_empty())
+    {
+        Some(line) if line.ending == "\r\n" => "\r\n",
+        _ => "\n",
+    }
+}
+
+fn copy_lines(out: &mut String, lines: &[TextLine]) {
+    for line in lines {
+        out.push_str(&line.text);
+        out.push_str(&line.ending);
+    }
 }
 
 pub(super) fn apply(path: &str, original: &str, chunks: &[Chunk]) -> Result<String, ToolError> {
@@ -189,12 +244,8 @@ pub(super) fn apply(path: &str, original: &str, chunks: &[Chunk]) -> Result<Stri
         .strip_prefix('\u{feff}')
         .map_or(("", original), |text| ("\u{feff}", text));
     let source = split_text_lines(text);
-    let newline = source.first().map_or(
-        "\n",
-        |line| if line.ending == "\r\n" { "\r\n" } else { "\n" },
-    );
     let mut cursor = 0;
-    let mut result = Vec::new();
+    let mut result = String::with_capacity(original.len());
     for chunk in chunks {
         let mut after = cursor;
         for anchor in &chunk.anchors {
@@ -207,34 +258,47 @@ pub(super) fn apply(path: &str, original: &str, chunks: &[Chunk]) -> Result<Stri
             .map(|(_, line)| line.as_str())
             .collect();
         let start = locate(path, &source, after, &old, chunk.eof)?;
-        result.extend_from_slice(&source[cursor..start]);
+        copy_lines(&mut result, &source[cursor..start]);
         cursor = start;
-        for (kind, line) in &chunk.lines {
-            match kind {
-                '+' => {
-                    if let Some(prev) = result.last_mut() {
-                        if prev.ending.is_empty() {
-                            prev.ending = newline.into();
-                        }
-                    }
-                    result.push(TextLine {
-                        text: line.clone(),
-                        ending: newline.into(),
-                    });
-                }
-                ' ' => {
-                    result.push(source[cursor].clone());
-                    cursor += 1;
-                }
-                _ => cursor += 1,
+        // Never align across a context line. It is a byte-for-byte copy
+        // even when the patch matched with trimmed whitespace.
+        for run in chunk
+            .lines
+            .chunk_by(|(a, _), (b, _)| (*a == ' ') == (*b == ' '))
+        {
+            if run[0].0 == ' ' {
+                let end = cursor + run.len();
+                copy_lines(&mut result, &source[cursor..end]);
+                cursor = end;
+                continue;
             }
+            let begin = cursor;
+            let mut added = String::new();
+            for (kind, line) in run {
+                if *kind == '-' {
+                    cursor += 1;
+                } else {
+                    added.push_str(line);
+                    added.push('\n');
+                }
+            }
+            if added.is_empty() {
+                continue;
+            }
+            let fallback = nearby_ending(&source, begin);
+            if !result.is_empty() && !result.ends_with('\n') {
+                result.push_str(fallback);
+            }
+            let removed = join_text_lines(&source[begin..cursor]);
+            crate::edit::lines::append(&mut result, &removed, &added, fallback)?;
         }
     }
-    result.extend_from_slice(&source[cursor..]);
-    if !text.is_empty() && !text.ends_with('\n') {
-        if let Some(last) = result.last_mut() {
-            last.ending.clear();
+    copy_lines(&mut result, &source[cursor..]);
+    if !text.is_empty() && !text.ends_with('\n') && result.ends_with('\n') {
+        result.pop();
+        if result.ends_with('\r') {
+            result.pop();
         }
     }
-    Ok(format!("{bom}{}", join_text_lines(&result)))
+    Ok(format!("{bom}{result}"))
 }

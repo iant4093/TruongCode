@@ -3734,6 +3734,83 @@ async fn apply_patch_rejects_malformed_patches_and_renames() {
 }
 
 #[tokio::test]
+async fn deleting_a_file_records_an_indented_patch_that_can_be_replayed_and_reversed() {
+    for (before, removed, range) in [
+        (
+            "        return value\n    end\n",
+            "-        return value\n-    end\n",
+            "1,2",
+        ),
+        (
+            "\tfirst\r\n\t\té 🛠️ \r\n\t  \r\n",
+            "-\tfirst\r\n-\t\té 🛠️ \r\n-\t  \r\n",
+            "1,3",
+        ),
+        (
+            "\u{feff}  α\n  --- x\r\n  ++",
+            "-\u{feff}  α\n-  --- x\r\n-  ++\n\\ No newline at end of file\n",
+            "1,3",
+        ),
+        (
+            "    \n\n\t",
+            "-    \n-\n-\t\n\\ No newline at end of file\n",
+            "1,3",
+        ),
+        ("    last", "-    last\n\\ No newline at end of file\n", "1"),
+    ] {
+        let h = Harness::new(AgentMode::Build);
+        let path = h.write_fixture("example", before);
+        let tool = ApplyPatchTool::new();
+        let patch = "*** Begin Patch\n*** Delete File: example\n*** End Patch";
+        let result = tool
+            .execute(json!({"patchText":patch}), &h.ctx)
+            .await
+            .unwrap();
+        let recorded = result.diff.unwrap();
+        assert_eq!(
+            recorded,
+            format!("--- a/example\n+++ /dev/null\n@@ -{range} +0,0 @@\n{removed}")
+        );
+        assert!(!result.truncated && !h.exists("example"));
+        assert!(h.tracker.get(&path).is_none());
+        assert_eq!(
+            h.permissions.requests(),
+            [(PermissionAction::Edit, normalize_path(&path))]
+        );
+        assert_eq!(
+            h.snapshots.calls()[0].observed,
+            vec![Some(before.as_bytes().to_vec())]
+        );
+        assert!(h.permissions.previews.lock().unwrap()[0]
+            .as_deref()
+            .unwrap()
+            .contains("Delete example"));
+
+        // Invert the recorded hunk alone. Neither the file nor the snapshot
+        // supplies text to the restoration patch.
+        let mut restore = format!("--- /dev/null\n+++ b/example\n@@ -0,0 +{range} @@\n");
+        for row in recorded.split_inclusive('\n').skip(3) {
+            if let Some(text) = row.strip_prefix('-') {
+                restore.push('+');
+                restore.push_str(text);
+            } else {
+                restore.push_str(row);
+            }
+        }
+        tool.execute(json!({"patch":restore}), &h.ctx)
+            .await
+            .unwrap();
+        assert_eq!(h.read_fixture_bytes("example"), before.as_bytes());
+        let replay = tool
+            .execute(json!({"patch":recorded}), &h.ctx)
+            .await
+            .unwrap();
+        assert!(!h.exists("example"));
+        assert_eq!(replay.diff.as_deref(), Some(recorded.as_str()));
+    }
+}
+
+#[tokio::test]
 async fn apply_patch_handles_empty_file_sections_and_plain_headers() {
     let h = Harness::new(AgentMode::Build);
     let patch = ApplyPatchTool::new();
@@ -5031,6 +5108,201 @@ async fn directory_guidance_discards_the_chain_when_an_alias_changes_during_revi
         outside.path().canonicalize().unwrap()
     );
     assert_eq!(out.content, "1: original\n");
+}
+
+#[tokio::test]
+async fn context_patch_uses_the_matched_line_endings_and_preserves_context_bytes() {
+    for (before, chunk, after) in [
+        (
+            "header\nanchor\r\nold\r\nlast",
+            " anchor\n-old\n+new\n last",
+            "header\nanchor\r\nnew\r\nlast",
+        ),
+        (
+            "header\r\nanchor\nold\nlast",
+            " anchor\n-old\n+new\n last",
+            "header\r\nanchor\nnew\nlast",
+        ),
+        (
+            "header\nanchor\r\nlast",
+            " anchor\n+new\n last",
+            "header\nanchor\r\nnew\r\nlast",
+        ),
+        (
+            "header\nanchor\r\nlast",
+            "+appended",
+            "header\nanchor\r\nlast\r\nappended",
+        ),
+        (
+            "header\nanchor\r\nlast\r\n",
+            "+appended",
+            "header\nanchor\r\nlast\r\nappended\r\n",
+        ),
+        (
+            "head\r\nfirst\r\nuntouched\nnext\r\ntail",
+            "-first\n-untouched\n-next\n+changed\n+untouched\n+other",
+            "head\r\nchanged\r\nuntouched\nother\r\ntail",
+        ),
+        (
+            "head\r\n  anchor \nold\r\nlast\n",
+            " anchor\n-old\n+new\n last",
+            "head\r\n  anchor \nnew\r\nlast\n",
+        ),
+        (
+            "\u{feff}title\nα\r\nold\r\nmiddle\nold\nlast",
+            " α\n-old\n+first\n@@ middle\n-old\n+second",
+            "\u{feff}title\nα\r\nfirst\r\nmiddle\nsecond\nlast",
+        ),
+        (
+            "top\none\r\ntwo\nlast",
+            "-one\n-two\n+added\n+one\n+two",
+            "top\nadded\none\r\ntwo\nlast",
+        ),
+        (
+            "first\r\nold",
+            "-old\n+first line\n+last line\n*** End of File",
+            "first\r\nfirst line\r\nlast line",
+        ),
+        ("old", "-old\n+new", "new"),
+        ("head\r\nlast", "-last", "head"),
+        ("single\n", "-single\n+updated\n+", "updated\n\n"),
+    ] {
+        let h = Harness::new(AgentMode::Build);
+        let path = h.write_fixture("example", before);
+        let patch =
+            format!("*** Begin Patch\n*** Update File: example\n@@\n{chunk}\n*** End Patch");
+        let output = ApplyPatchTool::new()
+            .execute(json!({"patchText":patch}), &h.ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            h.read_fixture("example"),
+            after,
+            "{before:?} with {chunk:?}"
+        );
+        assert_eq!(
+            h.tracker.get(&path).unwrap().hash,
+            hash_of(after.as_bytes())
+        );
+        assert_eq!(
+            h.snapshots.calls()[0].observed,
+            vec![Some(before.as_bytes().to_vec())]
+        );
+        assert!(output.diff.unwrap().contains("--- a/example"));
+    }
+}
+
+#[tokio::test]
+async fn context_patch_unicode_uses_the_strongest_unambiguous_tier_and_original_bytes() {
+    for (before, chunk, after) in [
+        (
+            "\u{feff}Cafe\u{301} − 1\r\n\t“Here”\u{202f}  \n‘old’—value\r\nX\u{3000}Y",
+            "@@ Café - 1\n \"Here\"\n-'old'-value\n+‘new’\n X Y",
+            "\u{feff}Cafe\u{301} − 1\r\n\t“Here”\u{202f}  \n‘new’\r\nX\u{3000}Y",
+        ),
+        ("café\nx\n", "-cafe\u{301}\n+new", "new\nx\n"),
+        ("one\u{00a0}two", "-one two\n+one", "one"),
+        ("‘a’\n'a' \n'a'\n", "-'a'\n+new", "‘a’\n'a' \nnew\n"),
+        ("‘a’\n  'a'\n'a' \n", "-'a'\n+new", "‘a’\n  'a'\nnew\n"),
+        ("‘a’\n  'a'\n", "-'a'\n+new", "‘a’\nnew\n"),
+        ("’\n’\n’\nx\n", " '\n '\n-x\n+z", "’\n’\n’\nz\n"),
+        ("é\né", "-e\u{301}\n+z\n*** End of File", "é\nz"),
+    ] {
+        let h = Harness::new(AgentMode::Build);
+        let path = h.write_fixture("example", before);
+        let patch =
+            format!("*** Begin Patch\n*** Update File: example\n@@\n{chunk}\n*** End Patch");
+        ApplyPatchTool::new()
+            .execute(json!({"patchText":patch}), &h.ctx)
+            .await
+            .unwrap();
+        assert_eq!(h.read_fixture("example"), after, "{chunk:?}");
+        assert_eq!(
+            h.tracker.get(&path).unwrap().hash,
+            hash_of(after.as_bytes())
+        );
+        assert_eq!(
+            h.snapshots.calls()[0].observed,
+            vec![Some(before.as_bytes().to_vec())]
+        );
+    }
+}
+
+#[tokio::test]
+async fn context_patch_unicode_never_guesses_or_changes_unified_hunk_matching() {
+    for (before, chunk, message) in [
+        ("’\n‘\n’\n", "-'\n-'\n+z", "ambiguous context"),
+        ("‘a’\n'a' \n'a'  \n", "-'a'\n+z", "ambiguous context"),
+        (
+            "‘Café’\n‘Cafe\u{301}’\nx",
+            "@@ 'Café'\n-x\n+y",
+            "ambiguous context",
+        ),
+        ("value － 1\n", "-value - 1\n+z", "context not found"),
+        ("é\n", "-e\n+z", "context not found"),
+        ("’\n", "@@ -1 +1 @@\n-'\n+z", "does not match"),
+    ] {
+        let h = Harness::new(AgentMode::Build);
+        let path = h.write_fixture("example", before);
+        let patch = if chunk.starts_with("@@ -") {
+            format!("--- a/example\n+++ b/example\n{chunk}\n")
+        } else {
+            format!("*** Begin Patch\n*** Update File: example\n@@\n{chunk}\n*** End Patch")
+        };
+        let error = ApplyPatchTool::new()
+            .execute(json!({"patchText":patch}), &h.ctx)
+            .await
+            .unwrap_err();
+        assert!(expect_invalid_input(error).contains(message), "{chunk:?}");
+        assert_eq!(h.read_fixture("example"), before);
+        assert!(h.snapshots.calls().is_empty());
+        assert!(h.tracker.get(&path).is_none());
+    }
+}
+
+#[tokio::test]
+async fn an_anchor_above_two_identical_mixed_ending_rows_does_not_pick_one() {
+    let h = Harness::new(AgentMode::Build);
+    let before = "\u{feff}title\nα\r\nold\r\nmiddle\nold\nlast";
+    let path = h.write_fixture("example", before);
+    // An @@ anchor narrows the search to the rest of the file. The
+    // later independent @@ anchor cannot resolve the first ambiguity.
+    let patch="*** Begin Patch\n*** Update File: example\n@@\n@@ α\n-old\n+first\n@@ middle\n-old\n+second\n*** End Patch";
+    let error = ApplyPatchTool::new()
+        .execute(json!({"patchText":patch}), &h.ctx)
+        .await
+        .unwrap_err();
+    assert!(expect_invalid_input(error).contains("ambiguous context"));
+    assert_eq!(h.read_fixture("example"), before);
+    assert!(h.snapshots.calls().is_empty());
+    assert!(h.tracker.get(&path).is_none());
+}
+
+#[tokio::test]
+async fn mixed_ending_move_keeps_untouched_lines_and_unified_changes_use_explicit_bytes() {
+    let h = Harness::new(AgentMode::Build);
+    let before = "\u{feff}start\nold\r\nlast";
+    h.write_fixture("source", before);
+    let patch = ApplyPatchTool::new();
+    let moved=patch.execute(json!({"patch":"*** Begin Patch\n*** Update File: source\n*** Move to: nested/moved\n@@\n-old\n+edited\n*** End Patch"}),&h.ctx).await.unwrap();
+    assert_eq!(
+        h.read_fixture("nested/moved"),
+        "\u{feff}start\nedited\r\nlast"
+    );
+    assert!(!h.exists("source"));
+    assert!(moved.diff.unwrap().contains("+edited\r\n"));
+    patch.execute(json!({"patch":"--- a/nested/moved\n+++ b/nested/moved\n@@ -2 +2 @@\n-edited\r\n+edited\n"}), &h.ctx).await.unwrap();
+    assert_eq!(
+        h.read_fixture("nested/moved"),
+        "\u{feff}start\nedited\nlast"
+    );
+    let invalid=patch.execute(json!({"patch":"--- a/nested/moved\n+++ b/nested/moved\n@@ -2 +2 @@\n-edited\r\n+bad\r\n"}), &h.ctx).await.unwrap_err();
+    assert!(expect_invalid_input(invalid).contains("does not match"));
+    assert_eq!(h.snapshots.calls().len(), 2);
+    assert_eq!(
+        h.read_fixture("nested/moved"),
+        "\u{feff}start\nedited\nlast"
+    );
 }
 
 #[tokio::test]

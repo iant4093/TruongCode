@@ -44,8 +44,8 @@ const approval = (id: string, session_id = SESSION_ID) =>
 const tap = async (index = 0) => act(async () => {
   host.onAction.mock.calls[0][0]({ actionId: 'tap', notification: host.notify.mock.calls[index][0] });
 });
-const question = (id: string) => {
-  const payload: PendingQuestion = { id, session_id: SESSION_ID, call_id: 'ask', created_at: NOW, questions: [
+const question = (id: string, session_id = SESSION_ID) => {
+  const payload: PendingQuestion = { id, session_id, call_id: 'ask', created_at: NOW, questions: [
     { question: 'Private choice?', options: [{ label: 'One' }, { label: 'Two' }], custom: true, multiple: false },
   ] };
   host.listeners.get('question-asked')!({ payload });
@@ -330,6 +330,59 @@ it('keeps generic alerts for another running session without issuing a navigatio
   expect(host.onAction).not.toHaveBeenCalled();
 });
 
+function holdAuthorization() {
+  let release!: () => void;
+  host.permission.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve(true); }));
+  return async () => {
+    expect(host.notify).not.toHaveBeenCalled();
+    await act(async () => release());
+  };
+}
+
+it.each(['permission', 'question'])('only reports a still-pending background %s after authorization', async kind => {
+  const release = holdAuthorization();
+  await act(async () => (kind === 'permission' ? approval : question)(MESSAGE_ID, SESSION_ID_2));
+  await release();
+  expect(host.notify).toHaveBeenCalledExactlyOnceWith({
+    title: 'TruongCode',
+    body: kind === 'permission' ? 'Permission required — Read' : 'The agent has a question.',
+  });
+  expect(host.onAction).not.toHaveBeenCalled();
+});
+
+it.each(['permission', 'question', 'worker', 'fallback'])('drops a resolved generic %s before authorization', async kind => {
+  if (kind === 'worker') await reopen([...rows, session({ id: MESSAGE_ID_2, parent_id: SESSION_ID_2 })]);
+  if (kind === 'fallback') vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Linux');
+  const source = kind === 'worker' ? MESSAGE_ID_2 : kind === 'fallback' ? SESSION_ID : SESSION_ID_2;
+  const release = holdAuthorization();
+  await act(async () => (kind === 'question' ? question : approval)(MESSAGE_ID, source));
+  expect(host.sound).toHaveBeenCalledOnce();
+  await act(async () => {
+    if (kind === 'question') {
+      host.listeners.get('question-resolved')!({ payload: { id: MESSAGE_ID, status: 'cancelled' } });
+    } else {
+      emit({ type: 'permission_resolved', request_id: MESSAGE_ID, decision: 'deny' });
+    }
+  });
+  await release();
+  expect(host.notify).not.toHaveBeenCalled();
+  expect(host.onAction).not.toHaveBeenCalled();
+});
+
+it.each(['refocus', 'muted', 'preference', 'unmount'])('checks the background request again after %s', async change => {
+  const release = holdAuthorization();
+  await act(async () => approval(MESSAGE_ID, SESSION_ID_2));
+  if (change === 'refocus') {
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+    act(() => { window.dispatchEvent(new Event('focus')); });
+  } else if (change === 'unmount') await reopen(rows);
+  else if (change === 'preference') savePreferences({ ...currentPreferences()!, notifyPermissions: false });
+  else saveSessionState({ ...emptySessionUiState(), muted: [SESSION_ID_2] });
+  await release();
+  expect(host.notify).not.toHaveBeenCalled();
+  expect(host.onAction).not.toHaveBeenCalled();
+});
+
 it('a resolved approval cannot restore the new queue head', async () => {
   await act(async () => approval(MESSAGE_ID));
   await act(async () => emit({ type: 'permission_resolved', request_id: MESSAGE_ID, decision: 'deny' }));
@@ -350,4 +403,119 @@ it('keeps the exact displayed question and never selects an answer', async () =>
   await act(async () => host.listeners.get('question-resolved')!({ payload: { id: MESSAGE_ID_2, status: 'cancelled' } }));
   await tap(1);
   expect(host.restore).toHaveBeenCalledOnce();
+});
+
+async function attachRunningTabs(sessions = rows) {
+  savePreferences({
+    ...currentPreferences()!,
+    openTabs: [{ id: 'one', sessionId: SESSION_ID }, { id: 'two', sessionId: SESSION_ID_2 }],
+    activeTabId: 'one',
+  });
+  await reopen(sessions);
+}
+
+function finishSecond(reason: 'completed' | 'error' | 'max_steps' | 'cancelled' = 'completed') {
+  emit({ type: 'turn_finished', session_id: SESSION_ID_2, reason, steps: 1 });
+}
+
+it.each(['completed', 'error', 'max_steps'] as const)(
+  'reports a running background tab once after cold attach, even with a stale busy refresh (%s)', async reason => {
+    await attachRunningTabs([rows[0], { ...rows[1], title: 'Second   chat\nsk-abcdefghij' }]);
+    // The first bootstrap still lists both runs, as it can before native cleanup.
+    await act(async () => finishSecond(reason));
+    await act(async () => finishSecond(reason));
+    expect(host.notify).toHaveBeenCalledExactlyOnceWith({
+      title: 'TruongCode',
+      body: (reason === 'completed' ? 'Turn complete' : 'Turn failed') + ' — Second chat [redacted]',
+    });
+    expect(host.onAction).not.toHaveBeenCalled();
+    expect(host.sound).not.toHaveBeenCalled();
+    expect(readSessionState()?.unread).toEqual([SESSION_ID_2]);
+    expect(call('load_session')).toEqual([]);
+  },
+);
+
+it.each(['hidden', 'muted', 'archived', 'disabled', 'replaced tab', 'renamed', 'focused', 'unmounted'])(
+  'checks the original background tab after permission when %s', async change => {
+    await attachRunningTabs();
+    const release = holdAuthorization();
+    await act(async () => finishSecond());
+    if (change === 'disabled') savePreferences({ ...currentPreferences()!, notifyAgent: false });
+    else if (change === 'replaced tab') {
+      const prefs = currentPreferences()!;
+      savePreferences({ ...prefs, openTabs: prefs.openTabs.map(tab =>
+        tab.sessionId === SESSION_ID_2 ? { ...tab, id: 'replacement' } : tab) });
+    } else if (change === 'renamed') {
+      await act(async () => emit({ type: 'session_updated', session_id: SESSION_ID_2, title: 'Revised', updated_at: NOW + 100 }));
+    } else if (change === 'unmounted') await reopen(rows);
+    else if (change === 'focused') {
+      vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+      act(() => { window.dispatchEvent(new Event('focus')); });
+    } else saveSessionState({ ...readSessionState()!, [change]: [SESSION_ID_2] });
+    await release();
+    expect(host.notify).not.toHaveBeenCalled();
+    expect(host.onAction).not.toHaveBeenCalled();
+  },
+);
+
+it.each(['closed', 'worker', 'muted', 'off', 'cancelled'])(
+  'keeps a %s background completion off the desktop', async mode => {
+    if (mode !== 'closed') {
+      if (mode === 'off') savePreferences({ ...currentPreferences()!, notifyErrors: false });
+      await attachRunningTabs(mode === 'worker' ? [rows[0], { ...rows[1], parent_id: SESSION_ID }] : rows);
+    }
+    if (mode === 'muted') saveSessionState({ ...emptySessionUiState(), muted: [SESSION_ID_2] });
+    await act(async () => finishSecond(mode === 'cancelled' ? 'cancelled' : mode === 'off' ? 'error' : 'completed'));
+    expect(host.notify).not.toHaveBeenCalled();
+    expect(host.permission).not.toHaveBeenCalled();
+    expect(host.onAction).not.toHaveBeenCalled();
+  },
+);
+
+it('keeps concurrent failures distinct without repeating the fatal error on finish', async () => {
+  await attachRunningTabs();
+  await act(async () => emit({ type: 'error', fatal: true, session_id: SESSION_ID, message: 'Internal error' }));
+  await act(async () => finishSecond('error'));
+  await act(async () => emit({ type: 'turn_finished', session_id: SESSION_ID, reason: 'error', steps: 1 }));
+  expect(host.notify.mock.calls.map(([message]) => message.body)).toEqual([
+    'Turn failed — Fix the failing test', 'Turn failed — Second chat',
+  ]);
+  expect(host.sound).toHaveBeenCalledExactlyOnceWith('errors', expect.anything());
+});
+
+it('does not repeat an active notice on a busy replay or a late idle finish', async () => {
+  const receipt = () => emit({ type: 'turn_finished', session_id: SESSION_ID, reason: 'completed', steps: 1 });
+  await act(async () => receipt());
+  await act(async () => finish());
+  await act(async () => receipt());
+  expect(host.notify).toHaveBeenCalledOnce();
+  expect(host.sound).toHaveBeenCalledOnce();
+});
+
+it('drops a delayed background completion if the owner changed under the same id', async () => {
+  await attachRunningTabs();
+  const invoke = host.invoke.getMockImplementation()!;
+  host.invoke.mockImplementation(async (name, args) => {
+    const data = await invoke(name, args);
+    return name === 'bootstrap'
+      ? { ...data, sessions: [rows[0], { ...rows[1], created_at: rows[1].created_at + 1 }] }
+      : data;
+  });
+  const release = holdAuthorization();
+  await act(async () => finishSecond());
+  await release();
+  expect(host.notify).not.toHaveBeenCalled();
+});
+
+it('allows another distinct admission in the same background chat after cleanup', async () => {
+  await attachRunningTabs();
+  running = false;
+  await act(async () => finishSecond());
+  await act(async () => emit({
+    type: 'external_prompt', session_id: SESSION_ID_2, message_id: MESSAGE_ID_2,
+    workspace_path: '/work/demo', text: 'Next independent prompt',
+  }));
+  await act(async () => finishSecond());
+  expect(host.notify).toHaveBeenCalledTimes(2);
+  expect(host.onAction).not.toHaveBeenCalled();
 });

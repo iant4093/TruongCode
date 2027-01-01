@@ -149,6 +149,19 @@ impl AppState {
         (model_tool || self.ordinary_permission()).then_some(id)
     }
 
+    pub(in crate::tui) fn offers_step_reads(&self) -> bool {
+        let Some(id) = self.permission_stop_request() else {
+            return false;
+        };
+        self.permission_layout.as_ref().is_some_and(|layout| {
+            layout
+                .stop
+                .as_ref()
+                .and_then(|s| s.engine.upgrade())
+                .is_some_and(|engine| engine.can_decline_reviewed(id, layout.request.session_id))
+        })
+    }
+
     /// The arrow menu is painted only when the entire request and all
     /// choices fit. A scrolled, clipped or selected prompt keeps the
     /// ordinary single-request denial.

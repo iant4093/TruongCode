@@ -54,7 +54,7 @@ struct RunnerStore {
     anchor: Uuid,
     // Never shared across independent runners. Take the database lock first.
     owners: Arc<Mutex<HashMap<Uuid, Owner>>>,
-    turn: Option<turn_review::Review>,
+    turn: Option<Arc<turn_review::Review>>,
     title_reviews: Mutex<HashMap<Uuid, title_review::Receipt>>,
 }
 
@@ -193,6 +193,8 @@ impl RunnerStore {
         let tx = db.transaction_with_behavior(behavior).map_err(storage)?;
         if let Some(turn) = &self.turn {
             let already_requested = matches!(access, Access::DetachedTitle)
+                && id == self.anchor
+                && id == turn.session
                 && self
                     .title_reviews
                     .lock()
@@ -211,6 +213,16 @@ impl RunnerStore {
                 .ok_or_else(changed)
         };
         let row = checked(id)?;
+        // Enrollment is shared by the whole runner. A live worker can
+        // address itself and open its direct child, never a sibling,
+        // ancestor, or a new worker on behalf of a different parent.
+        if let Some(turn) = &self.turn {
+            if id != turn.session
+                && (row.parent_id != Some(turn.session) || matches!(access, Access::Create(_)))
+            {
+                return Err(changed());
+            }
+        }
         let owner = Owner::from(&row);
         let mut enroll = None;
         match owners.get(&id) {
@@ -257,6 +269,43 @@ impl RunnerStore {
         }
         Ok(result)
     }
+
+    fn bind_turn(
+        &self,
+        session: Uuid,
+        prompt: Option<&Message>,
+    ) -> Result<Option<Arc<dyn MessageStore>>, AgentError> {
+        let turn = turn_review::Review::new(&self.repository, session, self.turn.clone());
+        let access = if prompt.is_some() {
+            Access::Write
+        } else {
+            Access::Read
+        };
+        self.with_session(session, access, |tx, row| {
+            // A bound view may only start its own direct child. A fresh
+            // root or standalone worker still starts on an idle view.
+            if self
+                .turn
+                .as_ref()
+                .is_some_and(|parent| row.parent_id != Some(parent.session))
+            {
+                return Err(changed());
+            }
+            if let Some(prompt) = prompt {
+                turn.capture(tx, prompt)?;
+            }
+            Ok(())
+        })?;
+        Ok(Some(Arc::new(Self {
+            repository: self.repository.clone(),
+            anchor: self.anchor,
+            workspace: self.workspace.clone(),
+            owners: Arc::clone(&self.owners),
+            change_guard: self.change_guard.clone(),
+            turn: Some(Arc::new(turn)),
+            title_reviews: Mutex::new(HashMap::new()),
+        })))
+    }
 }
 
 impl MessageStore for RunnerStore {
@@ -264,20 +313,14 @@ impl MessageStore for RunnerStore {
         &self,
         prompt: &Message,
     ) -> Result<Option<Arc<dyn MessageStore>>, AgentError> {
-        let turn = self.with_session(prompt.session_id, Access::Write, |tx, _| {
-            turn_review::Review::capture(tx, &self.repository, prompt)
-        })?;
-        // Share the reviewed owner chain and preview policy, never one
-        // turn's identity or title receipt with the idle runner or a peer.
-        Ok(Some(Arc::new(Self {
-            repository: self.repository.clone(),
-            anchor: self.anchor,
-            workspace: self.workspace.clone(),
-            owners: Arc::clone(&self.owners),
-            change_guard: self.change_guard.clone(),
-            turn: Some(turn),
-            title_reviews: Mutex::new(HashMap::new()),
-        })))
+        self.bind_turn(prompt.session_id, Some(prompt))
+    }
+
+    fn bind_background_turn(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Option<Arc<dyn MessageStore>>, AgentError> {
+        self.bind_turn(session_id, None)
     }
 
     fn check_submitted_turn(&self) -> Result<(), AgentError> {
@@ -297,7 +340,15 @@ impl MessageStore for RunnerStore {
 
     fn save_message(&self, message: &Message) -> Result<(), AgentError> {
         self.with_session(message.session_id, Access::Write, |tx, _| {
-            save_message_on(tx, message).map(|_| ()).map_err(storage)
+            save_message_on(tx, message).map_err(storage)?;
+            // Steers and job notices are independently rewindable. Protect
+            // only this turn's own new inputs, never a peer or compaction.
+            if let Some(turn) = &self.turn {
+                if turn.session == message.session_id && crate::history::starts_turn(message) {
+                    turn.capture(tx, message)?;
+                }
+            }
+            Ok(())
         })
     }
 
@@ -468,7 +519,8 @@ impl MessageStore for RunnerStore {
     }
 
     fn supports_native_compaction(&self) -> bool {
-        self.with_session(self.anchor, Access::Read, |tx, _| {
+        let id = self.turn.as_ref().map_or(self.anchor, |turn| turn.session);
+        self.with_session(id, Access::Read, |tx, _| {
             tx.is_readonly(rusqlite::MAIN_DB)
                 .map(|readonly| !readonly)
                 .map_err(storage)

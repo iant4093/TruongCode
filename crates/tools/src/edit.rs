@@ -27,9 +27,10 @@
 //! matching and refreshed after the write.
 
 mod hints;
-mod lines;
+pub(crate) mod lines;
 pub use hints::ReadPages;
 mod matching;
+pub(crate) use matching::fold as fold_punctuation;
 
 use crate::file_io;
 use std::path::PathBuf;

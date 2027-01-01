@@ -91,6 +91,7 @@ use crate::snapshot::SnapshotManager;
 use crate::tool::{Tool, ToolContext, ToolDefinition, ToolError, ToolOutput};
 
 use super::delegation::{Action, Delegation, Job, SessionSender, State, WorkerSession};
+use super::dispatch::feedback::child_store;
 use super::runner::{AgentRunner, AgentRunnerConfig};
 use super::store::{MessageStore, SessionSpec};
 use super::title::fallback_title;
@@ -610,7 +611,7 @@ impl SubagentTool {
         }
         let nested = nested::grant(self, task, ctx)?;
         let child_id = if let Some(id) = existing {
-            if runtime
+            if task
                 .store
                 .load_messages(id)
                 .map_err(|_| unavailable_thread())?
@@ -631,7 +632,7 @@ impl SubagentTool {
                         .unwrap_or(&title)
                         .to_owned(),
                 );
-            let created = runtime.store.create_session(&spec).map_err(|error| {
+            let created = task.store.create_session(&spec).map_err(|error| {
                 ToolError::Other(format!(
                     "failed to create {agent_name} child session: {error}"
                 ))
@@ -695,7 +696,7 @@ impl SubagentTool {
             lsp_client: runtime.lsp_client.clone(),
             permission_requester: agent_permission_requester
                 .unwrap_or_else(|| Arc::clone(&runtime.permission_requester)),
-            store: Arc::clone(&runtime.store),
+            store: Arc::clone(&task.store),
             temperature,
             reasoning_effort: effort,
             tool_output_dir: runtime.tool_output_dir.clone(),
@@ -828,6 +829,11 @@ impl SubagentTool {
 
         match outcome.reason {
             TurnStopReason::Completed => {
+                // The launcher can be rewound while a finished worker
+                // drains its shells. Do not publish or bind a late result.
+                task.store
+                    .check_submitted_turn()
+                    .map_err(|_| ToolError::Cancelled)?;
                 if background
                     && outcome
                         .final_text
@@ -927,6 +933,8 @@ async fn while_authorized<T>(
 }
 
 struct ChildTask {
+    // This launch belongs to one live parent turn, even on resumption.
+    store: Arc<dyn MessageStore>,
     writer: Option<CancellationToken>,
     description: Option<String>,
     agent: AgentTarget,
@@ -1302,6 +1310,7 @@ impl Tool for SubagentTool {
             (None, None) => self.runtime.reasoning_effort,
         };
         let task = ChildTask {
+            store: child_store(ctx, &self.runtime.store)?,
             effort,
             writer,
             description: args.description,

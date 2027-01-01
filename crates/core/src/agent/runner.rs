@@ -2158,6 +2158,14 @@ impl AgentRunner {
             }
             submitted = Some(user_message.id);
             history.push(user_message);
+        } else {
+            // A resume turn has no initial prompt. Isolate its eventual
+            // notices or racing steer without binding the idle runner.
+            match config.store.bind_background_turn(session_id) {
+                Ok(Some(bound)) => self.config.store = bound,
+                Ok(None) => {}
+                Err(error) => return Err(self.abort_turn(0, error)),
+            }
         }
 
         let config = &self.config;
@@ -2569,6 +2577,11 @@ impl AgentRunner {
             let mut stream = match provider_result {
                 Ok(stream) => stream,
                 Err(error) => {
+                    // Admission can outlive a rewind in another window.
+                    config
+                        .store
+                        .check_submitted_turn()
+                        .map_err(|error| self.abort_turn(steps, error))?;
                     // Only pre-stream errors are safe to retry. No partial
                     // assistant message or tool execution has been produced
                     // for this step. The rejected attempt still counts.
@@ -2683,10 +2696,12 @@ impl AgentRunner {
                 session_id,
                 assistant_id,
                 &config.events,
+                || config.store.check_submitted_turn(),
             )
             .await;
             // Dropping the stream ends the in-flight provider request.
             drop(stream);
+            let stop = stop.map_err(|error| self.abort_turn(steps, error))?;
             // A chat-only route must never buy a second step to answer an
             // unsolicited tool request. Use normal interrupted-call handling
             // to account for this step and keep the saved history paired.

@@ -645,15 +645,24 @@ pub async fn reply_permission<R: tauri::Runtime>(
     decision: PermissionDecision,
     automatic: Option<bool>,
     reviewed_session_id: Option<String>,
+    deny_step_reads: Option<bool>,
 ) -> Result<bool, String> {
-    if let Some(session) = reviewed_session_id {
-        // A stale reviewed denial must not fall through to a different
-        // runtime or retry as an ordinary reply.
+    // A step denial must carry the reviewed chat. An incomplete, stale
+    // or automatic request must never fall through to an ordinary reply.
+    if reviewed_session_id.is_some() || deny_step_reads.is_some() {
+        let Some(session) = reviewed_session_id else {
+            return Ok(false);
+        };
+        let action = match deny_step_reads {
+            Some(true) => ReviewedDecline::DenyStepReads,
+            None => ReviewedDecline::Deny,
+            Some(false) => return Ok(false),
+        };
         return Ok(decision == PermissionDecision::Deny
             && !automatic.unwrap_or(false)
             && state
                 .inner()
-                .reviewed_decline(&request_id, &session, ReviewedDecline::Deny, || {
+                .reviewed_decline(&request_id, &session, action, || {
                     visible_main_document(&webview)
                 })
                 .await);

@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::ReviewedDecline;
 
 async fn requested(sink: &RecordingSink) -> String {
     match wait_for_event(
@@ -178,16 +179,16 @@ async fn desktop_feedback_cannot_follow_a_background_turn_a_replaced_document_or
     provider.shutdown().await;
 }
 
-fn paired_queries(name: &str) -> Vec<String> {
-    let args = match name {
+fn paired_queries(first: &str, second: &str) -> Vec<String> {
+    let args = |name: &str| match name {
         "read" => json!({"path":"demo.txt"}),
         "list" => json!({}),
         "glob" => json!({"pattern":"*.txt"}),
         "grep" => json!({"pattern":"sample"}),
         _ => panic!("unexpected query"),
     };
-    let mut frames = tool_use_turn("query-a", name, &args);
-    let second = tool_use_turn("query-b", name, &args);
+    let mut frames = tool_use_turn("query-a", first, &args(first));
+    let second = tool_use_turn("query-b", second, &args(second));
     frames.splice(
         4..4,
         second[1..4]
@@ -197,9 +198,9 @@ fn paired_queries(name: &str) -> Vec<String> {
     frames
 }
 
-async fn deny_pair(name: &str, reviewed: bool) {
+async fn deny_pair(name: &str, second: &str, reviewed: Option<ReviewedDecline>, count: usize) {
     let provider = MockProvider::start(vec![
-        ScriptedTurn::new(paired_queries(name)),
+        ScriptedTurn::new(paired_queries(name, second)),
         ScriptedTurn::new(text_turn("Done.")),
     ])
     .await;
@@ -234,8 +235,20 @@ async fn deny_pair(name: &str, reviewed: bool) {
         EVENT_TIMEOUT,
     ).await.unwrap();
     let cmd = "reply_permission";
-    let args = json!({"requestId":id,"decision":"deny","reviewedSessionId":session});
+    let mut args = json!({"requestId":id,"decision":"deny","reviewedSessionId":session});
+    let mut step = args.clone();
+    step["denyStepReads"] = json!(true);
+    if matches!(reviewed, Some(ReviewedDecline::DenyStepReads)) {
+        args = step.clone();
+    }
     assert!(invoke_ipc(&settings, cmd, args.clone()).is_err());
+    for invalid in [
+        json!({"requestId":id,"decision":"deny","denyStepReads":true}),
+        json!({"requestId":id,"decision":"allow","denyStepReads":true}),
+        json!({"requestId":id,"decision":"deny","denyStepReads":false,"reviewedSessionId":session}),
+    ] {
+        assert_eq!(invoke_ipc(&main, cmd, invalid), Ok(json!(false)));
+    }
     let probe = "can_deny_permission_with_feedback";
     let batch = json!({"requestId":id,"sessionId":session,"reviewedBatch":true});
     assert!(invoke_ipc(&settings, probe, batch.clone()).is_err());
@@ -252,6 +265,7 @@ async fn deny_pair(name: &str, reviewed: bool) {
         );
     }
     if name == "list" {
+        assert_eq!(invoke_ipc(&main, cmd, step.clone()), Ok(json!(false)));
         assert_eq!(invoke_ipc(&main, cmd, args.clone()), Ok(json!(false)));
     }
     for (key, value) in [
@@ -268,31 +282,31 @@ async fn deny_pair(name: &str, reviewed: bool) {
         invalid[key] = value;
         assert_eq!(invoke_ipc(&main, cmd, invalid), Ok(json!(false)));
     }
-    let visible = std::cell::Cell::new(true);
-    assert!(
-        !runtime
-            .reviewed_decline(
-                &id,
-                &session.to_string(),
-                crate::app::ReviewedDecline::Deny,
-                || visible.replace(false)
-            )
-            .await
-    );
+    for action in [ReviewedDecline::Deny, ReviewedDecline::DenyStepReads] {
+        let visible = std::cell::Cell::new(true);
+        assert!(
+            !runtime
+                .reviewed_decline(&id, &session.to_string(), action, || visible.replace(false))
+                .await
+        );
+    }
     if name == "read" {
         runtime.new_session().await.unwrap();
         assert_eq!(invoke_ipc(&main, probe, batch.clone()), Ok(json!(false)));
+        assert_eq!(invoke_ipc(&main, cmd, step.clone()), Ok(json!(false)));
         assert_eq!(invoke_ipc(&main, cmd, args.clone()), Ok(json!(false)));
         runtime.load_session(&session.to_string()).await.unwrap();
     }
     assert!(runtime.check_permission_pending(&id).await.unwrap());
-    if reviewed {
+    if reviewed.is_some() {
         assert_eq!(invoke_ipc(&main, cmd, args.clone()), Ok(json!(true)));
     } else {
         assert_eq!(
             invoke_ipc(&main, cmd, json!({"requestId":id, "decision":"deny"})),
             Ok(json!(true))
         );
+    }
+    if count == 2 {
         let second = wait_for_event(
             &sink,
             |event| matches!(event, AgentEvent::PermissionRequested {request} if request.id.to_string()!=id),
@@ -301,6 +315,7 @@ async fn deny_pair(name: &str, reviewed: bool) {
         let AgentEvent::PermissionRequested { request } = second else {
             unreachable!()
         };
+        assert_eq!(invoke_ipc(&main, cmd, step.clone()), Ok(json!(false)));
         assert!(runtime
             .reply_permission(&request.id.to_string(), PermissionDecision::Deny)
             .await
@@ -317,7 +332,7 @@ async fn deny_pair(name: &str, reviewed: bool) {
         }
     ));
     let events = sink.events();
-    let count = if reviewed { 1 } else { 2 };
+
     assert_eq!(
         events
             .iter()
@@ -350,14 +365,22 @@ async fn deny_pair(name: &str, reviewed: bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicit_reviewed_decline_finishes_queued_duplicate_tool_queries() {
     for name in ["read", "glob", "grep"] {
-        deny_pair(name, true).await;
+        deny_pair(name, name, Some(ReviewedDecline::Deny), 1).await;
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plain_read_denial_keeps_the_next_request_for_review() {
-    deny_pair("read", false).await;
-    deny_pair("list", false).await;
+    deny_pair("read", "read", None, 2).await;
+    deny_pair("list", "list", None, 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_explicit_step_denial_reaches_other_waiting_file_queries() {
+    deny_pair("read", "glob", Some(ReviewedDecline::Deny), 2).await;
+    for (first, second) in [("read", "glob"), ("glob", "grep"), ("grep", "read")] {
+        deny_pair(first, second, Some(ReviewedDecline::DenyStepReads), 1).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

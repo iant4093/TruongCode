@@ -36621,6 +36621,52 @@ html[data-resolved-scheme='light'] .browser-dl-notice.is-error {
   margin-right: 5px;
 }
 
+/* The storage disclosure must stay above the actions, even when a long
+   rotation label pushes the end of the form beyond the scrollport. */
+.secrets-dialog .commands-dialog-actions {
+  position: static;
+  box-shadow: none;
+}
+
+.secrets-dialog .secrets-value-input :is(input, button) {
+  scroll-margin-block-end: 12rem;
+}
+
+.secrets-dialog .commands-dialog-actions button {
+  scroll-margin-block: 6rem 20px;
+}
+
+/* At the minimum desktop height, put the short name and scope hints
+   alongside their labels so the disclosure fits at 120% zoom. */
+@media (min-width: 680px) and (max-height: 780px) {
+  .confirm-dialog.commands-dialog.secrets-dialog {
+    width: min(750px, calc(100% - 32px));
+  }
+
+  .secrets-dialog .commands-dialog-heading { margin-bottom: 6px; }
+  .secrets-dialog .commands-dialog-heading h3 { word-break: break-all; }
+  .secrets-dialog .commands-field { gap: 3px; margin-bottom: 4px; }
+  .secrets-dialog .commands-hint { margin-top: 0; }
+  .secrets-dialog .commands-scope-option { padding-block: 5px; }
+  .secrets-dialog .secrets-dialog-note { margin-block: 4px; }
+  .secrets-dialog .commands-dialog-actions { padding-top: 6px; }
+
+  .secrets-dialog .secrets-caption-field {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    column-gap: 12px;
+  }
+
+  .secrets-caption-field > .commands-hint {
+    grid-area: 1 / 2;
+    text-align: end;
+  }
+
+  .secrets-caption-field > :not(.commands-label-row, .commands-hint) {
+    grid-column: 1 / -1;
+  }
+}
+
 .secrets-delete-dialog .delete-dialog-heading {
   align-items: flex-start;
 }

@@ -155,6 +155,7 @@ impl NestedExplore {
             }),
         };
         let task = ChildTask {
+            store: child_store(ctx, &self.runtime.store)?,
             effort: self.runtime.reasoning_effort,
             writer: None,
             agent: AgentTarget::Explore,

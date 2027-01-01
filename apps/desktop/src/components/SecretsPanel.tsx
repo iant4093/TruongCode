@@ -145,9 +145,10 @@ export function SecretDeleteDialog({
   );
 }
 
-type EditorState =
+type EditorState = { trigger: HTMLButtonElement; overview: EnvSecretsOverview | null } & (
   | { mode: 'add'; scope: EnvSecretScope }
-  | { mode: 'rotate'; row: EnvSecretDto };
+  | { mode: 'rotate'; row: EnvSecretDto }
+);
 
 /**
  * Settings → Secrets page. `locked` is true while an update is installing;
@@ -240,12 +241,12 @@ export function SecretsPanel({
     }
   }
 
-  function openAdd(scope: EnvSecretScope = 'project') {
-    setEditor({ mode: 'add', scope });
+  function openAdd(scope: EnvSecretScope, trigger: HTMLButtonElement) {
+    setEditor({ mode: 'add', scope, trigger, overview });
   }
 
-  function openRotate(row: EnvSecretDto) {
-    setEditor({ mode: 'rotate', row });
+  function openRotate(row: EnvSecretDto, trigger: HTMLButtonElement) {
+    setEditor({ mode: 'rotate', row, trigger, overview });
   }
 
   function openDelete(row: EnvSecretDto) {
@@ -303,7 +304,7 @@ export function SecretsPanel({
                 <button
                   type="button"
                   className="button commands-empty-add secrets-empty-add"
-                  onClick={() => openAdd(scope)}
+                  onClick={(event) => openAdd(scope, event.currentTarget)}
                   disabled={readOnly}
                 >
                   <Plus size={14} aria-hidden="true" />
@@ -354,7 +355,7 @@ export function SecretsPanel({
                   <button
                     type="button"
                     className="button secrets-rotate"
-                    onClick={() => openRotate(row)}
+                    onClick={(event) => openRotate(row, event.currentTarget)}
                     disabled={readOnly}
                     aria-label={`Rotate ${row.name}`}
                     title={`Rotate ${row.name}`}
@@ -435,7 +436,7 @@ export function SecretsPanel({
               <button
                 type="button"
                 className="button button-primary commands-add secrets-add"
-                onClick={() => openAdd('project')}
+                onClick={(event) => openAdd('project', event.currentTarget)}
                 disabled={readOnly}
                 title={
                   readOnly
@@ -474,6 +475,7 @@ export function SecretsPanel({
           overview={overview}
           initialScope={editor.mode === 'add' ? editor.scope : 'project'}
           locked={readOnly}
+          returnFocus={!readOnly && editor.overview === overview ? editor.trigger : undefined}
           onCancel={() => setEditor(null)}
           onSave={handleSave}
         />

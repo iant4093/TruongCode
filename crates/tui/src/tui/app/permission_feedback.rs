@@ -38,6 +38,10 @@ impl Host {
         if !plain || key.kind != KeyEventKind::Press {
             return None;
         }
+        self.reviewed_read_target()
+    }
+
+    fn reviewed_read_target(&self) -> Option<Uuid> {
         let request = self.state.reviewed_read_prompt()?;
         let runner = self.turn_runner.as_ref()?;
         (self.same_tab_route(runner)
@@ -47,6 +51,39 @@ impl Host {
             )
             && self.owns_painted_tool(request))
         .then_some(request)
+    }
+
+    /// This action is never inferred from ordinary Deny or a failed
+    /// batch. The reviewed read and the shortcut must both be visible.
+    pub(super) fn deny_step_reads(&mut self, key: KeyEvent) -> bool {
+        if !matches!(key.code, KeyCode::Char('b' | 'B'))
+            || !(key.modifiers - KeyModifiers::SHIFT).is_empty()
+            || !self
+                .state
+                .permission_view
+                .is_some_and(|view| view.step_reads)
+        {
+            return false;
+        }
+        if key.kind != KeyEventKind::Press {
+            return true;
+        }
+        let Some(request) = self.reviewed_read_target() else {
+            return true;
+        };
+        self.state.suppress_repeat = true;
+        if self
+            .runtime
+            .permission_engine
+            .decline_step_reads(request, self.session_id)
+        {
+            if let Some(modal) = &mut self.state.pending_permission {
+                modal.answered = Some(PermissionDecision::Deny);
+            }
+            self.state.followups.pause();
+        }
+        self.state.invalidate_permission_frame();
+        true
     }
 
     pub(super) fn finish_permission_answer(

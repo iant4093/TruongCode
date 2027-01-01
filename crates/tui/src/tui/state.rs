@@ -1749,6 +1749,8 @@ pub(super) struct PermissionChoices {
 pub(super) struct PermissionViewport {
     pub id: Uuid,
     pub menu: Option<permission::Menu>,
+    /// Present only when the complete denial shortcut also fit on screen.
+    pub step_reads: bool,
     pub choices: Option<PermissionChoices>,
     pub press: Option<(ToolFrame, (u16, u16))>,
     /// Track the continuous prefix actually painted for a one-shot chat action.

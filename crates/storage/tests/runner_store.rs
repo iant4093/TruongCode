@@ -832,3 +832,242 @@ fn turn_writer_rechecks_after_the_sqlite_writer_slot_is_released() {
     check_changed(pending.join().unwrap());
     assert!(f.other.load_messages(id).unwrap().is_empty());
 }
+
+#[test]
+fn a_turn_guards_each_steer_and_notice_but_leaves_peers_and_summaries_independent() {
+    for resumed in [false, true] {
+        let f = Fixture::new();
+        let id = f.row.id;
+        let prompt = Message::text(id, Role::User, "start", 1);
+        f.store.save_message(&prompt).unwrap();
+        let turn = if resumed {
+            let view = f.store.bind_background_turn(id).unwrap().unwrap();
+            view.check_submitted_turn().unwrap();
+            assert!(!f.sql.table_exists(None, "runner_turn_reviews").unwrap());
+            view
+        } else {
+            bind_turn(&f.store, &prompt)
+        };
+        let first = Message::text(id, Role::User, "first notice", 2);
+        let second = Message::text(id, Role::User, "additional question", 3);
+        turn.save_message(&first).unwrap();
+        turn.save_message(&second).unwrap();
+        let summary = Message::new(
+            id,
+            Role::User,
+            vec![opencode_core::MessagePart::compaction("summary", prompt.id)],
+            4,
+        );
+        turn.save_message(&summary).unwrap();
+        f.other.save_message(&summary).unwrap();
+        assert_eq!(active_turns(&f), if resumed { 2 } else { 3 });
+
+        let other = f.store.bind_background_turn(id).unwrap().unwrap();
+        let peer = Message::text(id, Role::User, "another window", 5);
+        other.save_message(&peer).unwrap();
+        let plan = f.other.plan_rewind_to_message(id, peer.id).unwrap();
+        f.other.apply_rewind(&plan).unwrap();
+        f.other.append_message(&peer).unwrap();
+        check_changed(other.check_submitted_turn());
+        turn.save_message(&answer(id)).unwrap();
+        let before = f.other.load_messages(id).unwrap();
+        // Rewriting even the earlier input to the same text revokes it.
+        f.other.save_message(&first).unwrap();
+        check_changed(turn.check_submitted_turn());
+        check_changed(turn.save_message(&answer(id)));
+        check_changed(turn.save_message(&Message::text(id, Role::User, "lost", 6)));
+        assert_eq!(f.other.load_messages(id).unwrap(), before);
+        let fresh = bind_turn(&f.store, &peer);
+        fresh.check_submitted_turn().unwrap();
+        drop((fresh, turn, other));
+        assert_eq!(active_turns(&f), 0);
+    }
+}
+
+#[test]
+fn a_failed_notice_receipt_rolls_back_its_message_and_a_pruned_input_stops_the_whole_turn() {
+    let f = Fixture::new();
+    let id = f.row.id;
+    let prompt = Message::text(id, Role::User, "initial prompt", 1);
+    f.store.save_message(&prompt).unwrap();
+    let turn = bind_turn(&f.store, &prompt);
+    let notice = Message::text(id, Role::User, "completion", 2);
+    f.sql
+        .execute_batch(
+            "CREATE TRIGGER reject_receipt BEFORE INSERT ON runner_turn_reviews
+       BEGIN SELECT RAISE(ABORT,'blocked receipt'); END;",
+        )
+        .unwrap();
+    assert!(turn.save_message(&notice).is_err());
+    assert_eq!(f.other.load_messages(id).unwrap(), [prompt]);
+    assert_eq!(active_turns(&f), 1);
+    f.sql.execute_batch("DROP TRIGGER reject_receipt").unwrap();
+    turn.save_message(&notice).unwrap();
+    turn.check_submitted_turn().unwrap();
+    assert_eq!(active_turns(&f), 2);
+
+    // Fill the bounded tail with abandoned receipts. Losing just the oldest
+    // token when a new input is claimed must not grant a new turn identity.
+    let tx = f.sql.unchecked_transaction().unwrap();
+    {
+        let mut fill = tx
+            .prepare(
+                "INSERT INTO runner_turn_reviews(token,session_id,message_id) VALUES (?1,?2,?3)",
+            )
+            .unwrap();
+        for _ in 2..4096 {
+            fill.execute(params![
+                Uuid::new_v4().to_string(),
+                id.to_string(),
+                notice.id.to_string()
+            ])
+            .unwrap();
+        }
+    }
+    tx.commit().unwrap();
+    let before = f.first.load_messages(id).unwrap();
+    check_changed(turn.save_message(&Message::text(id, Role::User, "late steer", 3)));
+    assert_eq!(f.first.load_messages(id).unwrap(), before);
+    let fresh = bind_turn(&f.store, &notice);
+    assert_eq!(active_turns(&f), 4096);
+    check_changed(turn.save_message(&answer(id)));
+    fresh.check_submitted_turn().unwrap();
+}
+
+fn worker_turn(parent: &Arc<dyn MessageStore>, id: Uuid) -> (Message, Arc<dyn MessageStore>) {
+    let worker = parent.create_session(&child_spec(id)).unwrap().id;
+    let prompt = Message::text(worker, Role::User, "worker assignment", 2);
+    parent.save_message(&prompt).unwrap();
+    let turn = bind_turn(parent, &prompt);
+    (prompt, turn)
+}
+
+#[test]
+fn a_nested_worker_keeps_every_parent_receipt_alive_until_the_last_handle_drops() {
+    for revoke_root in [true, false] {
+        let f = Fixture::new();
+        let root = f.row.id;
+        let prompt = Message::text(root, Role::User, "parent", 1);
+        f.store.save_message(&prompt).unwrap();
+        let parent = bind_turn(&f.store, &prompt);
+        let (assignment, child) = worker_turn(&parent, root);
+        let (lookup, leaf) = worker_turn(&child, assignment.session_id);
+        let (parallel, sibling) = worker_turn(&parent, root);
+        // A registered sibling, another root turn or a skipped generation
+        // may never be rebound through an unrelated live chain.
+        check_changed(child.load_messages(parallel.session_id));
+        check_changed(child.save_message(&answer(parallel.session_id)));
+        check_changed(child.save_message(&answer(root)));
+        check_changed(parent.load_messages(lookup.session_id));
+        check_changed(parent.save_message(&answer(lookup.session_id)));
+        check_changed(parent.create_session(&child_spec(assignment.session_id)));
+        assert!(child.supports_native_compaction());
+        assert!(leaf.supports_native_compaction());
+        check_changed(child.bind_submitted_turn(&parallel));
+        check_changed(parent.bind_submitted_turn(&lookup));
+        check_changed(parent.bind_background_turn(root));
+        check_changed(leaf.create_session(&child_spec(lookup.session_id)));
+        leaf.update_session_title(lookup.session_id, "").unwrap();
+        assert_eq!(
+            leaf.session_title(lookup.session_id).unwrap().as_deref(),
+            Some("")
+        );
+        let extra = Message::text(root, Role::User, "steer after launch", 3);
+        parent.save_message(&extra).unwrap();
+        drop((parent, child));
+        assert_eq!(active_turns(&f), 5);
+        leaf.check_submitted_turn().unwrap();
+        sibling.check_submitted_turn().unwrap();
+
+        f.other
+            .save_message(if revoke_root { &extra } else { &assignment })
+            .unwrap();
+        check_changed(leaf.check_submitted_turn());
+        check_changed(leaf.save_message(&answer(lookup.session_id)));
+        check_changed(leaf.record_auxiliary_usage(&title_charge(lookup.session_id)));
+        check_changed(leaf.set_generated_title_if_blank(lookup.session_id, "stale title"));
+        assert_eq!(f.charges(), 0);
+        assert_eq!(f.other.load_messages(lookup.session_id).unwrap(), [lookup]);
+        if revoke_root {
+            check_changed(sibling.save_message(&answer(parallel.session_id)));
+        } else {
+            sibling.save_message(&answer(parallel.session_id)).unwrap();
+        }
+        drop((leaf, sibling));
+        assert_eq!(active_turns(&f), 0);
+    }
+}
+
+#[test]
+fn a_resumed_worker_checks_its_new_parent_under_the_writer_lock() {
+    let f = Fixture::new();
+    let root = f.row.id;
+    let original = Message::text(root, Role::User, "previous request", 1);
+    f.store.save_message(&original).unwrap();
+    let first = bind_turn(&f.store, &original);
+    let (assignment, child) = worker_turn(&first, root);
+    let worker = assignment.session_id;
+    child.save_message(&answer(worker)).unwrap();
+    drop((first, child));
+    assert_eq!(active_turns(&f), 0);
+
+    let fresh = f.first.runner_store(&f.row, HERE);
+    let parent = fresh.bind_background_turn(root).unwrap().unwrap();
+    let notice = Message::text(root, Role::User, "job notice", 5);
+    parent.save_message(&notice).unwrap();
+    assert_eq!(parent.load_messages(worker).unwrap().len(), 2);
+    let next = Message::text(worker, Role::User, "follow up", 6);
+    parent.save_message(&next).unwrap();
+    let resumed = bind_turn(&parent, &next);
+    f.other.save_message(&original).unwrap();
+    resumed.check_submitted_turn().unwrap();
+
+    let before = f.other.load_messages(worker).unwrap();
+    let tx = f.sql.unchecked_transaction().unwrap();
+    assert_eq!(
+        tx.execute(
+            "UPDATE message_parts SET payload_json=payload_json WHERE message_id=?1",
+            [notice.id.to_string()]
+        )
+        .unwrap(),
+        1
+    );
+    resumed.check_submitted_turn().unwrap();
+    let gate = Arc::new(std::sync::Barrier::new(2));
+    let waiter = gate.clone();
+    let pending = std::thread::spawn(move || {
+        waiter.wait();
+        resumed.save_message(&answer(worker))
+    });
+    gate.wait();
+    tx.commit().unwrap();
+    check_changed(pending.join().unwrap());
+    check_changed(parent.create_session(&child_spec(root)));
+    check_changed(parent.bind_submitted_turn(&next));
+    assert_eq!(f.other.load_messages(worker).unwrap(), before);
+    assert_eq!(active_turns(&f), 0);
+}
+
+#[test]
+fn a_child_claim_that_expires_its_parent_rolls_back_the_whole_claim() {
+    let f = Fixture::new();
+    let root = f.row.id;
+    let prompt = Message::text(root, Role::User, "parent", 1);
+    f.store.save_message(&prompt).unwrap();
+    let parent = bind_turn(&f.store, &prompt);
+    let child = parent.create_session(&child_spec(root)).unwrap().id;
+    let assignment = Message::text(child, Role::User, "investigate", 2);
+    parent.save_message(&assignment).unwrap();
+    f.sql
+        .execute_batch(
+            "CREATE TRIGGER prune_parent AFTER INSERT ON runner_turn_reviews
+         BEGIN DELETE FROM runner_turn_reviews WHERE session_id<>NEW.session_id; END;",
+        )
+        .unwrap();
+    check_changed(parent.bind_submitted_turn(&assignment));
+    parent.check_submitted_turn().unwrap();
+    assert_eq!(active_turns(&f), 1);
+    f.sql.execute_batch("DROP TRIGGER prune_parent").unwrap();
+    let current = bind_turn(&parent, &assignment);
+    current.save_message(&answer(child)).unwrap();
+}

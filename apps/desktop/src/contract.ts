@@ -2189,8 +2189,12 @@ export function replyPermission(
 }
 
 /** The visible main-window Deny action for a reviewed read batch only. */
-export function declineReviewedPermission(requestId: string, reviewedSessionId: string): Promise<boolean> {
-  return invoke<boolean>('reply_permission', { requestId, decision: 'deny', reviewedSessionId });
+export function declineReviewedPermission(
+  requestId: string, reviewedSessionId: string, scope: 'identical' | 'step',
+): Promise<boolean> {
+  return invoke<boolean>('reply_permission', {
+    requestId, decision: 'deny', reviewedSessionId, ...(scope === 'step' ? { denyStepReads: true } : {}),
+  });
 }
 
 /**

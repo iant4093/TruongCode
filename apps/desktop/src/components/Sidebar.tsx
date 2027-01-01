@@ -173,6 +173,7 @@ function SidebarImpl({
   /** T66: the bare new-thread draft row was clicked. */
   onOpenNewThreadDraft,
   onOpenInboxArchive,
+  onOpenInboxProject,
   onDismissRow,
   newThreadDraft = null,
   scope = 'current',
@@ -241,6 +242,7 @@ function SidebarImpl({
   /** T66: click on the bare new-thread draft row. */
   onOpenNewThreadDraft?: () => void;
   onOpenInboxArchive?: ComponentProps<typeof InboxList>['onOpenInboxArchive'];
+  onOpenInboxProject?: ComponentProps<typeof InboxList>['onOpenInboxProject'];
   onDismissRow?: DismissRow;
   /**
    * T71: the started ephemeral new-thread draft, or null when the New session
@@ -1055,6 +1057,7 @@ function SidebarImpl({
             overviewTruncated={overviewMayBeTruncated(overview)}
             onSelectSession={onSelectSession}
             onOpenInboxArchive={onOpenInboxArchive}
+            onOpenInboxProject={onOpenInboxProject}
             onOpenNewThreadDraft={onOpenNewThreadDraft ?? onNewSession}
             onDismissRow={dismissRow}
             onOpenSessionMenu={onOpenSessionMenu}

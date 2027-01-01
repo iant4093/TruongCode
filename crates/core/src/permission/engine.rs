@@ -716,6 +716,31 @@ impl PermissionEngine {
     /// unpresented read checks waiting from the very same tool batch.
     /// Automatic refusals, cleanup and notes must use their own reply paths.
     pub fn decline_reviewed(&self, request_id: Uuid, session_id: Uuid) -> bool {
+        self.decline_reads(request_id, session_id, None)
+    }
+
+    /// Explicitly deny this read and waiting read, glob and grep calls in
+    /// the same assistant message. No rule is saved. Checks that arrive
+    /// after the claim, including those in the next step, still ask.
+    pub fn decline_step_reads(&self, request_id: Uuid, session_id: Uuid) -> bool {
+        let (slot, review) = {
+            let queue = self.state.lock_queue();
+            let Some(active) = queue.active.as_ref().filter(|p| {
+                !p.claimed && p.request.id == request_id && p.request.session_id == session_id
+            }) else {
+                return false;
+            };
+            let Some((review, _)) = &active.review else {
+                return false;
+            };
+            (Arc::clone(&active.owner), review.clone())
+        };
+        // An external rewind can revoke this turn without closing the UI.
+        // Do not hold the queue across a potential database read.
+        review.current_turn() && self.decline_reads(request_id, session_id, Some(&slot))
+    }
+
+    fn decline_reads(&self, request_id: Uuid, session_id: Uuid, step: Option<&Arc<()>>) -> bool {
         let (sender, candidates) = {
             let mut queue = self.state.lock_queue();
             let QueueState { active, waiting } = &mut *queue;
@@ -724,6 +749,16 @@ impl PermissionEngine {
             }) else {
                 return false;
             };
+            if let Some(slot) = step {
+                if !Arc::ptr_eq(&active.owner, slot)
+                    || !active.for_tool
+                    || !active.review.as_ref().is_some_and(|(review, version)| {
+                        self.same_rules(*version) && review.is_live()
+                    })
+                {
+                    return false;
+                }
+            }
             let Some(sender) = active.sender.take() else {
                 return false;
             };
@@ -737,13 +772,17 @@ impl PermissionEngine {
                         };
                         if version == rev
                             && queued.request.session_id == session_id
-                            && queued.request.action == active.request.action
-                            && queued.request.target == active.request.target
-                            && queued.request.description == active.request.description
+                            && (step.is_some()
+                                || (queued.request.action == active.request.action
+                                    && queued.request.target == active.request.target
+                                    && queued.request.description == active.request.description))
                             && !queued.sender.is_closed()
                             && owner.sibling(other)
                         {
-                            candidates.insert(queued.request.id, other.clone());
+                            candidates.insert(
+                                queued.request.id,
+                                (Arc::clone(&queued.owner), other.clone()),
+                            );
                         }
                     }
                 }
@@ -761,13 +800,15 @@ impl PermissionEngine {
                     let Some(queued) = queue.waiting.pop_front() else {
                         break;
                     };
-                    let duplicate = candidates
+                    let selected = candidates
                         .get(&queued.request.id)
                         .zip(queued.review.as_ref())
-                        .is_some_and(|(prior, (owner, version))| {
-                            owner.current(prior) && self.same_rules(*version)
+                        .is_some_and(|((slot, prior), (owner, version))| {
+                            Arc::ptr_eq(slot, &queued.owner)
+                                && owner.current(prior)
+                                && self.same_rules(*version)
                         });
-                    if duplicate && !queued.sender.is_closed() {
+                    if selected && !queued.sender.is_closed() {
                         denied.push(queued.sender);
                     } else {
                         queue.waiting.push_back(queued);

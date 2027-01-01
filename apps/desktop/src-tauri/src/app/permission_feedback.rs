@@ -7,6 +7,7 @@ use opencode_core::permission::engine::requires_one_time_consent;
 pub(crate) enum ReviewedDecline {
     Probe,
     Deny,
+    DenyStepReads,
 }
 
 fn reviewed_read(request: &PermissionRequest) -> bool {
@@ -147,6 +148,7 @@ impl AppRuntime {
             && match action {
                 ReviewedDecline::Probe => true,
                 ReviewedDecline::Deny => engine.decline_reviewed(request, session),
+                ReviewedDecline::DenyStepReads => engine.decline_step_reads(request, session),
             }
     }
 

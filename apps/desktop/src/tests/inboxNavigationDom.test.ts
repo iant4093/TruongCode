@@ -9,9 +9,15 @@ import { loadSessionState, parseSessionState, saveSessionState } from '../lib/se
 import { NOW, session, snapshot, userMessage } from './fixtures';
 
 const invoke = vi.hoisted(() => vi.fn());
+const events = vi.hoisted(() => new Map<string, (event: { payload: unknown }) => void>());
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
 vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '1.0.0' }));
-vi.mock('@tauri-apps/api/event', () => ({ listen: async () => () => {} }));
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: async (name: string, listener: (event: { payload: unknown }) => void) => {
+    events.set(name, listener);
+    return () => { if (events.get(name) === listener) events.delete(name); };
+  },
+}));
 vi.mock('../components/TerminalPanel', () => ({ TerminalPanel: () => null }));
 
 const sessions = Array.from({ length: 12 }, (_, i) => session({
@@ -255,3 +261,117 @@ it.each(['rejected', 'replaced', 'other display', 'ambiguous'])(
     expect(loadDrafts()).toMatchObject(drafts);
   },
 );
+
+const localChat = { ...sessions[0], workspace_path: initial.workspace_path };
+const foreignChat = { ...sessions[1], workspace_path: '/work/project', title: 'Foreign chat' };
+const localText = 'Keep the current editor';
+const foreignText = 'Draft intended for the original project';
+const openRow = (i: number) => act(async () => {
+  const button = row(i)!;
+  button.focus();
+  button.click();
+});
+const foreignTarget = {
+  sessionId: foreignChat.id, expectedWorkspace: foreignChat.workspace_path, expectedCreatedAt: foreignChat.created_at,
+};
+
+async function mountProjectInbox(draft: boolean) {
+  let foreign = foreignChat;
+  const source = invoke.getMockImplementation()!;
+  displayed = { ...initial, sessions: [sessions[0]] };
+  invoke.mockImplementation(async (name, args) => {
+    if (name !== 'get_home_overview') return source(name, args);
+    const sessions = [localChat, foreign];
+    return {
+      workspace_path: displayed.workspace_path, sessions,
+      projects: sessions.map(({ workspace_path: path, updated_at }) =>
+        ({ path, name: path.split('/').at(-1), session_count: 1, updated_at })),
+    };
+  });
+  open.mockImplementation(async ({ sessionId }) => {
+    const target = sessionId === id(1) ? foreign : localChat;
+    return displayed = snapshot({ workspace_path: target.workspace_path, session: target, sessions: [target],
+      messages: [userMessage('message', 'Original message', NOW, sessionId)] });
+  });
+  saveDrafts({ [draftStorageKey(id(0))]: localText, ...(draft ? { [draftStorageKey(id(1))]: foreignText } : {}) });
+  expect(saveSessionState(parseSessionState({ unread: [id(1)] }))).toBe(true);
+  await mount('inbox', false);
+  expect(composer().value).toBe(localText);
+  expect(row(1)?.dataset.inboxSection).toBe(draft ? 'drafts' : 'needs');
+  return (chat: typeof foreignChat) => act(async () => {
+    foreign = chat;
+    events.get('agent-event')!({ payload: { type: 'session_updated', session_id: foreign.id, updated_at: NOW + 1 } });
+  });
+}
+
+it.each([false, true])('checks the exact nonarchived project before opening from Inbox (draft=%s)', async draft => {
+  await mountProjectInbox(draft);
+  await openRow(1);
+  expect(open).toHaveBeenCalledExactlyOnceWith(foreignTarget);
+  expect(row(1)?.getAttribute('aria-current')).toBe('true');
+  expect(composer().value).toBe(draft ? foreignText : '');
+  expect(loadSessionState().unread).toEqual([]);
+  expect(archiveWrites()).toEqual([]);
+});
+
+it.each(['moved', 'replaced'])('isolates a reviewed draft when its project row is %s and later restored', async change => {
+  const refresh = await mountProjectInbox(true);
+  const replacement = change === 'moved' ? { ...foreignChat, workspace_path: '/work/another' }
+    : { ...foreignChat, created_at: foreignChat.created_at + 5 };
+  let reject!: (error: Error) => void;
+  open.mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }));
+  await openRow(1);
+  expect(open).toHaveBeenCalledExactlyOnceWith(foreignTarget);
+  await refresh(replacement);
+  await act(async () => reject(new Error('Private lookup error')));
+  expect(composer().value).toBe(localText);
+  expect(row(0)?.getAttribute('aria-current')).toBe('true');
+  expect(row(1)?.dataset.inboxSection).toBe('needs');
+  expect(loadSessionState().unread).toEqual([id(1)]);
+  expect(holder.textContent).not.toContain('Private lookup error');
+  expect(row(1)?.textContent).not.toContain(foreignText);
+  await openRow(1);
+  expect(open).toHaveBeenLastCalledWith({
+    sessionId: id(1), expectedWorkspace: replacement.workspace_path, expectedCreatedAt: replacement.created_at,
+  });
+  expect(row(1)?.getAttribute('aria-current')).toBe('true');
+  expect(composer().value).toBe('');
+  expect(composer().readOnly).toBe(true);
+  expect(loadDrafts()[draftStorageKey(id(1))]).toBe(foreignText);
+  await openRow(0);
+  expect(composer().value).toBe(localText);
+  await refresh(foreignChat);
+  expect(row(1)?.dataset.inboxSection).toBe('drafts');
+  await openRow(1);
+  expect(open).toHaveBeenLastCalledWith(foreignTarget);
+  expect(composer().value).toBe(foreignText);
+  expect(composer().readOnly).toBe(false);
+  expect(loadDrafts()[draftStorageKey(id(0))]).toBe(localText);
+  expect(archiveWrites()).toEqual([]);
+});
+
+it('discards an unexpected Inbox project reply and verifies the native display', async () => {
+  await mountProjectInbox(true);
+  const replacement = { ...foreignChat, created_at: foreignChat.created_at + 1 };
+  open.mockResolvedValueOnce(snapshot({ workspace_path: foreignChat.workspace_path, session: replacement,
+    sessions: [replacement], messages: [userMessage('private', 'Unverified content', NOW, id(1))] }));
+  await openRow(1);
+  expect(open).toHaveBeenCalledExactlyOnceWith(foreignTarget);
+  expect(invoke.mock.calls.filter(([name]) => name === 'bootstrap')).toHaveLength(2);
+  expect(composer().value).toBe(localText);
+  expect(holder.textContent).not.toContain('Unverified content');
+  expect(loadSessionState().unread).toEqual([id(1)]);
+  expect(loadDrafts()[draftStorageKey(id(1))]).toBe(foreignText);
+  expect(archiveWrites()).toEqual([]);
+});
+
+it.each(['hidden', 'archived'])('rechecks a project draft marked %s before the storage event', async flag => {
+  await mountProjectInbox(true);
+  expect(saveSessionState(parseSessionState({ [flag]: [id(1)], unread: [id(1)] }))).toBe(true);
+  await openRow(1);
+  expect(open).not.toHaveBeenCalled();
+  expect(composer().value).toBe(localText);
+  expect(loadSessionState().unread).toEqual([id(1)]);
+  expect(loadDrafts()[draftStorageKey(id(1))]).toBe(foreignText);
+  expect(archiveWrites()).toEqual([]);
+});

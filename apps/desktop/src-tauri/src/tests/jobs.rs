@@ -318,3 +318,66 @@ async fn read_only_mode_blocks_jobs_even_with_global_shell_access() {
     runtime.shutdown().await;
     provider.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn withdrawing_a_claimed_job_notice_stops_both_active_and_auto_resumed_replies() {
+    for idle in [false, true] {
+        let (first, go) = ScriptedTurn::gated(text_turn("started"));
+        let (reply, finish) = ScriptedTurn::gated(text_turn("withdrawn job answer"));
+        let provider = MockProvider::start(vec![
+            first,
+            reply,
+            ScriptedTurn::new(text_turn("new answer")),
+        ])
+        .await;
+        let fixture = WorkspaceFixture::new(&provider.base_url);
+        let (host, _) = start_runtime(&fixture).await;
+        let id = host.new_session().await.unwrap().session.id;
+        let db = opencode_storage::repository::SqliteRepository::open(import_file_path(&fixture))
+            .unwrap();
+        host.send_prompt("start the job").await.unwrap();
+        wait_for_turn_requests(&provider, 1, EVENT_TIMEOUT).await;
+        let mut release = Some(go);
+        if idle {
+            release.take().unwrap().send(()).unwrap();
+            wait_until_idle(&host, EVENT_TIMEOUT).await;
+        }
+        let root = opencode_tui::runtime::canonicalize_workspace(fixture.workspace_root()).unwrap();
+        let job = register(id, &root);
+        job.append_output(b"UNIQUE_JOB_RESULT");
+        job.finish(ShellCompletion {
+            status: ShellStatus::Exited,
+            exit_code: Some(0),
+            signal: None,
+            completed_at: opencode_core::now_millis(),
+        });
+        if let Some(go) = release {
+            go.send(()).unwrap();
+        }
+        wait_for_turn_requests(&provider, 2, EVENT_TIMEOUT).await;
+        assert!(non_title_requests(&provider)[1].contains("UNIQUE_JOB_RESULT"));
+        let plan = db
+            .plan_rewind_to_message(id, job.notification_id())
+            .unwrap();
+        db.apply_rewind(&plan).unwrap();
+        let retained = db.load_messages(id).unwrap();
+        assert_eq!(retained.len(), 2);
+        finish.send(()).unwrap();
+        wait_until_idle(&host, EVENT_TIMEOUT).await;
+        assert_eq!(db.load_messages(id).unwrap(), retained);
+        assert!(job.notice_claimed());
+        host.send_prompt("new question").await.unwrap();
+        wait_until_idle(&host, EVENT_TIMEOUT).await;
+        assert_eq!(non_title_requests(&provider).len(), 3);
+        assert!(!non_title_requests(&provider)[2].contains("UNIQUE_JOB_RESULT"));
+        let latest = db.load_messages(id).unwrap();
+        assert_eq!(latest.len(), 4);
+        assert!(latest[3]
+            .parts
+            .iter()
+            .any(|part| matches!(part,MessagePart::Text{text} if text=="new answer")));
+        retire(&job);
+        host.shutdown().await;
+        provider.shutdown().await;
+    }
+}

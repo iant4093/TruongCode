@@ -140,6 +140,43 @@ async fn reviewed_read_decline_requires_a_fresh_key_and_an_entire_current_view()
 }
 
 #[tokio::test]
+async fn a_direct_prompt_without_a_tool_batch_never_offers_or_accepts_step_denial() {
+    for action in [
+        PermissionAction::Read,
+        PermissionAction::Glob,
+        PermissionAction::Grep,
+    ] {
+        let (provider, _fixture, mut host) = fixture().await;
+        host.turn_runner = Some(host.runner.clone());
+        host.state.turn_finished_seen = false;
+        let reply = ask(&mut host, true, action, "unrelated", None).await;
+        let id = host.state.pending_permission.as_ref().unwrap().request.id;
+        assert!(!draw(&mut host).contains("Deny step reads"));
+        let mut key_b = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE);
+        assert!(!host.deny_step_reads(key_b));
+        key(&mut host, KeyCode::Char('b')).await;
+        assert!(host.runtime.permission_engine.is_prompt_pending(id));
+        // Even an old shortcut painted by a previous dispatch is not
+        // authority to take the current pending sender.
+        host.state.permission_view.as_mut().unwrap().step_reads = true;
+        for kind in [
+            crossterm::event::KeyEventKind::Release,
+            crossterm::event::KeyEventKind::Repeat,
+            crossterm::event::KeyEventKind::Press,
+        ] {
+            key_b.kind = kind;
+            assert!(host.deny_step_reads(key_b));
+            assert!(host.runtime.permission_engine.is_prompt_pending(id));
+        }
+        draw(&mut host);
+        key(&mut host, KeyCode::Char('n')).await;
+        assert_eq!(finish(reply).await, (PermissionDecision::Deny, None));
+        assert_eq!(host.state.composer.text(), "unsent draft");
+        provider.shutdown();
+    }
+}
+
+#[tokio::test]
 async fn reviewed_read_decline_excludes_overrides_unread_notes_and_other_owners() {
     use PermissionAction::{Edit, Mcp, Read};
     let long = "segment/".repeat(300);

@@ -1372,6 +1372,50 @@ const plainDeny = { requestId: livePermission.id, decision: 'deny' };
 const reviewedDeny = { ...plainDeny, reviewedSessionId: SESSION_ID };
 const denyQuery = () => get('[data-decision=deny]');
 const batchCopy = 'identical checks waiting in this batch';
+const stepDeny = { ...reviewedDeny, denyStepReads: true };
+const stepButton = () => get('.permission-step-reads');
+
+it.each(['read', 'glob', 'grep'] as const)(
+  'only the separate step action expands an explicit %s refusal to other waiting queries', async action => {
+    await reviewQuery({ request: { action } });
+    expect(denyQuery().textContent).toContain(batchCopy);
+    const button = stepButton();
+    expect(button.textContent).toContain('Deny reads in this step');
+    expect(button.title).toContain('queued file reads and searches');
+    await act(async () => {
+      button.click();
+      button.click();
+      denyQuery().click();
+    });
+    expect(permissionActions()).toEqual([['reply_permission', stepDeny]]);
+    expect(get('.permission-dialog')).toBeNull();
+    expect(sends()).toEqual([]);
+  },
+);
+
+it('refuses a stale step action without substituting a plain denial', async () => {
+  const source = await reviewQuery();
+  const button = stepButton();
+  expect(button).not.toBeNull();
+  source.currentWindow.label = 'settings';
+  await act(async () => button.click());
+  expect(permissionActions()).toEqual([]);
+  expect(get('.permission-error').textContent).toContain('Review the current request');
+  expect(denyQuery()).toBe(document.activeElement);
+  expect(stepButton()).toBeNull();
+});
+
+it('keeps a refused step action pending and requires a fresh ordinary decision', async () => {
+  await reviewQuery({ confirmed: false });
+  await act(async () => stepButton().click());
+  expect(permissionActions()).toEqual([['reply_permission', stepDeny]]);
+  expect(bridge.invoke.mock.calls).toContainEqual(['check_permission_pending', { requestId: livePermission.id }]);
+  expect(stepButton()).toBeNull();
+  expect(denyQuery()).toBe(document.activeElement);
+  expect(denyQuery().textContent).not.toContain(batchCopy);
+  await act(async () => denyQuery().click());
+  expect(permissionActions()).toEqual([['reply_permission', stepDeny], ['reply_permission', plainDeny]]);
+});
 
 it.each([['read', 'click'], ['glob', 'n'], ['grep', 'Escape']] as const)(
   'marks an explicit %s denial via %s as reviewed only once', async (action, key) => {
@@ -1414,6 +1458,7 @@ it.each([
 ] as const)('sends an ordinary single refusal for a %s', async (_label, options) => {
   await reviewQuery(options);
   const deny = denyQuery();
+  expect(stepButton()).toBeNull();
   expect(deny.textContent).not.toContain(batchCopy);
   await act(async () => deny.click());
   expect(permissionActions()).toEqual([['reply_permission', plainDeny]]);
@@ -1422,6 +1467,7 @@ it.each([
 it('does not promote an early denial while the host is still identifying the tool', async () => {
   let resolve!: (result: boolean) => void;
   await reviewQuery({ capability: new Promise<boolean>(done => { resolve = done; }) });
+  expect(stepButton()).toBeNull();
   expect(denyQuery().textContent).not.toContain(batchCopy);
   await act(async () => denyQuery().click());
   await act(async () => resolve(true));
@@ -1434,6 +1480,7 @@ it('discards late query capability after a conflicting owner without disabling o
   expect(get('.permission-note-trigger')).not.toBeNull();
   await emit({ type: 'permission_requested', request: { ...livePermission, session_id: CHILD_SESSION_ID } });
   await act(async () => resolve(true));
+  expect(stepButton()).toBeNull();
   expect(denyQuery().textContent).not.toContain(batchCopy);
   expect(get('.permission-note-trigger')).not.toBeNull();
   await act(async () => denyQuery().click());

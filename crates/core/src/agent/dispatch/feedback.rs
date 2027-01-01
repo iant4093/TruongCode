@@ -6,7 +6,7 @@ use crate::permission::{
     engine::PermissionFeedback, PermissionAction, PermissionDecision, PermissionError,
     PermissionRequest, PermissionRequester,
 };
-use crate::tool::ToolContext;
+use crate::tool::{ToolContext, ToolError};
 use std::{
     cell::Cell,
     future::Future,
@@ -27,6 +27,7 @@ pub(super) struct Note {
     owner: Uuid,
     call: String,
     action: Option<PermissionAction>,
+    delegating: bool,
     cancel: CancellationToken,
     policy: Arc<dyn PermissionRequester>,
     store: Arc<dyn MessageStore>,
@@ -40,6 +41,7 @@ impl Note {
             session: ctx.session_id,
             owner: ctx.message_id,
             call: ctx.call_id.clone(),
+            delegating: name == crate::agent::SUBAGENT_TOOL_NAME,
             action: match name {
                 "read" => Some(PermissionAction::Read),
                 "glob" => Some(PermissionAction::Glob),
@@ -80,6 +82,27 @@ impl Note {
     }
 }
 
+/// Capture before spawning a worker. Background tasks do not inherit
+/// task locals. Keep just the turn store, never a policy, wait or tool note.
+pub(in crate::agent) fn child_store(
+    ctx: &ToolContext,
+    idle: &Arc<dyn MessageStore>,
+) -> Result<Arc<dyn MessageStore>, ToolError> {
+    let Ok(note) = ACTIVE.try_with(Arc::clone) else {
+        // Embedders can also invoke the tool directly outside dispatch.
+        return Ok(Arc::clone(idle));
+    };
+    if !note.delegating
+        || !note.owns(ctx)
+        || note.cancel.is_cancelled()
+        || ctx.cancel.is_cancelled()
+    {
+        return Err(ToolError::Cancelled);
+    }
+    note.check_turn().map_err(|_| ToolError::Cancelled)?;
+    Ok(Arc::clone(&note.store))
+}
+
 /// The policy can own its engine, so never keep a strong reference to
 /// the executing tool in the engine's own queue.
 #[derive(Clone)]
@@ -102,6 +125,11 @@ impl ReadReview {
             .filter(|n| !n.cancel.is_cancelled() && n.message.get().is_none())
     }
 
+    /// May read storage. The caller must release the permission queue first.
+    pub(crate) fn current_turn(&self) -> bool {
+        self.live().is_some_and(|note| note.check_turn().is_ok())
+    }
+
     pub(crate) fn sibling(&self, other: &Self) -> bool {
         let (Some(a), Some(b)) = (self.live(), other.live()) else {
             return false;
@@ -109,8 +137,10 @@ impl ReadReview {
         a.session == b.session
             && a.owner == b.owner
             && a.call != b.call
-            && a.action == b.action
+            && a.action.is_some()
+            && b.action.is_some()
             && Arc::ptr_eq(&a.policy, &b.policy)
+            && Arc::ptr_eq(&a.store, &b.store)
     }
 
     pub(crate) fn is_live(&self) -> bool {
@@ -325,6 +355,116 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn denying_step_reads_only_takes_live_waits_on_the_same_step_and_authority() {
+        for case in [
+            "together",
+            "policy",
+            "session",
+            "message",
+            "store",
+            "call",
+            "detached",
+            "one-time",
+            "withdrawn",
+            "cancelled",
+            "stale",
+            "later",
+        ] {
+            let events = EventBus::new(16);
+            let mut rx = events.subscribe();
+            let engine = Arc::new(
+                PermissionEngine::new(events.clone(), vec![], PermissionMode::Interactive).unwrap(),
+            );
+            let a = test_context(engine.clone(), events);
+            let mut b = a.clone();
+            b.call_id = "second".into();
+            b.cancel = CancellationToken::new();
+            let store = Arc::new(TestTurn::default());
+            store.1.set(Arc::downgrade(&engine)).unwrap();
+            let mut other = store.clone();
+            match case {
+                "policy" => {
+                    b.permission_requester = Arc::new(AgentPermissionRequester::new(
+                        engine.clone(),
+                        AgentPermissionPolicy::new(PermissionScope::Project, []).unwrap(),
+                    ))
+                }
+                "session" => b.session_id = Uuid::new_v4(),
+                "message" => b.message_id = Uuid::new_v4(),
+                "store" => other = Arc::new(TestTurn::default()),
+                "call" => b.call_id = a.call_id.clone(),
+                _ => {}
+            }
+            let first = Note::new(&a, "glob", store.clone());
+            let second = Note::new(&b, "read", other);
+            if case == "detached" {
+                b.call_id.push('!');
+            }
+            let path = if case == "one-time" {
+                "history://calls/example"
+            } else {
+                "different"
+            };
+            let mut one = Box::pin(first.scope(a.check_permission(PermissionAction::Glob, "*.rs")));
+            let mut two = Box::pin(second.scope(b.check_permission(PermissionAction::Read, path)));
+            assert!(futures::poll!(one.as_mut()).is_pending());
+            if case != "later" {
+                assert!(futures::poll!(two.as_mut()).is_pending());
+            }
+            let AgentEvent::PermissionRequested { request } = rx.try_recv().unwrap() else {
+                panic!("first")
+            };
+            match case {
+                "cancelled" => b.cancel.cancel(),
+                "withdrawn" => store.0.store(true, std::sync::atomic::Ordering::SeqCst),
+                "stale" => a.cancel.cancel(),
+                _ => {}
+            }
+            assert!(!engine.decline_step_reads(request.id, Uuid::new_v4()));
+            if matches!(case, "withdrawn" | "stale") {
+                assert!(!engine.decline_step_reads(request.id, a.session_id));
+                assert!(engine.is_prompt_pending(request.id));
+                assert!(rx.try_recv().is_err());
+                continue;
+            }
+            assert!(
+                engine.decline_step_reads(request.id, a.session_id),
+                "{case}"
+            );
+            assert!(!engine.decline_step_reads(request.id, a.session_id));
+            assert!(matches!(one.await, Err(ToolError::PermissionDenied { .. })));
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                AgentEvent::PermissionResolved {
+                    request_id: request.id,
+                    decision: PermissionDecision::Deny
+                }
+            );
+            if case != "together" {
+                if case == "later" {
+                    assert!(futures::poll!(two.as_mut()).is_pending());
+                }
+                let AgentEvent::PermissionRequested { request: next } = rx.try_recv().unwrap()
+                else {
+                    panic!("second {case}")
+                };
+                assert_eq!(next.target, path, "{case}");
+                assert!(engine.respond(next.id, PermissionDecision::Deny).await);
+                assert_eq!(
+                    rx.try_recv().unwrap(),
+                    AgentEvent::PermissionResolved {
+                        request_id: next.id,
+                        decision: PermissionDecision::Deny
+                    }
+                );
+            }
+            assert!(matches!(two.await, Err(ToolError::PermissionDenied { .. })));
+            assert!(rx.try_recv().is_err());
+            assert!(engine.rules().is_empty());
+        }
+    }
+
     #[derive(Default)]
     struct TestTurn(
         std::sync::atomic::AtomicBool,
@@ -364,6 +504,55 @@ mod tests {
             permission_requester: policy,
             events,
         }
+    }
+
+    #[tokio::test]
+    async fn child_launch_captures_only_the_matching_live_store_without_the_tool_note() {
+        let events = EventBus::new(8);
+        let policy = Arc::new(
+            PermissionEngine::new(events.clone(), [], PermissionMode::Interactive).unwrap(),
+        );
+        let ctx = test_context(policy, events);
+        let idle: Arc<dyn MessageStore> = Arc::new(TestTurn::default());
+        let turn = Arc::new(TestTurn::default());
+        let note = Note::new(&ctx, "subagent", turn.clone());
+        let weak = Arc::downgrade(&note);
+        assert!(Arc::ptr_eq(&child_store(&ctx, &idle).unwrap(), &idle));
+        let launched = note
+            .scope(async {
+                for changed in ["session", "assistant", "call", "policy"] {
+                    let mut other = ctx.clone();
+                    match changed {
+                        "session" => other.session_id = Uuid::new_v4(),
+                        "assistant" => other.message_id = Uuid::new_v4(),
+                        "call" => other.call_id.push('!'),
+                        _ => {
+                            other.permission_requester =
+                                Arc::new(crate::agent::AllowAllPermissionRequester)
+                        }
+                    }
+                    assert!(matches!(
+                        child_store(&other, &idle),
+                        Err(ToolError::Cancelled)
+                    ));
+                }
+                child_store(&ctx, &idle).unwrap()
+            })
+            .await;
+        let unrelated = Note::new(&ctx, "read", turn.clone());
+        assert!(unrelated
+            .scope(async { child_store(&ctx, &idle) })
+            .await
+            .is_err());
+        turn.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(note
+            .scope(async { child_store(&ctx, &idle) })
+            .await
+            .is_err());
+        drop(note);
+        assert!(weak.upgrade().is_none());
+        assert!(launched.check_submitted_turn().is_err());
+        idle.check_submitted_turn().unwrap();
     }
 
     #[tokio::test]

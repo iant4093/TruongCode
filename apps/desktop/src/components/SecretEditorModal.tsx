@@ -1,8 +1,9 @@
 // The composer can open this form before the settings catalog is loaded.
 import { useEffect, useRef, useState } from 'react';
-import type { FormEvent, KeyboardEvent as ReactKeyboardEvent } from 'react';
+import type { FormEvent, KeyboardEvent as ReactKeyboardEvent, MouseEvent } from 'react';
 import { Eye, EyeOff, KeyRound, RefreshCw, ShieldCheck, X } from 'lucide-react';
 import type { EnvSecretDto, EnvSecretInput, EnvSecretScope, EnvSecretsOverview } from '../contract';
+import { isMacPlatform } from '../lib/contextMenu';
 import { describeError } from '../lib/format';
 import {
   SECRET_SCOPE_META,
@@ -18,7 +19,8 @@ import {
   validateSecretValue,
 } from '../lib/secrets';
 import type { SecretFormErrors } from '../lib/secrets';
-import { useDialogKeyboard } from '../lib/dialogKeyboard';
+import { acceptsDialogKey, cycleDialogTab, guardDialogReturn } from '../lib/dialogTab';
+import { getContextMenuRequest, hideContextMenu } from './ContextMenu';
 import { Spinner } from './ui';
 
 function FieldError({ id, message }: { id: string; message: string | null | undefined }) {
@@ -42,6 +44,7 @@ export function SecretEditorModal({
   initialScope = 'project',
   initialName,
   locked = false,
+  returnFocus,
   onCancel,
   onSave,
 }: {
@@ -55,6 +58,8 @@ export function SecretEditorModal({
   initialName?: string;
   /** True while an update is installing or the runtime is not editable. */
   locked?: boolean;
+  /** The exact Settings control that opened this editor, while its overview is current. */
+  returnFocus?: HTMLButtonElement;
   onCancel: () => void;
   onSave: (input: EnvSecretInput) => Promise<string | null>;
 }) {
@@ -73,10 +78,84 @@ export function SecretEditorModal({
   const submittingRef = useRef(false);
   submittingRef.current = submitting;
 
-  useDialogKeyboard(panelRef, {
-    blocked: () => submittingRef.current,
-    onCancel,
-  });
+  function dismiss(key?: 'Escape' | 'Enter') {
+    const panel = panelRef.current;
+    const active = document.activeElement;
+    const restore = returnFocus?.isConnected && !returnFocus.disabled && !document.hidden &&
+      !returnFocus.closest('[inert], [hidden], [aria-hidden="true"]') && !getContextMenuRequest() &&
+      panel?.closest('.secrets-panel')?.contains(returnFocus) &&
+      (active === document.body || panel.contains(active));
+    onCancel();
+    if (restore && returnFocus && document.activeElement === active) {
+      if (key) guardDialogReturn(returnFocus, key);
+      returnFocus.focus();
+    }
+  }
+  function dismissButton(event: MouseEvent<HTMLButtonElement>) {
+    // Native non-pointer clicks can be followed by a held Enter repeat.
+    dismiss(event.detail === 0 ? 'Enter' : undefined);
+  }
+  const cancelRef = useRef(dismiss);
+  cancelRef.current = dismiss;
+  useEffect(() => {
+    const panel = panelRef.current;
+    const frame = panel?.closest('.secrets-panel')?.closest('.app-window-frame');
+    // In macOS WebKit, Option+Tab can re-enter through the covered sidebar
+    // after tabbing out to browser chrome. Keep the native event untouched.
+    let optionTab: KeyboardEvent | null = null;
+    const clearOption = () => { optionTab = null; };
+    function checkOptionFocus(event: FocusEvent) {
+      const key = optionTab;
+      clearOption();
+      const target = event.target;
+      if (!key || key.defaultPrevented || !panel?.isConnected || document.hidden ||
+          !(target instanceof HTMLElement) || target !== document.activeElement ||
+          !frame?.contains(target) || !frame.contains(panel) || panel.contains(target) ||
+          panel.closest('[inert], [hidden], [aria-hidden="true"]') || getContextMenuRequest() ||
+          target.closest('[role="dialog"], [role="menu"], [aria-modal="true"]')) return;
+      const buttons = panel.querySelectorAll<HTMLButtonElement>('button:enabled');
+      (buttons[key.shiftKey ? buttons.length - 1 : 0] ?? panel).focus();
+    }
+    function handleEditorKey(event: KeyboardEvent) {
+      clearOption();
+      // The Edit menu lives outside this dialog and owns its first dismissal.
+      const menu = getContextMenuRequest();
+      if (menu) {
+        if (acceptsDialogKey(panel, event) && event.key === 'Escape' && !event.repeat &&
+            menu.menuId === 'edit-context-menu' && menu.anchor &&
+            panel.closest('.secrets-panel') && panel.contains(menu.anchor)) {
+          guardDialogReturn(menu.anchor, 'Escape');
+        }
+        return;
+      }
+      if (!panel ||
+          (!panel.contains(document.activeElement) && document.activeElement !== document.body) ||
+          (event.target instanceof HTMLElement && event.target !== document.body && !panel.contains(event.target))) return;
+      if (frame && event.key === 'Tab' && event.altKey && !event.metaKey && !event.ctrlKey &&
+          !event.getModifierState('AltGraph') && !event.isComposing && event.keyCode !== 229 &&
+          /Mac.*AppleWebKit/i.test(navigator.userAgent) && !/Chrom(?:e|ium)/i.test(navigator.userAgent)) {
+        optionTab = event;
+      }
+      if (!acceptsDialogKey(panel, event)) return;
+      if (event.key === 'Tab') cycleDialogTab(panel, event);
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!submittingRef.current && !event.repeat) cancelRef.current('Escape');
+    }
+    const owner = new AbortController();
+    const capture = { signal: owner.signal, capture: true };
+    window.addEventListener('keydown', handleEditorKey, capture);
+    window.addEventListener('focusin', checkOptionFocus, capture);
+    window.addEventListener('keyup', clearOption, capture);
+    window.addEventListener('pointerdown', clearOption, capture);
+    window.addEventListener('blur', clearOption, { signal: owner.signal });
+    return () => {
+      owner.abort();
+      const menu = getContextMenuRequest();
+      if (menu?.menuId === 'edit-context-menu' && menu.anchor && panel?.contains(menu.anchor)) hideContextMenu();
+    };
+  }, [row, initialName, initialScope]);
 
   useEffect(() => {
     // A named /secret can start in the masked field, like a rotation.
@@ -144,7 +223,10 @@ export function SecretEditorModal({
     <div
       className="modal-backdrop"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !submitting) onCancel();
+        if (event.target === event.currentTarget && !submitting) {
+          if (returnFocus) event.preventDefault();
+          dismiss();
+        }
       }}
     >
       <div
@@ -174,7 +256,7 @@ export function SecretEditorModal({
           <button
             type="button"
             className="button button-quiet commands-dialog-close"
-            onClick={onCancel}
+            onClick={dismissButton}
             disabled={submitting}
             aria-label="Close secret editor"
             title="Close (Esc)"
@@ -190,7 +272,7 @@ export function SecretEditorModal({
           onKeyDown={handleKeyDown}
           noValidate
         >
-          <label className="settings-field commands-field" htmlFor="secret-name">
+          <label className="settings-field commands-field secrets-caption-field" htmlFor="secret-name">
             <span className="commands-label-row">
               <span>
                 Name <span className="commands-required" aria-hidden="true">*</span>
@@ -240,7 +322,7 @@ export function SecretEditorModal({
             <FieldError id="secret-name-error" message={errors.name} />
           </label>
 
-          <div className="settings-field commands-field">
+          <div className="settings-field commands-field secrets-caption-field">
             <span className="commands-label-row">
               <span id="secret-scope-label">Scope</span>
             </span>
@@ -260,6 +342,7 @@ export function SecretEditorModal({
                     value={option}
                     id={`secret-scope-${option}`}
                     checked={scope === option}
+                    tabIndex={scope === option ? 0 : -1}
                     disabled={editing || submitting}
                     onChange={() => {
                       if (editing) return;
@@ -392,9 +475,9 @@ export function SecretEditorModal({
 
           <div className="confirm-actions workspace-actions commands-dialog-actions">
             <span className="muted commands-shortcut-hint" aria-hidden="true">
-              ⌘Enter to save · Esc to cancel
+              {isMacPlatform() ? '⌘Enter' : 'Ctrl+Enter'} to save · Esc to cancel
             </span>
-            <button type="button" className="button" onClick={onCancel} disabled={submitting}>
+            <button type="button" className="button" onClick={dismissButton} disabled={submitting}>
               Cancel
             </button>
             <button

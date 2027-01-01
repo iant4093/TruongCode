@@ -10707,6 +10707,102 @@ fn wait_for_approval_reply(term: &mut Pty, mini: bool) {
     }
 }
 
+fn two_read_requests() -> String {
+    use serde_json::{json, Value};
+    let tape = approval_cassette("read", json!({"path":"greeting.txt"}));
+    let (call, reply) = tape.split_once('\n').unwrap();
+    let mut request: Value = serde_json::from_str(call).unwrap();
+    let frames = request["sse_frames"].as_array_mut().unwrap();
+    let second = [
+        json!({"type":"content_block_start","index":1,"content_block":{
+            "type":"tool_use","id":"toolu_second","name":"read","input":{}
+        }}),
+        json!({"type":"content_block_delta","index":1,"delta":{
+            "type":"input_json_delta","partial_json":json!({"path":"another.txt"}).to_string()
+        }}),
+        json!({"type":"content_block_stop","index":1}),
+    ];
+    frames.splice(
+        4..4,
+        second.map(|event| {
+            json!(format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap()
+            ))
+        }),
+    );
+    format!("{request}\n{reply}")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_batch_denial_only_consumes_other_read_targets_after_the_visible_shortcut() {
+    for mini in [true, false] {
+        for batch in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let tape = root.path().join("reads.jsonl");
+            fs::write(&tape, two_read_requests()).unwrap();
+            let server = MockCassetteServer::start(tape).await;
+            let mut term = if mini {
+                Pty::launch(root.path(), server.base_url(), &["--replay-limit", "1"])
+            } else {
+                Pty::launch_mode(root.path(), server.base_url(), &["tui"], None, None)
+            };
+            fs::write(
+                root.path().join("project/another.txt"),
+                "second file contents",
+            )
+            .unwrap();
+            term.wait("RECENT_REPLY");
+            if mini {
+                term.wait("Scrollback on");
+            }
+            term.send(b"check both files\r");
+            term.wait("permission required");
+            term.wait("B Deny step reads");
+            term.wait("\x1b[?25l");
+            assert_eq!(server.request_count(), 1);
+            // The second key comes before the new frame is painted.
+            term.send(b"\x06b");
+            term.wait("Restore");
+            term.wait("\x1b[?25l");
+            assert_eq!(server.request_count(), 1);
+            if batch {
+                term.send(b"b");
+            } else {
+                term.send(b"n");
+                term.wait("another");
+                term.wait("\x1b[?25l");
+                assert_eq!(server.request_count(), 1);
+                term.send(b"y");
+            }
+            if mini {
+                wait_for_approval_reply(&mut term, true);
+            } else {
+                term.wait_for_draft_frame("Turn complete");
+            }
+            // A completed turn with at least one explicit refusal returns
+            // the documented permission-denied status in both layouts.
+            term.send(b"\x03\x03");
+            wait_for_export_exit(&mut term, opencode_tui::runtime::EXIT_PERMISSION_DENIED);
+            let trace = String::from_utf8_lossy(&term.bytes);
+            assert!(!trace.contains("\x1b[6n") && !trace.contains(KEY));
+            assert_eq!(server.request_count(), 2);
+            let calls = server.recorded_requests();
+            let answer = &calls[1].body;
+            assert!(answer.contains("toolu_fixture") && answer.contains("toolu_second"));
+            assert!(!answer.contains("private tool payload"));
+            assert_eq!(answer.contains("second file contents"), !batch);
+            assert_eq!(
+                answer.matches("permission denied").count(),
+                if batch { 2 } else { 1 }
+            );
+            let public = Pty::primary(&term.bytes);
+            assert!(!public.contains("B Deny step reads"));
+            server.shutdown().await;
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terminal_runtime_approval_waits_for_a_new_key_after_enlarging_a_read_request() {
     for mini in [true, false] {
@@ -19289,6 +19385,82 @@ async fn always_allow_saves_a_rule_only_for_the_current_prompt_in_both_layouts()
             let public = Pty::primary(&term.bytes);
             assert!(!public.contains("greeting.txt") && !public.contains("private tool payload"));
             server.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rewinding_a_prompt_hides_later_text_after_headers_or_a_visible_delta_in_both_layouts() {
+    for mini in [false, true] {
+        for pause in [0, 2, 3] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let path = root.join("held.jsonl");
+            let raw = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+                .lines()
+                .nth(3)
+                .unwrap();
+            let mut turn: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let frames = turn["sse_frames"].as_array_mut().unwrap();
+            let delta = |text: &str| {
+                let data = serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}});
+                serde_json::Value::String(format!("event: content_block_delta\ndata: {data}\n\n"))
+            };
+            assert!(frames[2].as_str().unwrap().contains("content_block_delta"));
+            frames[2] = delta("REVOKED_DELTA");
+            if pause == 3 {
+                frames.insert(2, delta("EARLY_TEXT "));
+            }
+            fs::write(&path, format!("{turn}\n")).unwrap();
+            let (arrived, ready) = tokio::sync::oneshot::channel();
+            let (release, held) = tokio::sync::oneshot::channel();
+            let server = MockCassetteServer::start_with_frame_gates(
+                &path,
+                vec![Some((pause, (arrived, held)))],
+            )
+            .await;
+            let titles = MockCassetteServer::start(&path).await;
+            let (mut cmd, db) = continue_with_servers(root, true, &server, &titles);
+            cmd.args([if mini { "mini" } else { "tui" }, "--continue"]);
+            let mut term = Pty::attach(cmd, false);
+            term.wait_for_draft_frame("No active chat");
+            term.send(b"\x1b[200~Review this turn\x1b[201~");
+            term.wait_for_draft_frame("Review this turn");
+            term.send(b"\r");
+            tokio::time::timeout(Duration::from_secs(10), ready)
+                .await
+                .unwrap()
+                .unwrap();
+            if pause == 3 {
+                term.wait("EARLY_TEXT");
+            }
+            let row = db.list_sessions().unwrap().pop().unwrap();
+            let history = db.load_messages(row.id).unwrap();
+            assert_eq!(history.len(), 1);
+            let plan = db.plan_rewind_to_message(row.id, history[0].id).unwrap();
+            db.apply_rewind(&plan).unwrap();
+            if pause == 3 {
+                db.save_message(&history[0]).unwrap();
+            }
+            release.send(()).unwrap();
+            term.wait_for_draft_frame("The chat changed.");
+            term.send(b"\x03\x03");
+            wait_for_export_exit(&mut term, 1);
+            assert_eq!(server.request_count(), 1);
+            assert_eq!(titles.request_count(), 0);
+            let remaining = db.load_messages(row.id).unwrap();
+            if pause == 3 {
+                assert_eq!(remaining, history);
+            } else {
+                assert!(remaining.is_empty());
+            }
+            let display = String::from_utf8_lossy(&term.bytes);
+            assert!(
+                !display.contains("REVOKED_DELTA") && !display.contains(KEY),
+                "mini={mini}, pause={pause}"
+            );
+            server.shutdown().await;
+            titles.shutdown().await;
         }
     }
 }

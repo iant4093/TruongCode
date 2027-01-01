@@ -4444,6 +4444,7 @@ impl Host {
                     && !clipboard
                     && permission_press.is_none()
                     && (self.stop_permission_turn(key)
+                        || (source_key == key && self.deny_step_reads(key))
                         || self.permission_rule_key(key)
                         || (!self.state.previewing_rule()
                             && (Box::pin(self.permission_choice_key(key)).await

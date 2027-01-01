@@ -10350,6 +10350,7 @@ fn render_permission_modal(
     };
     let choice = menu.and_then(|m| m.choice);
     let confirm = choice == Some(Choice::Confirm);
+    let mut step_reads = false;
     if modal.answered.is_none() {
         let mut shortcuts = if confirm {
             Line::raw(" S Save and run · Esc Back ")
@@ -10379,6 +10380,15 @@ fn render_permission_modal(
             } else {
                 shortcuts = Line::raw(chrome.label(&shortcuts.to_string()));
             }
+        }
+        let batch = "· B Deny step reads ";
+        if menu.is_some()
+            && choice.is_none()
+            && shortcuts.width() + Span::raw(batch).width() <= inner_width
+            && state.offers_step_reads()
+        {
+            shortcuts.push_span(batch);
+            step_reads = true;
         }
         block = block.title_bottom(shortcuts.style(Style::new().fg(theme.warning)));
     }
@@ -10465,6 +10475,7 @@ fn render_permission_modal(
     Some(PermissionViewport {
         id,
         menu,
+        step_reads,
         choices,
         press,
         width: inner.width,

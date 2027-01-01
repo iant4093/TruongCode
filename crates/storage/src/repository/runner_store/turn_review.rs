@@ -1,10 +1,11 @@
-//! A turn can outlive a rewind performed by another process. Bind only to
-//! its own submitted user row. Later prompts, compaction summaries and
-//! title/model updates leave a live turn intact.
+//! A turn can outlive a rewind performed by another process. Keep receipts
+//! for its own prompt, steers and notices. Other turns, compaction summaries
+//! and title/model updates leave a live turn intact.
 
-use super::{changed, storage, AgentError, Message, SqliteRepository};
+use super::{changed, storage, AgentError, Message, SqliteRepository, MAX_DEPTH};
 use opencode_core::Role;
 use rusqlite::{params, Connection};
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 // A cancelled process cannot run Drop. Keep a bounded tail even after
@@ -13,17 +14,30 @@ const LIMIT: i64 = 4096;
 
 pub(super) struct Review {
     pub(super) session: Uuid,
-    token: String,
+    // Only the immediate launcher. This keeps every required receipt
+    // alive without retaining a runner, policy, sibling or transcript.
+    parent: Option<Arc<Self>>,
+    // Always take the repository lock first. Keep only opaque tokens.
+    tokens: Mutex<Vec<String>>,
     repository: SqliteRepository,
 }
 
 impl Review {
-    pub(super) fn capture(
-        db: &Connection,
+    pub(super) fn new(
         repository: &SqliteRepository,
-        prompt: &Message,
-    ) -> Result<Self, AgentError> {
-        if prompt.role != Role::User || prompt.id.is_nil() {
+        session: Uuid,
+        parent: Option<Arc<Self>>,
+    ) -> Self {
+        Self {
+            session,
+            parent,
+            tokens: Mutex::default(),
+            repository: repository.clone(),
+        }
+    }
+
+    pub(super) fn capture(&self, db: &Connection, prompt: &Message) -> Result<(), AgentError> {
+        if prompt.session_id != self.session || prompt.role != Role::User || prompt.id.is_nil() {
             return Err(changed());
         }
         let id = prompt.id.to_string();
@@ -40,7 +54,13 @@ impl Review {
             return Err(changed());
         }
 
-        ensure_table(db).map_err(storage)?;
+        let mut tokens = self.tokens.lock().map_err(|_| changed())?;
+        if tokens.is_empty() {
+            ensure_table(db).map_err(storage)?;
+        }
+        if tokens.len() >= LIMIT as usize {
+            return Err(changed());
+        }
         let token = Uuid::new_v4().to_string();
         db.execute(
             "INSERT INTO runner_turn_reviews(token,session_id,message_id) VALUES(?1,?2,?3)",
@@ -53,47 +73,78 @@ impl Review {
             [LIMIT - 1],
         )
         .map_err(storage)?;
-        Ok(Self {
-            session: prompt.session_id,
-            token,
-            repository: repository.clone(),
-        })
+        // The caller still holds the writer transaction and repository
+        // lock. A rewrite or the bounded prune above could revoke an older
+        // input. If the commit fails, a missing token also fails closed.
+        tokens.push(token);
+        drop(tokens);
+        self.check(db)
     }
 
     pub(super) fn check(&self, db: &Connection) -> Result<(), AgentError> {
-        let owned = db
+        // The same SQLite snapshot covers every launcher. Lock only
+        // one list at a time, including after pruning on a child claim.
+        let chain = std::iter::successors(Some(self), |turn| turn.parent.as_deref());
+        for (depth, turn) in chain.enumerate() {
+            if depth > MAX_DEPTH {
+                return Err(changed());
+            }
+            let tokens = turn.tokens.lock().map_err(|_| changed())?;
+            Self::check_inputs(db, &turn.session.to_string(), &tokens)?;
+        }
+        Ok(())
+    }
+
+    fn check_inputs(db: &Connection, session: &str, tokens: &[String]) -> Result<(), AgentError> {
+        // An idle resume may have no claimable notice. Keep it read-only
+        // and do not require a review table until it actually saves input.
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        let mut check = db
             .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM runner_turn_reviews WHERE token=?1 AND session_id=?2)",
             )
-            .map_err(storage)?
-            .query_row(params![self.token, self.session.to_string()], |r| {
-                r.get::<_, bool>(0)
-            })
             .map_err(storage)?;
-        if owned {
-            Ok(())
-        } else {
-            Err(changed())
+        for token in tokens {
+            let owned = check
+                .query_row(params![token, session], |r| r.get::<_, bool>(0))
+                .map_err(storage)?;
+            if !owned {
+                return Err(changed());
+            }
         }
+        Ok(())
     }
 }
 
 impl Drop for Review {
     fn drop(&mut self) {
-        // Reuse the repository's checked, zero-wait connection guard. This
-        // cleanup can race another client or happen on cancellation while the
-        // connection is busy. A missed cleanup cannot authorize a future turn.
+        // Drop has exclusive access, including when the last handle goes
+        // away during cancellation. Never wait on the connection or leave a
+        // write transaction open. Crash leftovers expire at the normal cap.
+        let Ok(tokens) = self.tokens.get_mut() else {
+            return;
+        };
+        if tokens.is_empty() {
+            return;
+        }
         let _ = self.repository.picker_read(|db| {
-            db.execute(
-                "DELETE FROM runner_turn_reviews WHERE token=?1",
-                [&self.token],
-            )?;
+            let tx = db.unchecked_transaction()?;
+            {
+                let mut delete =
+                    tx.prepare_cached("DELETE FROM runner_turn_reviews WHERE token=?1")?;
+                for token in tokens.iter() {
+                    delete.execute([token])?;
+                }
+            }
+            tx.commit()?;
             Ok(())
         });
     }
 }
 
-// Compare exactly once, immediately after the submitter's own commit. Even
+// Compare each input once, when claiming its exact saved row. Even
 // identical IDs and dates are insufficient for an in-place part replacement.
 // Subsequent checks need only the token index, never transcript bytes.
 fn matches_saved_parts(db: &Connection, id: &str, prompt: &Message) -> Result<bool, AgentError> {

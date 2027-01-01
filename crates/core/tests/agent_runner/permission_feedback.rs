@@ -321,6 +321,91 @@ impl PermissionRequester for Forward {
 }
 
 #[tokio::test]
+async fn denying_a_mixed_read_step_leaves_other_tools_and_the_next_step_independent() {
+    let events = EventBus::new(32);
+    let mut rx = events.subscribe();
+    let engine =
+        Arc::new(PermissionEngine::new(events, Vec::new(), PermissionMode::Interactive).unwrap());
+    let mut h = harness(
+        Options::new(vec![
+            Script::ok(vec![
+                call_start("a", "read"),
+                call_args("a", r#"{"path":"first"}"#),
+                call_start("b", "glob"),
+                call_args("b", r#"{"path":"*.rs","note":"other"}"#),
+                call_start("c", "grep"),
+                call_args("c", r#"{"path":"query"}"#),
+                call_start("d", "custom"),
+                call_args("d", r#"{"path":"separate"}"#),
+                done(),
+            ]),
+            Script::ok(vec![
+                call_start("e", "read"),
+                call_args("e", r#"{"path":"first"}"#),
+                done(),
+            ]),
+            Script::ok(vec![text("done"), done()]),
+        ])
+        .with_tools(vec![
+            Arc::new(Query("read", PermissionAction::Read)),
+            Arc::new(Query("glob", PermissionAction::Glob)),
+            Arc::new(Query("grep", PermissionAction::Grep)),
+            Arc::new(Query("custom", PermissionAction::Read)),
+        ])
+        .with_permission_requester(Arc::new(Forward(engine.clone()))),
+    );
+    let session = h.session_id;
+    let answer = async {
+        for (i, target) in ["first", "separate", "first"].into_iter().enumerate() {
+            let AgentEvent::PermissionRequested { request } = rx.recv().await.unwrap() else {
+                panic!("missing {target}")
+            };
+            assert_eq!(request.target, target);
+            let decision = if i == 0 {
+                assert!(engine.decline_step_reads(request.id, session));
+                PermissionDecision::Deny
+            } else {
+                if i == 1 {
+                    assert!(!engine.decline_step_reads(request.id, session));
+                }
+                assert!(engine.respond(request.id, PermissionDecision::Allow).await);
+                PermissionDecision::Allow
+            };
+            assert_eq!(
+                rx.recv().await.unwrap(),
+                AgentEvent::PermissionResolved {
+                    request_id: request.id,
+                    decision
+                }
+            );
+        }
+    };
+    let (out, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(biased; h.run("check"), answer)
+    })
+    .await
+    .unwrap();
+    assert_eq!(out.unwrap().reason, TurnStopReason::Completed);
+    let rows = h.messages();
+    assert_tool_calls_paired(&rows);
+    assert_eq!(rows[2].parts.len(), 4);
+    assert_eq!(h.requests()[1].messages[2], rows[2]);
+    for part in &rows[2].parts[..3] {
+        assert!(
+            matches!(part,MessagePart::ToolResult{is_error:true,cancelled:false,output,..}
+            if output.contains("permission denied") && !output.contains("left this note"))
+        );
+    }
+    for part in [&rows[2].parts[3], &rows[4].parts[0]] {
+        assert!(
+            matches!(part,MessagePart::ToolResult{is_error:false,output,..} if output=="allowed")
+        );
+    }
+    assert!(engine.rules().is_empty());
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn batch_probe_requires_a_live_dispatch_even_for_a_single_unanswered_read() {
     let events = EventBus::new(32);
     let mut rx = events.subscribe();
@@ -417,6 +502,7 @@ async fn ordinary_replies_notes_unknown_tools_and_policy_changes_leave_each_prom
             if case == "changed" {
                 engine.add_rule(ask).unwrap();
                 assert!(!engine.can_decline_reviewed(id, session));
+                assert!(!engine.decline_step_reads(id, session));
             }
             let decision = match case {
                 "allow" => PermissionDecision::Allow,

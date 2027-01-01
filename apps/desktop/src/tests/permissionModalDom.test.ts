@@ -74,6 +74,51 @@ describe('PermissionModal — T60 accept all in this chat', () => {
     return { onDecide, onAcceptAllInChat };
   }
 
+  it('keeps step denial in the tab order and blocks hidden, repeated or modified activation', async () => {
+    const onDecide = vi.fn(async () => ({ ok: true }));
+    const deny = vi.fn(async () => ({ ok: true }));
+    const denyStepReads = vi.fn(async () => ({ ok: true }));
+    const onStop = vi.fn(async () => true);
+    const check = async () => true;
+    await act(async () => {
+      root.render(createElement(PermissionModal, {
+        request: { ...REQUEST, action: 'read', description: 'Read src/main.rs' },
+        onDecide, onStop, reviewedDecline: { check, deny, denyStepReads }, feedback: { check, deny },
+      }));
+    });
+    const step = container.querySelector<HTMLButtonElement>('.permission-step-reads')!;
+    const note = container.querySelector<HTMLButtonElement>('.permission-note-trigger')!;
+    const stop = container.querySelector<HTMLButtonElement>('.permission-stop')!;
+    note.focus();
+    key('Tab');
+    expect(document.activeElement).toBe(step);
+    key('Tab');
+    expect(document.activeElement).toBe(stop);
+    act(() => { stop.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true })); });
+    expect(document.activeElement).toBe(step);
+    for (const key of ['Enter', ' ']) {
+      for (const state of [{ repeat: true }, { isComposing: true }, { keyCode: 229 }, { altKey: true }, { shiftKey: true }]) {
+        const event = new KeyboardEvent('keydown', { key, ...state, bubbles: true, cancelable: true });
+        step.dispatchEvent(event);
+        expect(event.defaultPrevented).toBe(true);
+      }
+    }
+    await act(async () => {
+      step.dispatchEvent(new MouseEvent('click', { ctrlKey: true, bubbles: true }));
+      step.dispatchEvent(new MouseEvent('click', { detail: 2, bubbles: true }));
+      step.parentElement!.hidden = true;
+      step.click();
+      step.parentElement!.hidden = false;
+    });
+    expect(denyStepReads).not.toHaveBeenCalled();
+    expect(onDecide).not.toHaveBeenCalled();
+    expect(onStop).not.toHaveBeenCalled();
+    // The ordinary keyboard shortcut never takes the step action, even with it focused.
+    await act(async () => { step.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+    expect(deny).toHaveBeenCalledTimes(1);
+    expect(denyStepReads).not.toHaveBeenCalled();
+  });
+
   it('focuses a literal, scrollable file proposal, keeps the target visible and requires an explicit choice', () => {
     const target = 'src/view.tsx';
     const request: PermissionRequest = { ...REQUEST, target, description:

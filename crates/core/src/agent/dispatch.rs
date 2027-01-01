@@ -163,7 +163,7 @@ fn suggested_tool(name: &str, active: &[Arc<dyn Tool>]) -> Option<&'static str> 
         "Grep" => "grep",
         "Edit" | "edit_file" => "edit",
         "Write" | "write_file" => "write",
-        "ApplyPatch" | "applyPatch" => "apply_patch",
+        "ApplyPatch" | "applyPatch" | "patch" => "apply_patch",
         "TodoWrite" => "todowrite",
         "AskUserQuestion" => "question",
         _ => return None,

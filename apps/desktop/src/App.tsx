@@ -497,7 +497,7 @@ import {
   matchesSearchMessage, searchOwnerMatches, searchOwnerValid, searchPreferenceIds, type SearchOwner, type SearchTarget,
 } from './lib/search';
 import { SessionTabsStrip } from './components/SessionTabsStrip';
-import type { InboxArchive } from './components/Inbox';
+import type { InboxArchive, InboxDestination } from './components/Inbox';
 import { useInboxTabsMenu } from './components/InboxTabs';
 import { inboxNavigation, inboxTabRows, sameInboxTabs } from './lib/inboxTabs';
 import { TabSectionDialog, type TabSectionTarget } from './components/TabSectionDialog';
@@ -3263,6 +3263,18 @@ export function App() {
       ((previous.board.sessions !== next.board.sessions || previous.board.activeSession !== next.board.activeSession) &&
         workerParentId(previous.board) !== workerParentId(next.board)) ||
       next.phase !== previous.phase || next.setupReconfigure !== previous.setupReconfigure;
+    if (changedOwner && next.board.activeSessionId) {
+      const reviewed = inboxDraftOwners.current.get(next.board.activeSessionId);
+      if (reviewed && draftForSession(reviewed.sessionId)) {
+        if (!sameQueueTarget(reviewed, displayedQueueTarget(next.board))) {
+          // Do not bind the prior project's text, picked commands or history
+          // to a replacement. The verified owner can still recover its draft.
+          next = { ...next, unverifiedDraft: reviewed, draft: '', historyCursor: null, historyDraft: '' };
+        } else if (next.unverifiedDraft === reviewed) {
+          next = { ...next, draft: draftForSession(reviewed.sessionId), unverifiedDraft: undefined };
+        }
+      }
+    }
     if (changedOwner || previous.preferences.activeTabId !== next.preferences.activeTabId ||
         (next.board.streamingTurnId && next.board.streamingTurnId !== previous.board.streamingTurnId)) {
       notificationEpoch.current++;
@@ -4206,6 +4218,9 @@ export function App() {
   // Loaded once synchronously at mount so the first session switch / reload
   // can restore the right draft; every write is defensive (see lib/drafts).
   const draftsRef = useRef<DraftMap>({});
+  // The saved draft map is keyed by ID. Keep the identity the user reviewed
+  // in Inbox across failed opens and subsequent refreshes in this window.
+  const inboxDraftOwners = useRef(new Map<string, Extract<QueueTarget, { kind: 'chat' }>>());
   const [composerScroll] = useState(() => new ComposerScroll((workspace, session) =>
     session === null ? draftAt(draftBookRef.current, workspace)?.text ?? '' :
       draftForSessionId(draftsRef.current, session)));
@@ -4234,6 +4249,7 @@ export function App() {
   function acceptNamedDraft(id: string, text: string) {
     const current = draftsRef.current;
     const next = setDraftEntry(withoutPending(current), draftStorageKey(id), text);
+    if (!text) inboxDraftOwners.current.delete(id);
     draftsRef.current = projectPending(next, current.new);
     draftWrites.forget(id);
   }
@@ -4250,6 +4266,7 @@ export function App() {
       const named = withoutPending(current);
       const next = setDraftEntry(named, draftStorageKey(sessionId), value);
       if (next === named) return;
+      if (!value) inboxDraftOwners.current.delete(sessionId);
       composerScroll.forget(ref.current.board.workspacePath, sessionId);
       composerUndo.retain((owner, text) => draftForSessionId(next, owner.chat) === text);
       draftsRef.current = projectPending(next, current.new);
@@ -4261,6 +4278,25 @@ export function App() {
   /** The saved composer draft for a session (or the new-thread bucket). */
   function draftForSession(sessionId: string | null): string {
     return draftForSessionId(draftsRef.current, sessionId);
+  }
+
+  function rememberInboxDraft({ sessionId, workspace, createdAt }: InboxDestination) {
+    const owners = inboxDraftOwners.current;
+    for (const id of owners.keys()) if (!draftForSession(id)) owners.delete(id);
+    if (!owners.has(sessionId) && draftForSession(sessionId)) {
+      owners.set(sessionId, { kind: 'chat', sessionId, workspace, createdAt });
+    }
+  }
+
+  function inboxDraftsFor(s: AppState) {
+    let drafts = draftsRef.current;
+    for (const [id, reviewed] of inboxDraftOwners.current) {
+      const current = closedOwner(s, id);
+      if (current?.workspace !== reviewed.workspace || current.createdAt !== reviewed.createdAt) {
+        drafts = clearDraftEntry(drafts, draftStorageKey(id));
+      }
+    }
+    return drafts;
   }
 
   // Keep the full payload in the transcript or queue. Only a confirmed,
@@ -4539,6 +4575,7 @@ export function App() {
         return { ...result, confirmed: false, stopped: false };
       }
       if (!first) {
+        if (ticket && result.session_id === board.activeSessionId) retiringNotices.current.delete(result.session_id);
         // A late reply for an existing session must not adopt a newer empty draft.
         update((s) => s.board.activeSessionId === null ? s
           : { ...s, board: adoptSentSession(s.board, result.session_id) });
@@ -4723,7 +4760,10 @@ export function App() {
     ? new TaskbarAttention(setTaskbarAttention) : null);
   useEffect(() => () => taskbar?.set(), [taskbar]);
   const wasEmptyThreadRef = useRef(false);
-  const lastErrorNotifyAtRef = useRef(0);
+  const recentErrorNotices = useRef(new Map<string | null, number>());
+  // A finish precedes native run removal. A stale busy refresh does not
+  // authorize a second announcement of the same turn.
+  const retiringNotices = useRef(new Set<string>());
   const scrollerRef = useRef<HTMLDivElement>(null);
   const pendingDockPosition = useRef<{ log: HTMLElement; restore?: () => void } | null>(null);
   const upwardWheel = useRef<{ scroller: HTMLElement; owner: number; top: number; resizeOnly: boolean } | null>(null);
@@ -5193,6 +5233,9 @@ export function App() {
             board: pushAlert(s.board, 'error', 'The chat changed. Return to this window to verify the draft before sending.'),
           };
         }
+        for (const id of retiringNotices.current) {
+          if (!runningSessionIdsOf(nextBoard).includes(id)) retiringNotices.current.delete(id);
+        }
         applied = true;
         return {
           ...s,
@@ -5495,6 +5538,7 @@ export function App() {
           if (!sending) return;
           const result = await sendPromptToSession(sessionId, item.text, queuedOverrides, target);
           if (!sending.finish(result)) return;
+          if (!queuedOverrides?.subtask) retiringNotices.current.delete(result.session_id);
           rememberPrompt(queuedRecall(item, target));
           lastResyncAtRef.current = Date.now();
           update((s) => ({
@@ -7896,30 +7940,41 @@ export function App() {
       prompt: prompt && new WeakRef(prompt) };
   }
 
-  // Recheck after the OS permission dialog, the plugin subscription and the
-  // user click. A queued request never gets authority over a different prompt.
-  function currentNotification(target: NotificationTarget): boolean {
-    const s = ref.current;
+  function notificationAvailable(
+    s: AppState, kind: DesktopNotificationKind, session: string, source: string, saved = currentPreferences(),
+  ) {
     const { board, preferences, sessionUi } = s;
-    const { session, workspace, source, kind } = target;
-    const saved = currentPreferences();
-    if (s.phase !== 'ready' || s.setupReconfigure || s.composerOwner !== target.owner ||
-        board.activeSessionId !== session || board.activeSession?.id !== session ||
-        board.workspacePath !== workspace || closedOwner(s, session)?.createdAt !== target.createdAt ||
+    if (s.phase !== 'ready' || s.setupReconfigure ||
         s.notificationsPermission === 'denied' || !notificationToggle(preferences, kind) ||
         !saved || !notificationToggle(saved, kind) ||
         previousHidden.current.includes(session) || s.pendingDelete?.hiddenIds.includes(session)) return false;
     for (const ui of [sessionUi, readSessionState()]) {
-      if (!ui || isSessionHidden(ui, session) || isSessionArchived(ui, session) ||
+      if (!ui || ui.muted.includes(session) || isSessionHidden(ui, session) || isSessionArchived(ui, session) ||
           isSessionHidden(ui, source) || isSessionArchived(ui, source) ||
           isSessionSilenced(ui, source, board.sessions, board.activeSession, s.overview?.sessions)) return false;
     }
+    return true;
+  }
+
+  function pendingNotification(s: AppState, kind: DesktopNotificationKind, prompt: PermissionRequest | PendingQuestion) {
+    return kind === 'permissions' ? s.board.permissions.some((item) => item === prompt)
+      : kind === 'questions' && s.questions.pending.some((item) => item === prompt);
+  }
+
+  // Recheck after the OS permission dialog, the plugin subscription and the
+  // user click. A queued request never gets authority over a different prompt.
+  function currentNotification(target: NotificationTarget): boolean {
+    const s = ref.current;
+    const { board } = s;
+    const { session, workspace, source, kind } = target;
+    if (s.composerOwner !== target.owner || board.activeSessionId !== session || board.activeSession?.id !== session ||
+        board.workspacePath !== workspace || closedOwner(s, session)?.createdAt !== target.createdAt ||
+        !notificationAvailable(s, kind, session, source)) return false;
     if (!target.prompt) return kind === 'agent' || kind === 'errors';
     const prompt = target.prompt.deref();
     const scope = permissionScope(board, source);
     if (!prompt || scope?.root !== session || scope.workspace !== workspace) return false;
-    return kind === 'permissions' ? board.permissions.some((item) => item === prompt)
-      : kind === 'questions' && s.questions.pending.some((item) => item === prompt);
+    return pendingNotification(s, kind, prompt);
   }
 
   async function activateNotification(target: NotificationTarget, active: () => boolean) {
@@ -8013,18 +8068,68 @@ export function App() {
     if (chime) playSoundForPreferences(kind, prefs);
     if (!desktop) return;
     const target = notificationTarget(kind, sessionId, prompt);
-    if (!target && sessionId && (kind === 'agent' || kind === 'errors')) {
+    if (!target && sessionId && prompt) {
+      // Generic alerts have no tap receipt to recheck. The OS permission
+      // dialog may outlive the request, its originating run or this window.
+      const epoch = notificationEpoch.current;
+      const pending = new WeakRef(prompt);
+      const run = requestingRun(board, sessionId);
+      const root = run?.ancestors.at(-1) ?? permissionScope(board, sessionId)?.root ?? sessionId;
+      context = guardedNotification(context, () => {
+        const s = ref.current;
+        const request = pending.deref();
+        return epoch === notificationEpoch.current && (!windowFocusedRef.current || streamDocumentHidden()) &&
+          !!request && pendingNotification(s, kind, request) && notificationAvailable(s, kind, root, sessionId) &&
+          requestingRun(s.board, sessionId)?.receipt === run?.receipt;
+      });
+    } else if (!target && sessionId && (kind === 'agent' || kind === 'errors')) {
       // Even when the platform cannot support activation, recheck the
       // displayed owner and archive after asynchronous OS permission.
       const epoch = notificationEpoch.current;
       context = guardedNotification(context, () => {
         const s = ref.current;
         return epoch === notificationEpoch.current && s.board.activeSessionId === sessionId &&
-          !quietOutcome(s, sessionId) && notificationToggle(s.preferences, kind) &&
+          !quietOutcome(s, sessionId) && notificationAvailable(s, kind, sessionId, sessionId) &&
           (!windowFocusedRef.current || streamDocumentHidden());
       });
     }
     void notifyDesktop(kind, context, target);
+  }
+
+  function claimErrorNotice(id: string | null) {
+    const time = Date.now();
+    // A neighboring failure must neither swallow this turn's error nor
+    // displace the fatal event already shown for this same turn.
+    const recent = recentErrorNotices.current;
+    for (const [session, at] of recent) if (time - at > 1500) recent.delete(session);
+    if (recent.has(id)) return false;
+    recent.set(id, time);
+    return true;
+  }
+
+  // The original background tab must still exist when OS permission
+  // returns. Never issue a navigation receipt for a different display.
+  function notifyBackgroundFinish(kind: 'agent' | 'errors', owner: TabFailure, title: string) {
+    const { sessionId: id, workspace, createdAt } = owner;
+    const tab = ref.current.preferences.openTabs.find(item => item.sessionId === id);
+    if (!tab) return;
+    const epoch = notificationEpoch.current;
+    const sameTab = (item: OpenTab) => item.id === tab.id && item.sessionId === id;
+    const current = () => {
+      const s = ref.current;
+      if (epoch !== notificationEpoch.current || (windowFocusedRef.current && !streamDocumentHidden()) ||
+          s.board.activeSessionId === id || !s.preferences.openTabs.some(sameTab) ||
+          (runningSessionIdsOf(s.board).includes(id) && !retiringNotices.current.has(id)) ||
+          !s.sessionUi.unread.includes(id)) return false;
+      const saved = currentPreferences();
+      const latest = closedOwner(s, id);
+      return latest?.workspace === workspace && latest.createdAt === createdAt &&
+        !!saved?.openTabs.some(sameTab) && notificationAvailable(s, kind, id, id, saved) &&
+        sessionTitleForId(id) === title;
+    };
+    if (current() && (kind !== 'errors' || claimErrorNotice(id))) {
+      void notifyDesktop(kind, guardedNotification({ sessionTitle: title }, current));
+    }
   }
 
   function activeSessionTitle(): string {
@@ -10300,6 +10405,7 @@ export function App() {
       const now = Date.now();
       const board = applyAgentEvent(current, event, now);
       if (board === current) return;
+      if (event.type === 'external_prompt' || event.prompt !== null) retiringNotices.current.delete(event.session_id);
       // Neither an admitted external prompt nor a reviewed handoff is
       // evidence of ownership of this window's in-flight first send.
       const first = firstSendRef.current;
@@ -10376,6 +10482,7 @@ export function App() {
     if (event.type === 'steer_injected') {
       update((s) => {
         const nextBoard = markHiddenAutoResumeRunning(s.board, event);
+        if (nextBoard !== s.board) retiringNotices.current.delete(event.session_id);
         return nextBoard === s.board ? s : { ...s, board: nextBoard };
       });
     }
@@ -10524,9 +10631,12 @@ export function App() {
     // cache. Late duplicates, foreign workers and idle ids cannot claim it.
     const quietFinish = event.type === 'turn_finished' && event.reason !== 'cancelled' &&
       quietOutcome(cur, event.session_id);
-    const failure = !quietFinish && event.type === 'turn_finished' && isErrorStopReason(event.reason) &&
-      runningIdsAtEvent.includes(event.session_id)
+    const freshFinish = event.type === 'turn_finished' && runningIdsAtEvent.includes(event.session_id) &&
+      !retiringNotices.current.has(event.session_id);
+    if (freshFinish) retiringNotices.current.add(event.session_id);
+    const owner = freshFinish && !quietFinish && (hiddenFinish || isErrorStopReason(event.reason))
       ? tabFailure(cur, event.session_id, permissionScope(cur.board, event.session_id)) : undefined;
+    const failure = owner && event.type === 'turn_finished' && isErrorStopReason(event.reason) ? owner : undefined;
 
     let nextBoard = projectContextEvent(ref.current.board, event);
     if (event.type === 'turn_finished' && nextBoard.permissions.length) {
@@ -10734,19 +10844,15 @@ export function App() {
       if (hiddenFinish && ownedRun && event.reason !== 'cancelled') {
         void drainHiddenQueue(event.session_id);
       }
-      // Notifications: only for the active session, and cancellation stays
-      // silent. Completed turns use Agent; error / max-steps use Errors. T31:
+      // Only the displayed session can produce an actionable notification.
+      // Completed turns use Agent. Errors and step limits use Errors. T31:
       // a muted session (or one under a muted root) suppresses both the OS
       // notification and the chime — the in-app transcript is unaffected.
-      if (!quietFinish && event.session_id === cur.board.activeSessionId) {
+      if (!quietFinish && freshFinish && event.session_id === cur.board.activeSessionId) {
         if (event.reason === 'completed') {
           notifySessionEvent('agent', { sessionTitle: activeSessionTitle() }, event.session_id);
-        } else if (isErrorStopReason(event.reason)) {
-          const now = Date.now();
-          if (now - lastErrorNotifyAtRef.current > 1500) {
-            lastErrorNotifyAtRef.current = now;
-            notifySessionEvent('errors', { sessionTitle: activeSessionTitle() }, event.session_id);
-          }
+        } else if (isErrorStopReason(event.reason) && claimErrorNotice(event.session_id)) {
+          notifySessionEvent('errors', { sessionTitle: activeSessionTitle() }, event.session_id);
         }
         // T31 unread (OpenCode's viewed watermark): a turn that finishes while
         // the user is not looking at the thread (Home/Search/Settings, or the
@@ -10755,7 +10861,6 @@ export function App() {
         if (
           cur.board.activeSessionId !== null &&
           event.session_id === cur.board.activeSessionId &&
-          runningIdsAtEvent.includes(event.session_id) &&
           shouldMarkUnreadOnTurnFinish({
             reason: event.reason,
             view: cur.view,
@@ -10767,17 +10872,20 @@ export function App() {
         ) {
           markUnreadFor(event.session_id, failure);
         }
-      } else if (!quietFinish && hiddenFinish) {
+      } else if (!quietFinish && freshFinish && hiddenFinish) {
         // T56: the turn finished in the session that was running in the
         // background. No auto-jump: toast the honest outcome and mark that
         // session unread (an explicit cancel never marks unread) so its
         // sidebar row / tab calls for attention. Opening it clears the mark.
-        const notice = backgroundTurnNotice(
-          event.reason,
-          sessionTitleForId(event.session_id),
-        );
+        const title = sessionTitleForId(event.session_id);
+        const notice = backgroundTurnNotice(event.reason, title);
         if (notice.unread) markUnreadFor(event.session_id, failure);
         pushToast(notice.kind, notice.text);
+        const cached = finishing?.board.activeSession;
+        if (owner && ownedRun && notice.unread && (!cached || (cached.id === owner.sessionId &&
+            cached.created_at === owner.createdAt && finishing?.workspacePath === owner.workspace))) {
+          notifyBackgroundFinish(failure ? 'errors' : 'agent', owner, title);
+        }
       }
       // Initial queue reservation, owner checks and notification handling
       // above still need the live board. A load may already have removed
@@ -10857,10 +10965,8 @@ export function App() {
       (event.session_id === null || event.session_id === cur.board.activeSessionId) &&
       !quietOutcome(cur, event.session_id ?? cur.board.activeSessionId)
     ) {
-      const now = Date.now();
-      if (now - lastErrorNotifyAtRef.current > 1500) {
-        lastErrorNotifyAtRef.current = now;
-        const sessionId = event.session_id ?? cur.board.activeSessionId;
+      const sessionId = event.session_id ?? cur.board.activeSessionId;
+      if (claimErrorNotice(sessionId)) {
         notifySessionEvent('errors', { sessionTitle: activeSessionTitle() }, sessionId);
       }
     }
@@ -12879,6 +12985,11 @@ export function App() {
     update((s) => ({ ...s, moving: true, moveError: null }));
     try {
       const snapshot = await moveSession(target.sessionId, targetPath, reviewId);
+      const reviewed = inboxDraftOwners.current.get(target.sessionId);
+      const original = reviewed && closedOwner(cur, target.sessionId);
+      if (reviewed && original?.workspace === reviewed.workspace && original.createdAt === reviewed.createdAt) {
+        inboxDraftOwners.current.delete(target.sessionId);
+      }
       const displayedMoved =
         snapshot.session?.id === target.sessionId &&
         sameProjectPath(snapshot.workspace_path, targetPath);
@@ -14203,6 +14314,7 @@ export function App() {
       // deletion, Undo, and failed requests must all keep the editor intact.
       const cleanedDrafts = clearSessionDrafts(draftsRef.current, removedIds);
       if (cleanedDrafts !== draftsRef.current) {
+        for (const id of removedIds) inboxDraftOwners.current.delete(id);
         draftsRef.current = cleanedDrafts;
         setDraftsRevision((revision) => revision + 1);
       }
@@ -15277,6 +15389,7 @@ export function App() {
       fromHistory?: boolean;
       unseen?: InboxSessionRow;
       inboxArchive?: InboxArchive;
+      inboxProject?: InboxDestination;
       inboxTab?: TabDestination;
       restoredTab?: ClosedTab;
       backgroundTab?: BackgroundTab;
@@ -15288,9 +15401,9 @@ export function App() {
   ) {
     const fromMention = options.fromMention === true;
     const link = options.link;
-    const { unseen, inboxTab, inboxArchive } = options;
+    const { unseen, inboxTab, inboxArchive, inboxProject } = options;
     const displayArchive = !!inboxArchive || unseen?.archived || !!options.searchMatch?.archive;
-    let openingChat: AppState['openingChat'] = link || unseen || inboxTab || displayArchive || options.fromHistory || options.restoreArchived
+    let openingChat: AppState['openingChat'] = link || unseen || inboxTab || inboxProject || displayArchive || options.fromHistory || options.restoreArchived
       ? { id: sessionId } : undefined;
     const mount = replyMount.current;
     const source = document.activeElement;
@@ -15308,7 +15421,7 @@ export function App() {
     const currentOpening = () => {
       if (!openingChat) return true;
       if (!ownsOpening()) return false;
-      if ((!options.fromHistory && !unseen && !inboxTab && !displayArchive && !openingChat.awaitingReview) ||
+      if ((!options.fromHistory && !unseen && !inboxTab && !inboxProject && !displayArchive && !openingChat.awaitingReview) ||
           sameOrigin(ref.current)) return true;
       // The originating tab changed while the host was responding. Release
       // only our lock without activating or focusing another tab.
@@ -15344,6 +15457,25 @@ export function App() {
     if (link && !linkCurrent(cur, null)) {
       pushToast('error', 'Session unavailable.');
       return;
+    }
+    const projectRowCurrent = (s: AppState) => {
+      if (!inboxProject || !sameOrigin(s) || s.preferences.interfaceLayout !== 'inbox' ||
+          s.overview?.workspace_path !== s.board.workspacePath || !inboxProject.current() ||
+          inboxProject.sessionId !== sessionId || normalizeSessionId(sessionId) !== sessionId ||
+          sessionId === '00000000-0000-0000-0000-000000000000' || previousHidden.current.includes(sessionId) ||
+          s.pendingDelete?.hiddenIds.includes(sessionId)) return false;
+      const owner = closedOwner(s, sessionId);
+      const saved = readSessionState();
+      return owner?.workspace === inboxProject.workspace && owner.createdAt === inboxProject.createdAt &&
+        owner.workspace !== s.board.workspacePath && !!saved && [s.sessionUi, saved].every(ui =>
+          !isSessionArchived(ui, sessionId) && !isSessionHidden(ui, sessionId));
+    };
+    if (inboxProject) {
+      if (!projectRowCurrent(cur)) {
+        pushToast('info', 'This chat changed. Check the Inbox and try again.');
+        return;
+      }
+      rememberInboxDraft(inboxProject);
     }
     if (cur.pendingDelete !== null && cur.pendingDelete.hiddenIds.includes(sessionId)) {
       // T44: a session link whose target was just deleted reports the same
@@ -15387,6 +15519,13 @@ export function App() {
       if (inboxArchive.sessionId !== sessionId || !sameOrigin(cur) || !inboxArchive.current()) return;
       expected = inboxArchive;
     }
+    if (inboxProject) {
+      if (openingState.pendingDelete && !projectRowCurrent(cur)) {
+        pushToast('info', 'This chat changed. Check the Inbox and try again.');
+        return;
+      }
+      expected = inboxProject;
+    }
     if (unseen) {
       // The row may have been replaced while a pending deletion settled.
       // Confirm the exact root and project before asking the host to switch.
@@ -15427,7 +15566,7 @@ export function App() {
     // For live history use the current reviewed location, never an obsolete
     // tab path from before a move. Workers have no primary-chat receipt.
     if (options.fromHistory && !restored) expected = closedOwner(cur, sessionId) ?? undefined;
-    const historyState = options.fromHistory ? readSessionState() : null;
+    const historyState = options.fromHistory || inboxProject ? readSessionState() : null;
     if (options.fromHistory && (!historyState || historyExcluded(cur, sessionId, historyState) ||
         !sameOrigin(cur) || settingsActionLocked(cur) ||
         (sessionId !== cur.board.activeSessionId && historySwitchBlocked(cur)))) {
@@ -15543,7 +15682,8 @@ export function App() {
       if ((link || displayArchive) && (!expected || !verifiedHistoryDisplay(snapshot, sessionId, expected))) {
         throw new Error('Session unavailable.');
       }
-      if (((unseen && !displayArchive) || inboxTab) && (!expected || !verifiedHistoryDisplay(snapshot, sessionId, expected))) {
+      if (((unseen && !displayArchive) || inboxTab || inboxProject) &&
+          (!expected || !verifiedHistoryDisplay(snapshot, sessionId, expected))) {
         // A resolved open may already have switched the host. Never mark a
         // replacement read or attach its response to the requested chat.
         update(s => ({ ...s, pendingSessionId: null }));
@@ -15564,8 +15704,8 @@ export function App() {
         snapshot = display;
       }
       const latest = ref.current;
-      const saved = options.fromHistory ? readSessionState() : null;
-      const excluded = options.fromHistory && historyExcluded(latest, sessionId, saved);
+      const saved = options.fromHistory || inboxProject ? readSessionState() : null;
+      const excluded = inboxProject ? !projectRowCurrent(latest) : options.fromHistory && historyExcluded(latest, sessionId, saved);
       if (excluded) {
         if (!expected && !verifiedHistoryDisplay(snapshot, sessionId)) {
           throw new Error('The closed chat has moved or changed.');
@@ -15583,7 +15723,8 @@ export function App() {
           if (returned && verifiedHistoryDisplay(returned, back.id, back)) {
             if (displayNeedsReview() && !await waitForReview()) return;
             update(s => ({ ...s, pendingSessionId: null }));
-            pushToast('info', 'The chat is no longer available in history.');
+            pushToast('info', inboxProject ? 'This chat changed. Check the Inbox and try again.'
+              : 'The chat is no longer available in history.');
             return;
           }
           while (displayNeedsReview()) {
@@ -15654,8 +15795,10 @@ export function App() {
         pushToast('info', 'The matching message is no longer available.');
       }
       // T31: opening a cross-workspace session marks it read too.
-      clearSessionUnread(sessionId);
-      clearSessionUnread(snapshot.session?.id);
+      if (!inboxProject || !excluded) {
+        clearSessionUnread(sessionId);
+        clearSessionUnread(snapshot.session?.id);
+      }
       reconcileWorkbenchTab(sessionId);
       if (approvedArchive && project) void finishArchiveRestore(project.row, approvedArchive);
       void refreshProjects(true);
@@ -15686,7 +15829,7 @@ export function App() {
         // way; show the host's clean message (also for session-link chips —
         // never "unavailable") and keep the running turn + displayed session.
         pushToast('info', message);
-      } else if (unseen || inboxArchive) {
+      } else if (unseen || inboxArchive || inboxProject) {
         pushToast('error', 'Could not open this chat. Check the Inbox and try again.');
       } else if (options.fromHistory) {
         pushToast('error', changed ? 'This chat moved or changed. Removed from closed tabs.' :
@@ -17817,7 +17960,7 @@ export function App() {
     const hidden = cur.emptySessionIds.length
       ? hiddenEmptySessionIds(cur.emptySessionIds, emptyKeepStateFor(cur, draftsRef.current, queuesRef.current))
       : NO_SESSION_IDS;
-    const model = buildInboxModel(inboxInputForState(cur, draftsRef.current, hidden));
+    const model = buildInboxModel(inboxInputForState(cur, inboxDraftsFor(cur), hidden));
     const ids = unseenIdsOf(model);
     if (ids.length === 0) {
       pushToast('info', 'No unseen sessions.');
@@ -20789,7 +20932,7 @@ export function App() {
     request: PermissionRequest,
     choice: PermissionDecision | 'accept-all',
     feedback?: string,
-    reviewedOwner?: string,
+    decline?: { owner: string; scope: 'identical' | 'step' },
   ): Promise<{ ok: boolean; message?: string }> {
     const origin = ref.current;
     const mount = replyMount.current;
@@ -20817,15 +20960,20 @@ export function App() {
     }
 
     if (feedback !== undefined && choice !== 'deny') return { ok: false };
-    const reviewed = reviewedOwner !== undefined && choice === 'deny' && feedback === undefined &&
+    const reviewed = decline !== undefined && choice === 'deny' && feedback === undefined &&
       windowFocusedRef.current && !streamDocumentHidden() && !getContextMenuRequest() &&
       state.preferences.activeTabId === origin.preferences.activeTabId &&
-      reviewedDeclineOwner(origin, request) === reviewedOwner;
+      reviewedDeclineOwner(origin, request) === decline.owner;
+    // A step action is distinct from the ordinary Deny shortcut. If its
+    // reviewed owner is gone, leave the current request alone.
+    if (decline?.scope === 'step' && !reviewed) {
+      return { ok: false, message: 'Review the current request before responding.' };
+    }
     if (decision === 'deny' && origin.sessionJobs?.copyPermission === request) revokeJobCopy();
     const result = await permissionReplies.submit(request,
       () => feedback !== undefined
         ? denyPermissionWithFeedback(request.id, request.session_id, feedback)
-        : reviewed ? declineReviewedPermission(request.id, request.session_id)
+        : reviewed ? declineReviewedPermission(request.id, request.session_id, decline.scope)
         : replyPermission(request.id, decision),
       () => checkPermissionPending(request.id));
     if (result === 'discarded' || mount !== replyMount.current) return { ok: false };
@@ -23876,6 +24024,9 @@ export function App() {
   const onOpenInboxArchiveStable = useCallback((inboxArchive: InboxArchive) => {
     void handleOpenSession(inboxArchive.sessionId, { inboxArchive });
   }, []);
+  const onOpenInboxProjectStable = useCallback((inboxProject: InboxDestination) => {
+    void handleOpenSession(inboxProject.sessionId, { inboxProject });
+  }, []);
   const onOpenNewThreadDraftStable = useCallback(() => {
     // T71: the New thread draft row reopens the ephemeral draft from any view
     // or session (restoring the saved text + agent/model/access choices).
@@ -25858,9 +26009,13 @@ export function App() {
           permissionRequest.id, permissionRequest.session_id, true,
         ) === true && current();
       },
-      deny: () => handlePermissionDecision(permissionRequest, 'deny', undefined, declineOwner),
+      deny: () => handlePermissionDecision(permissionRequest, 'deny', undefined, { owner: declineOwner, scope: 'identical' }),
+      async denyStepReads() {
+        if (!current()) return { ok: false, message: 'Review the current request before responding.' };
+        return handlePermissionDecision(permissionRequest, 'deny', undefined, { owner: declineOwner, scope: 'step' });
+      },
     };
-  }, [permissionRequest, declineOwner]);
+  }, [permissionRequest, declineOwner, state.preferences.activeTabId]);
   const feedbackOption = useMemo<FeedbackOption | undefined>(() => {
     if (!permissionRequest || noteOwner === null) return;
     const mount = replyMount.current;
@@ -26503,7 +26658,7 @@ export function App() {
       null,
     // Only the open palette needs this partition. The keyboard handler reads
     // the current inbox independently at invocation time.
-    canUnseen: unseenIdsOf(buildInboxModel(inboxInputForState(state, draftsRef.current, hiddenEmptyIds))).length > 0,
+    canUnseen: unseenIdsOf(buildInboxModel(inboxInputForState(state, inboxDraftsFor(state), hiddenEmptyIds))).length > 0,
     canCycleVariant: board.reasoningVariants.length > 1,
     variantBlocked: reasoningBlocked,
     agentBlocked: selectionBlocked,
@@ -26571,6 +26726,8 @@ export function App() {
   // compatibility, limits and warnings stay unchanged.
   const media = useMemo(() => checked, [checked.input, checked.blocked, checked.warning, checked.command]);
   const unverifiedPrompt = state.unverifiedDraft?.sessionId === board.activeSessionId;
+  const inboxConflict = state.unverifiedDraft &&
+    inboxDraftOwners.current.get(state.unverifiedDraft.sessionId) === state.unverifiedDraft;
   const canSend =
     !unverifiedPrompt && workerParent === null &&
     !media.blocked && !state.selection && !state.switchingEffort &&
@@ -27673,6 +27830,8 @@ export function App() {
     state.preferences.interfaceLayout === 'inbox' &&
     state.phase === 'ready' &&
     !state.setupReconfigure;
+  const inboxDrafts = useMemo(() => inboxDraftsFor(state),
+    [draftsRevision, board.activeSession, board.sessions, board.workspacePath, state.overview]);
   // Share the fixed Mod+digit dispatch order, including exact duplicate
   // views and the active / running exceptions inside folded sections.
   const numberedTabs = state.phase === 'ready' && !state.setupReconfigure && !inboxLayoutActive &&
@@ -28856,7 +29015,9 @@ export function App() {
               canSend={canSend}
               locked={state.resyncing || unverifiedPrompt || !!state.forkRequest || !!state.retainedSubmission || !!state.openingChat}
               refreshInput={state.refreshEdit && ((input) => handleDraftChange(input, undefined, undefined, state.refreshEdit))}
-              lockedStatus={unverifiedPrompt ? 'Return to this window to verify the chat.' : state.retainedSubmission ? 'Waiting for acceptance…' : state.forkRequest ? 'Creating the fork…'
+              lockedStatus={unverifiedPrompt ? inboxConflict
+                ? 'Reopen the original chat in its project to recover the saved draft.'
+                : 'Return to this window to verify the chat.' : state.retainedSubmission ? 'Waiting for acceptance…' : state.forkRequest ? 'Creating the fork…'
                 : state.openingChat ? 'Opening chat…' : undefined}
               keepFocusWhileLocked={!!state.retainedSubmission || !!state.openingChat || unverifiedPrompt || (state.resyncing && state.keepPromptFocus)}
               focusSignal={editorFocusSignal}
@@ -29612,6 +29773,7 @@ export function App() {
             numberedTabs={numberedTabs && sidebarTabOrder}
             onOpenInboxTabs={inboxLayoutActive ? openInboxTabs : undefined}
             onOpenInboxArchive={onOpenInboxArchiveStable}
+            onOpenInboxProject={onOpenInboxProjectStable}
             inboxTabsDisabled={inboxLayoutActive && (modalOpen || !!inboxTabsBlocked(state))}
             reserveDock={state.view === 'workbench' && state.workspaceDock.open && !coveredWorkbench}
             onClosePreview={sidebarPeek.visible ? sidebarPeek.close : undefined}
@@ -29632,7 +29794,7 @@ export function App() {
             projectNames={state.projectNames}
             // Existing-chat draft text is shown in Inbox only. The side
             // rail keeps its separate new-thread row and empty-session filter.
-            drafts={inboxLayoutActive || board.activeSessionId === null ? draftsRef.current : undefined}
+            drafts={inboxLayoutActive || board.activeSessionId === null ? inboxDrafts : undefined}
             sessionAttachments={sessionAttachments}
             newThreadDraft={newThreadDraftRow}
             waitingSignals={inboxWaitingSignals}

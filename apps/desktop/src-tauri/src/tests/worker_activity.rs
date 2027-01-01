@@ -415,3 +415,181 @@ async fn worker_activity_groups_only_live_nested_explore_and_never_grants_a_help
     general.shutdown().await;
     main.shutdown().await;
 }
+
+fn worker_id(db: &SqliteRepository, parent: Uuid) -> Uuid {
+    let workers: Vec<_> = db
+        .list_sessions()
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.parent_id == Some(parent))
+        .collect();
+    assert_eq!(workers.len(), 1);
+    workers[0].id
+}
+
+fn contains_text(messages: &[Message], expected: &str) -> bool {
+    messages
+        .iter()
+        .flat_map(|m| &m.parts)
+        .any(|part| matches!(part, MessagePart::Text { text } if text == expected))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_foreground_worker_honors_a_restored_parent_rewind_but_ignores_a_peer_rewind() {
+    for peer in [false, true] {
+        let main = MockProvider::start(vec![
+            ScriptedTurn::new(subagent_tool_turn("inspect")),
+            ScriptedTurn::new(text_turn("parent report")),
+        ])
+        .await;
+        let (reply, release) = ScriptedTurn::gated(text_turn("worker answer"));
+        let child = MockProvider::start(vec![reply]).await;
+        let (fixture, runtime, _, target, _) = start(&main, &child).await;
+        wait_for_turn_requests(&child, 1, EVENT_TIMEOUT).await;
+        let id = serde_json::from_value::<Uuid>(target["chat"]["session_id"].clone()).unwrap();
+        let db = SqliteRepository::open(import_file_path(&fixture)).unwrap();
+        let worker = worker_id(&db, id);
+        let original = db.load_messages(id).unwrap();
+        let pending = db.load_messages(worker).unwrap();
+        assert_eq!(pending.len(), 1);
+        let target = if peer {
+            let follow =
+                Message::text(id, Role::User, "peer question", opencode_core::now_millis());
+            db.append_message(&follow).unwrap();
+            follow.id
+        } else {
+            original[0].id
+        };
+        db.apply_rewind(&db.plan_rewind_to_message(id, target).unwrap())
+            .unwrap();
+        if !peer {
+            for row in &original {
+                db.append_message(row).unwrap();
+            }
+        }
+        assert_eq!(db.load_messages(id).unwrap(), original);
+        release.send(()).unwrap();
+        wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+        let answers = db.load_messages(worker).unwrap();
+        let result = db.load_messages(id).unwrap();
+        assert_eq!(contains_text(&answers, "worker answer"), peer);
+        assert_eq!(contains_text(&result, "parent report"), peer);
+        if !peer {
+            assert_eq!(answers, pending);
+            assert_eq!(result, original);
+        }
+        runtime.shutdown().await;
+        child.shutdown().await;
+        main.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resumed_background_worker_tracks_the_current_launch_and_keeps_prior_answers() {
+    for withdraw in [false, true] {
+        let main = MockProvider::start(vec![
+            launch("research", false),
+            wait("research", 0),
+            ScriptedTurn::new(text_turn("first report")),
+            launch("research", true),
+            wait("research", 1),
+            ScriptedTurn::new(text_turn("second report")),
+        ])
+        .await;
+        let (reply, release) = ScriptedTurn::gated(text_turn("second answer"));
+        let child =
+            MockProvider::start(vec![ScriptedTurn::new(text_turn("first answer")), reply]).await;
+        let (fixture, runtime, _, target, _) = start(&main, &child).await;
+        wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+        let id = serde_json::from_value::<Uuid>(target["chat"]["session_id"].clone()).unwrap();
+        let db = SqliteRepository::open(import_file_path(&fixture)).unwrap();
+        let worker = worker_id(&db, id);
+        let previous = db.load_messages(id).unwrap();
+        assert!(contains_text(&previous, "first report"));
+        runtime.send_prompt("continue research").await.unwrap();
+        wait_for_turn_requests(&child, 2, EVENT_TIMEOUT).await;
+        wait_for_turn_requests(&main, 5, EVENT_TIMEOUT).await;
+        assert!(non_title_requests(&child)[1].contains("first answer"));
+        assert_eq!(worker_id(&db, id), worker);
+        let pending = db.load_messages(worker).unwrap();
+        assert!(contains_text(&pending, "first answer"));
+        if withdraw {
+            let message = db.load_messages(id).unwrap()[previous.len()].id;
+            db.apply_rewind(&db.plan_rewind_to_message(id, message).unwrap())
+                .unwrap();
+        } else {
+            // The last launch ended. Its old receipt must not own the new turn.
+            db.save_message(&previous[0]).unwrap();
+        }
+        release.send(()).unwrap();
+        wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+        let answers = db.load_messages(worker).unwrap();
+        let result = db.load_messages(id).unwrap();
+        assert_eq!(contains_text(&answers, "second answer"), !withdraw);
+        assert_eq!(contains_text(&result, "second report"), !withdraw);
+        if withdraw {
+            assert_eq!(answers, pending);
+            assert_eq!(result, previous);
+        }
+        runtime.shutdown().await;
+        child.shutdown().await;
+        main.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_nested_worker_checks_both_the_immediate_and_primary_prompts() {
+    for root in [false, true] {
+        let main = MockProvider::start(vec![
+            ScriptedTurn::new(general_tool_turn("investigate")),
+            ScriptedTurn::new(text_turn("root continued")),
+        ])
+        .await;
+        let general = MockProvider::start(vec![
+            ScriptedTurn::new(subagent_tool_turn("inspect")),
+            ScriptedTurn::new(text_turn("late general answer")),
+        ])
+        .await;
+        let (answer, release) = ScriptedTurn::gated(text_turn("late lookup"));
+        let explore = MockProvider::start(vec![answer]).await;
+        let fixture = general_provider_fixture(
+            &main,
+            &general,
+            &explore,
+            &main,
+            Some("agent-model"),
+            Some("general-model"),
+        );
+        let config = std::fs::read_to_string(&fixture.paths.global_config).unwrap();
+        std::fs::write(
+            &fixture.paths.global_config,
+            format!("{config}\n[experimental]\nsubagent_depth = 2\n"),
+        )
+        .unwrap();
+        let (runtime, _) = start_runtime(&fixture).await;
+        let id = runtime.new_session().await.unwrap().session.id;
+        runtime.send_prompt("delegate").await.unwrap();
+        wait_for_turn_requests(&explore, 1, EVENT_TIMEOUT).await;
+        let db = SqliteRepository::open(import_file_path(&fixture)).unwrap();
+        let worker = worker_id(&db, id);
+        let lookup = worker_id(&db, worker);
+        let before = db.load_messages(worker).unwrap();
+        let pending = db.load_messages(lookup).unwrap();
+        let owner = if root { id } else { worker };
+        db.save_message(&db.load_messages(owner).unwrap()[0])
+            .unwrap();
+        release.send(()).unwrap();
+        wait_until_idle(&runtime, EVENT_TIMEOUT).await;
+        assert_eq!(db.load_messages(lookup).unwrap(), pending);
+        assert_eq!(db.load_messages(worker).unwrap(), before);
+        assert_eq!(non_title_requests(&general).len(), 1);
+        assert_eq!(
+            contains_text(&db.load_messages(id).unwrap(), "root continued"),
+            !root
+        );
+        runtime.shutdown().await;
+        explore.shutdown().await;
+        general.shutdown().await;
+        main.shutdown().await;
+    }
+}

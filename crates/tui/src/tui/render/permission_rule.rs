@@ -92,6 +92,7 @@ pub(super) fn draw(
     PermissionViewport {
         id: request.id,
         menu: None,
+        step_reads: false,
         choices: None,
         press: None,
         width: inner.width,

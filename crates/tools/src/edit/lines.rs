@@ -19,7 +19,7 @@ pub(super) fn ending(text: &str, fallback: &'static str) -> (&'static str, bool)
     (dominant, crlf > 0 && bare > 0)
 }
 
-pub(super) fn append(
+pub(crate) fn append(
     output: &mut String,
     region: &str,
     replacement: &str,

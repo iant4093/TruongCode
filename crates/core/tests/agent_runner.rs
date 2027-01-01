@@ -3144,6 +3144,42 @@ async fn a_known_spelling_gets_a_paired_error_and_only_the_new_call_runs() {
 }
 
 #[tokio::test]
+async fn patch_hint_requires_a_visible_tool_and_never_executes_the_old_arguments() {
+    for mode in [AgentMode::Build, AgentMode::Plan, AgentMode::Explore] {
+        let (patch, calls) =
+            mock_tool_with_output("apply_patch", false, vec![], ToolOutput::text("changed"));
+        let mut h = harness(
+            Options::new(vec![
+                Script::ok(vec![
+                    call_start("p", "patch"),
+                    call_args("p", r#"{"patchText":"PRIVATE"}"#),
+                    done(),
+                ]),
+                Script::ok(vec![text("done"), done()]),
+            ])
+            .with_mode(mode)
+            .with_tools(vec![patch]),
+        );
+        h.run("patch test").await.unwrap();
+        let results = tool_completed(h.events());
+        assert_eq!(results.len(), 1);
+        let result = &results[0];
+        assert!(result.is_error && !result.cancelled);
+        assert_eq!(result.name, "patch");
+        assert!(!result.output.contains("PRIVATE"));
+        if mode == AgentMode::Build {
+            assert!(
+                result.output.contains("Nothing ran") && result.output.contains("`apply_patch`")
+            );
+        } else {
+            assert_eq!(result.output, "Unknown tool: patch");
+        }
+        assert!(calls.lock().unwrap().is_empty());
+        assert_tool_calls_paired(&h.messages());
+    }
+}
+
+#[tokio::test]
 async fn name_hints_respect_the_current_mode_exact_tool_and_denied_names() {
     for (name, mode, exact, denied, expected) in [
         (
