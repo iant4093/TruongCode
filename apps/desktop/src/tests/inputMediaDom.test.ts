@@ -9,7 +9,7 @@ import { getContextMenuRequest, hideContextMenu } from '../components/ContextMen
 import type { AgentEvent, ComposerCommand, WorkspaceSnapshot } from '../contract';
 import { model, session, snapshot, userMessage, SESSION_ID } from './fixtures';
 import { DEFAULT_PREFERENCES, savePreferences } from '../lib/preferences';
-import { loadDrafts, draftStorageKey, savePromptHistory } from '../lib/drafts';
+import { loadDraftState, loadDrafts, draftStorageKey, savePromptHistory } from '../lib/drafts';
 
 // Record only shape, never a media body, file path or raw invoke payload.
 const bridge = vi.hoisted(() => ({
@@ -2246,7 +2246,25 @@ it.each(['late', 'bootstrap', 'replacement', 'legacy'] as const)(
     }
     expect(count()).toBe(delivery === 'replacement' || delivery === 'legacy' ? 0 : 1);
     expect(followUp.isConnected).toBe(delivery !== 'replacement' && delivery !== 'legacy');
-    expect(input().value).toBe('Follow up');
+    const saved = loadDraftState();
+    expect(saved.drafts[draftStorageKey(firstRow.id)]).toBe('Follow up');
+    if (delivery === 'legacy') {
+      expect(saved.owners.has(firstRow.id)).toBe(false);
+    } else {
+      expect(saved.owners.get(firstRow.id)).toEqual({
+        kind: 'chat', sessionId: firstRow.id, workspace: displayed.workspace_path, createdAt: firstRow.created_at,
+      });
+    }
+    if (delivery === 'replacement') {
+      expect(input().value).toBe('');
+      expect(input().readOnly || input().disabled).toBe(true);
+      expect(container.textContent).not.toContain('Follow up');
+      await act(async () => container.querySelector<HTMLElement>('.steer-recovery summary')!.click());
+      expect(container.querySelector('[aria-label="Saved draft"]')?.textContent).toBe('Follow up');
+      expect(input().value).toBe('');
+    } else {
+      expect(input().value).toBe('Follow up');
+    }
     expect(JSON.stringify(localStorage)).not.toContain('Staged follow-up only');
     expect(sent).toHaveLength(1);
   },

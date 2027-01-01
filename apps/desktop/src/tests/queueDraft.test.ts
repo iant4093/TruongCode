@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
-  DRAFTS_STORAGE_KEY, draftForSessionId, draftStorageKey, loadDrafts, MAX_DRAFT_LENGTH, saveDrafts,
+  DRAFTS_STORAGE_KEY, draftForSessionId, draftStorageKey, loadDrafts, loadDraftState, MAX_DRAFT_LENGTH,
+  saveDrafts, saveNamedDraft,
 } from '../lib/drafts';
 import {
   canReturnToDraft, enqueuePrompt, FOLLOWUPS_STORAGE_KEY, loadQueueStore, parseQueueStore,
@@ -281,6 +282,36 @@ describe('return ordinary unsent input to the draft', () => {
     expect(saved()).toBe('Other window');
     expect(rows()[1].text).toBe(item.text);
     expect(rows().every(row => row.heldOnRestore)).toBe(true);
+  });
+
+  it('binds a returned question to its reviewed chat and refuses a matching replacement', () => {
+    const { storage, move, before, values } = fixture();
+    const separate = fixture();
+    expect(typeof move()).toBe('object');
+    expect(loadDraftState(storage).owners.get(id)).toEqual(owner);
+    const other = { ...owner, createdAt: 17 };
+    expect(saveNamedDraft(id, before, 'Edited', loadDrafts(separate.storage), separate.storage, other)).toBe(true);
+    expect(saveNamedDraft(id, 'Edited', before, loadDrafts(separate.storage), separate.storage, other)).toBe(true);
+    const original = new Map(separate.values);
+    expect(separate.move()).toBe('changed');
+    expect(separate.values).toEqual(original);
+    expect(values.get(FOLLOWUPS_STORAGE_KEY)).not.toBe(original.get(FOLLOWUPS_STORAGE_KEY));
+  });
+
+  it.each([false, true])('restores the original owner on a failed queue write (bound=%s)', bound => {
+    const { storage, before, move } = fixture();
+    if (bound) {
+      expect(saveNamedDraft(id, before, 'Edited', loadDrafts(storage), storage, owner)).toBe(true);
+      expect(saveNamedDraft(id, 'Edited', before, loadDrafts(storage), storage, owner)).toBe(true);
+    }
+    const original = loadDraftState(storage);
+    const write = storage.setItem;
+    storage.setItem = (slot, value) => {
+      if (slot === FOLLOWUPS_STORAGE_KEY && JSON.parse(value).queues[key]?.length === 2) throw Error('Write refused');
+      write(slot, value);
+    };
+    expect(move()).toBe('changed');
+    expect(loadDraftState(storage)).toEqual(original);
   });
 
   it('rejects a changed owner or store before publishing any partial draft', () => {

@@ -8,6 +8,21 @@ import type {
   SessionDto,
   WorkspaceSnapshot,
 } from '../contract';
+import { loadDraftState, replaceSavedDraft, type DraftMap } from '../lib/drafts';
+
+// Model a second editor's per-chat writes, including removal. A legacy
+// bulk rewrite would discard a reviewed draft's workspace and creation time.
+export function writeOtherDrafts(next: DraftMap) {
+  const { drafts, owners } = loadDraftState();
+  for (const key of new Set([...Object.keys(drafts), ...Object.keys(next)])) {
+    if (drafts[key] === next[key]) continue;
+    const id = key.slice('session:'.length);
+    if (!key.startsWith('session:') ||
+        !replaceSavedDraft(id, drafts[key] ?? '', next[key] ?? '', localStorage, owners.get(id))) {
+      throw new Error('Competing draft update failed');
+    }
+  }
+}
 
 export const SESSION_ID = '11111111-1111-4111-8111-111111111111';
 export const SESSION_ID_2 = '22222222-2222-4222-8222-222222222222';

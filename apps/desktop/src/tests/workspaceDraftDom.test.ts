@@ -15,7 +15,7 @@ import { setFieldValue } from '../lib/fieldEdit';
 import * as revisions from '../lib/reviewCommentRevision';
 import { NEW_THREAD_DRAFT_STORAGE_KEY } from '../lib/newThreadDraft';
 import { WORKSPACE_DRAFTS_KEY, draftAt, loadWorkspaceDrafts, saveWorkspaceDrafts } from '../lib/workspaceDrafts';
-import { model, session, snapshot, SESSION_ID, SESSION_ID_2 } from './fixtures';
+import { writeOtherDrafts, model, session, snapshot, SESSION_ID, SESSION_ID_2 } from './fixtures';
 
 const bridge = vi.hoisted(() => ({
   invoke: vi.fn(), send: vi.fn(), restore: vi.fn(),
@@ -225,7 +225,7 @@ describe('unsent draft edits across saved tabs', () => {
     await type('Local');
     const field = input();
     const foreign = { 'session:third': 'Newer words', 'session:fourth': 'New chat' };
-    saveDrafts({ [current]: 'Local', ...foreign });
+    writeOtherDrafts({ [current]: 'Local', ...foreign });
     if (notify) await act(async () => {
       window.dispatchEvent(new StorageEvent('storage', {
         key: DRAFTS_STORAGE_KEY, newValue: localStorage.getItem(DRAFTS_STORAGE_KEY),
@@ -245,7 +245,7 @@ describe('unsent draft edits across saved tabs', () => {
     await type('Initial');
     const field = input();
     const changed = { ['session:' + SESSION_ID]: 'Other window', ['session:' + SESSION_ID_2]: 'Other chat' };
-    saveDrafts(changed);
+    writeOtherDrafts(changed);
     await edit('Local text', 0);
     await edit('Local text continued');
     expect(input()).toBe(field);
@@ -273,7 +273,7 @@ describe('unsent draft edits across saved tabs', () => {
       spy.mockRestore();
     }
     const peer = { ['session:' + SESSION_ID_2]: 'Revised' };
-    saveDrafts({ ...peer, ['session:' + SESSION_ID]: 'Saved' });
+    writeOtherDrafts({ ...peer, ['session:' + SESSION_ID]: 'Saved' });
     await edit('In memory and on disk');
     expect(loadDrafts()).toEqual({ ...peer, ['session:' + SESSION_ID]: 'In memory and on disk' });
     expectNoSideEffects();
@@ -428,8 +428,19 @@ describe('unsent draft edits across saved tabs', () => {
         root = createRoot(container);
         await mount();
       }
-      expect(await key()).toBe(false);
-      expect(input().value).toBe('current');
+      if (reason === 'owner') {
+        // Block native undo from inserting the other chat's edit too.
+        expect(await key()).toBe(true);
+        expect(input().value).toBe('');
+        expect(input().readOnly || input().disabled).toBe(true);
+        expect(container.textContent).not.toContain('current');
+        await click('.steer-recovery summary');
+        expect(container.querySelector('[aria-label="Saved draft"]')?.textContent).toBe('current');
+        expect(loadDrafts()['session:' + SESSION_ID]).toBe('current');
+      } else {
+        expect(await key()).toBe(false);
+        expect(input().value).toBe('current');
+      }
       expect(JSON.stringify(localStorage)).not.toContain('prior value');
       expectNoSideEffects();
     });

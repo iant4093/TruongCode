@@ -1247,3 +1247,271 @@ async fn blocked_deletion_rejects_a_link_to_a_regular_file_or_its_parent() {
     assert_eq!(fixture.read("plain"), "independent");
     assert_eq!(std::fs::read_link(&slot).unwrap(), target);
 }
+
+#[tokio::test]
+async fn initial_ignored_file_never_becomes_a_deletion_record() {
+    for ephemeral in [false, true] {
+        let fixture = fixture().await;
+        fixture.write(".gitignore", "*.local\n");
+        let private = fixture.write("existing.local", "keep me");
+        let editable = fixture.write("selected", "original");
+        let paths = [editable.clone(), private];
+        let capture = if ephemeral {
+            fixture
+                .manager
+                .snapshot_ephemeral(fixture.session_id, Uuid::new_v4(), &paths)
+                .await
+        } else {
+            fixture
+                .manager
+                .snapshot(fixture.session_id, Uuid::new_v4(), &paths)
+                .await
+        };
+        assert!(matches!(capture, Err(SnapshotError::Git(_))), "{capture:?}");
+        assert!(fixture
+            .manager
+            .latest(fixture.session_id)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(!fixture.git(&["ls-files"]).contains("existing.local"));
+        assert_eq!(fixture.read("existing.local"), "keep me");
+        // A genuinely absent file is still a valid undo target.
+        let next = fixture
+            .manager
+            .snapshot(
+                fixture.session_id,
+                Uuid::new_v4(),
+                &[editable, PathBuf::from("new.txt")],
+            )
+            .await
+            .unwrap();
+        fixture.write("selected", "modified");
+        fixture.write("new.txt", "fresh");
+        fixture.manager.restore(next.id).await.unwrap();
+        assert_eq!(fixture.read("selected"), "original");
+        assert_eq!(fixture.read("existing.local"), "keep me");
+        assert!(!fixture.workspace.join("new.txt").exists());
+    }
+}
+
+fn make_nested_checkout(fixture: &Fixture) {
+    let dir = fixture.workspace.join("nested");
+    std::fs::create_dir(&dir).unwrap();
+    let hooks = fixture._root.path().join("empty");
+    std::fs::create_dir(&hooks).unwrap();
+    for args in [
+        &["init", "--quiet"][..],
+        &[
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "--no-gpg-sign",
+            "-m",
+            "local fixture",
+        ],
+    ] {
+        let result = Command::new("git")
+            .current_dir(&dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                fixture._root.path().join("no-user-config"),
+            )
+            .env("GIT_TEMPLATE_DIR", &hooks)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    }
+}
+
+#[tokio::test]
+async fn initial_and_incremental_captures_refuse_files_hidden_by_a_gitlink() {
+    let fixture = fixture().await;
+    make_nested_checkout(&fixture);
+    let nested = fixture.write("nested/dirty", "local changes");
+    assert!(fixture
+        .manager
+        .snapshot(
+            fixture.session_id,
+            Uuid::new_v4(),
+            std::slice::from_ref(&nested)
+        )
+        .await
+        .is_err());
+    assert!(fixture
+        .manager
+        .latest(fixture.session_id)
+        .await
+        .unwrap()
+        .is_none());
+    let plain = fixture.write("plain", "ordinary");
+    let first = fixture
+        .manager
+        .snapshot(
+            fixture.session_id,
+            Uuid::new_v4(),
+            std::slice::from_ref(&plain),
+        )
+        .await
+        .unwrap();
+    let dirty_again = fixture.write("nested/dirty", "new changes");
+    let second = fixture
+        .manager
+        .snapshot(fixture.session_id, Uuid::new_v4(), &[])
+        .await
+        .unwrap();
+    assert_eq!(first.git_tree_oid, second.git_tree_oid);
+    assert!(!fixture
+        .tree_names(&first.git_tree_oid)
+        .iter()
+        .any(|name| name.starts_with("nested/")));
+    assert!(fixture
+        .manager
+        .snapshot_ephemeral(fixture.session_id, Uuid::new_v4(), &[dirty_again])
+        .await
+        .is_err());
+    assert!(fixture
+        .manager
+        .snapshot(
+            fixture.session_id,
+            Uuid::new_v4(),
+            &[PathBuf::from("nested/future")]
+        )
+        .await
+        .is_err());
+    assert_eq!(fixture.read("nested/dirty"), "new changes");
+    assert!(fixture
+        .manager
+        .latest(fixture.session_id)
+        .await
+        .unwrap()
+        .is_some_and(|saved| saved == first || saved == second));
+    assert!(!fixture.workspace.join(".git").exists());
+}
+
+#[tokio::test]
+async fn legacy_gitlink_child_cannot_delete_a_file_even_after_the_checkout_is_replaced() {
+    let fixture = fixture().await;
+    make_nested_checkout(&fixture);
+    let saved = fixture
+        .manager
+        .snapshot(fixture.session_id, Uuid::new_v4(), &[])
+        .await
+        .unwrap();
+    assert!(fixture
+        .git(&["ls-tree", "-r", &saved.git_tree_oid])
+        .contains("160000 commit"));
+    std::fs::rename(
+        fixture.workspace.join("nested"),
+        fixture._root.path().join("previous"),
+    )
+    .unwrap();
+    fixture.write("nested/dirty", "unrelated contents");
+    fixture.write("future", "must survive");
+    emulate_older_record(&fixture, saved.id, &["future", "nested/dirty"]);
+    assert!(fixture.manager.restore(saved.id).await.is_err());
+    assert_eq!(fixture.read("future"), "must survive");
+    assert_eq!(fixture.read("nested/dirty"), "unrelated contents");
+}
+
+#[tokio::test]
+async fn ignored_files_survive_legacy_undo_even_when_the_ignore_rule_was_removed() {
+    for old in [true, false] {
+        let fixture = fixture().await;
+        let keep = fixture.write("ordinary", "before");
+        fixture.write(".gitignore", "*.other\n");
+        let path = "src/sub/local.tmp";
+        if old {
+            fixture.write("src/.gitignore", "sub/*.tmp\n");
+            fixture.write(path, "original private work");
+        }
+        let mut record = fixture
+            .manager
+            .snapshot(fixture.session_id, Uuid::new_v4(), &[keep])
+            .await
+            .unwrap();
+        if old {
+            std::fs::remove_file(fixture.workspace.join("src/.gitignore")).unwrap();
+        } else {
+            fixture.write("src/.gitignore", "sub/*.tmp\n");
+        }
+        fixture.write(path, "current private work");
+        fixture.write("ordinary", "after");
+        let affected = ["ordinary", path];
+        emulate_older_record(&fixture, record.id, &affected);
+        record.files = affected.into_iter().map(str::to_owned).collect();
+        for attempt in [
+            fixture.manager.restore(record.id).await,
+            fixture.manager.restore_record(&record).await,
+        ] {
+            assert!(
+                matches!(attempt,Err(SnapshotError::Other(ref msg)) if msg.contains("ignored")),
+                "{attempt:?}"
+            );
+            assert_eq!(fixture.read(path), "current private work");
+            assert_eq!(fixture.read("ordinary"), "after");
+        }
+    }
+}
+
+#[tokio::test]
+async fn ignore_rules_allow_negations_and_unusual_new_names_in_one_undo() {
+    let fixture = fixture().await;
+    fixture.write(".gitignore", "*.tmp\n");
+    fixture.write("src/.gitignore", "!keep.tmp\n");
+    fixture.write("src/untouched.tmp", "excluded");
+    let names = &[
+        PathBuf::from("src/keep.tmp"),
+        PathBuf::from("src/[abc] two"),
+        PathBuf::from("日本語"),
+        #[cfg(unix)]
+        PathBuf::from(":leading\nnewline"),
+    ];
+    let record = fixture
+        .manager
+        .snapshot_ephemeral(fixture.session_id, Uuid::new_v4(), names)
+        .await
+        .unwrap();
+    for name in names {
+        fixture.write(name.to_str().unwrap(), "new");
+    }
+    fixture.manager.restore(record.id).await.unwrap();
+    for name in names {
+        assert!(!fixture.workspace.join(name).exists(), "{name:?}");
+    }
+    assert_eq!(fixture.read("src/untouched.tmp"), "excluded");
+}
+
+#[tokio::test]
+async fn ignored_nonexistent_names_do_not_block_unrelated_restoration() {
+    let fixture = fixture().await;
+    let before = fixture.write("present", "before");
+    let record = fixture
+        .manager
+        .snapshot(
+            fixture.session_id,
+            Uuid::new_v4(),
+            &[before, PathBuf::from("new/ignored")],
+        )
+        .await
+        .unwrap();
+    fixture.write(".gitignore", "new/\n");
+    fixture.write("present", "after");
+    fixture.manager.restore(record.id).await.unwrap();
+    assert_eq!(fixture.read("present"), "before");
+    assert!(!fixture.workspace.join("new").exists());
+}

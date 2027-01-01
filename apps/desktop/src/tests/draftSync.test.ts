@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { DRAFT_REVISION, newDraftRevision } from '../lib/draftRevision';
 import {
   DRAFTS_STORAGE_KEY, draftRecord, loadDrafts, removeSavedDrafts, replaceSavedDraft,
-  retireLegacyDraft, saveDrafts, saveNamedDraft,
+  rebindSavedDraft, retireLegacyDraft, saveDrafts, saveNamedDraft,
 } from '../lib/drafts';
 import { writeNamedDraft, type DraftStorage } from '../lib/draftSync';
 import type { withReviewRevision } from '../lib/reviewCommentRevision';
@@ -150,4 +150,28 @@ describe('a shared named draft revision', () => {
     expect(driver.state.committed).toEqual([]);
     expect(driver.data.size).toBe(0);
   });
+});
+
+it('keeps the owner when another page edits back to the original bytes under a newer revision', async () => {
+  const driver = fixture();
+  const owner = { kind: 'chat', sessionId: id, workspace: '/old', createdAt: 7 } as const;
+  const other = { ...owner, workspace: '/new' };
+  const edit = (from: string, to: string) =>
+    writeNamedDraft(s => saveNamedDraft(id, from, to, { [key]: from }, s, owner), driver);
+  expect(await edit('', 'A')).toEqual({ ok: true, value: true });
+  expect(await edit('A', 'B')).toEqual({ ok: true, value: true });
+  expect(await edit('B', 'A')).toEqual({ ok: true, value: true });
+  const stored = driver.storage.getItem(DRAFTS_STORAGE_KEY);
+  expect(await writeNamedDraft(s => replaceSavedDraft(id, 'A', 'Other', s, other), driver))
+    .toEqual({ ok: true, value: null });
+  expect(driver.storage.getItem(DRAFTS_STORAGE_KEY)).toBe(stored);
+  expect(driver.state.committed).toHaveLength(3);
+  expect(await writeNamedDraft(s => rebindSavedDraft(owner, other, 'A', s), driver))
+    .toEqual({ ok: true, value: true });
+  expect(await edit('A', '')).toEqual({ ok: true, value: false });
+  const record = draftRecord(driver.storage.getItem(DRAFTS_STORAGE_KEY));
+  expect(record?.owners.get(id)).toEqual(other);
+  expect(record?.drafts).toEqual({ [key]: 'A' });
+  expect(record?.revision).toBe(driver.state.revision);
+  expect(driver.state.committed).toHaveLength(4);
 });

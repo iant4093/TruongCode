@@ -2197,7 +2197,7 @@ impl AgentRunner {
             _ => Vec::new(),
         };
         let mut jobs = super::foreground_wait::Wait::new(if prompt.is_some() {
-            self.job_wait
+            self.job_wait.clone()
         } else {
             None
         });
@@ -2305,7 +2305,7 @@ impl AgentRunner {
                     continuation.reset();
                 }
                 if jobs.reserve_last_call() {
-                    jobs.wait_for_shells(self, true)
+                    jobs.wait_for_shells(self, true, None)
                         .await
                         .map_err(|err| self.abort_turn(steps, err))?;
                 }
@@ -3021,9 +3021,13 @@ impl AgentRunner {
                             ));
                         }
                         if steps < max_steps && !config.cancel.is_cancelled() {
-                            jobs.wait_for_shells(self, steps + 1 == max_steps)
-                                .await
-                                .map_err(|err| self.abort_turn(steps, err))?;
+                            jobs.wait_for_shells(
+                                self,
+                                steps + 1 == max_steps,
+                                last_assistant.as_ref(),
+                            )
+                            .await
+                            .map_err(|err| self.abort_turn(steps, err))?;
                             if config.cancel.is_cancelled() {
                                 return Ok(self.finish_turn(
                                     steps,

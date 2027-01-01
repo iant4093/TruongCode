@@ -6,7 +6,7 @@ import { App } from '../App';
 import { PromptHistory } from '../components/PromptHistory';
 import { ShellComposer } from '../components/ShellComposer';
 import type { AgentEvent } from '../contract';
-import { MAX_DRAFT_LENGTH, PROMPT_HISTORY_STORAGE_KEY, loadPromptHistory } from '../lib/drafts';
+import { MAX_DRAFT_LENGTH, PROMPT_HISTORY_STORAGE_KEY, draftStorageKey, loadDraftState, loadPromptHistory } from '../lib/drafts';
 import { enqueuePrompt, saveQueueStore } from '../lib/followups';
 import { setFieldValue } from '../lib/fieldEdit';
 import { observeMousePosition } from '../lib/mousePosition';
@@ -668,6 +668,7 @@ describe('plain Up and Down sent-prompt recall', () => {
       ? snapshot({ workspace_path: current, session: shown, sessions: [shown] })
       : fallback(cmd));
     await mount();
+    const owner = { kind: 'chat', sessionId: SESSION_ID, workspace: current, createdAt: shown.created_at };
     type(editor(), 'Unsaved in the old chat');
     editor().setSelectionRange(0, 0);
     expect(key(editor(), 'ArrowUp')).toBe(true);
@@ -678,7 +679,16 @@ describe('plain Up and Down sent-prompt recall', () => {
       type: 'turn_finished', session_id: SESSION_ID, reason: 'completed', steps: 1,
     } }); });
     expect(editor().value).toBe('');
-    expect(key(editor(), 'ArrowDown')).toBe(false);
+    expect(editor().readOnly || editor().disabled).toBe(true);
+    expect(key(editor(), 'ArrowDown')).toBe(true);
+    expect(editor().value).toBe('');
+    expect(container.textContent).not.toContain('Unsaved in the old chat');
+    await act(async () => container.querySelector<HTMLElement>('.steer-recovery summary')!.click());
+    expect(container.querySelector('[aria-label="Saved draft"]')?.textContent).toBe('Unsaved in the old chat');
+    expect(editor().value).toBe('');
+    const saved = loadDraftState();
+    expect(saved.drafts[draftStorageKey(SESSION_ID)]).toBe('Unsaved in the old chat');
+    expect(saved.owners.get(SESSION_ID)).toEqual(owner);
     noSend();
   });
 

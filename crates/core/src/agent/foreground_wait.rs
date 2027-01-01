@@ -11,16 +11,20 @@ use std::{collections::HashSet, future::Future, time::Duration};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-#[derive(Clone, Copy)]
+mod held;
+pub(super) use held::Held;
+
+#[derive(Clone)]
 pub(super) enum Policy {
     /// The caller asked to wait for all foreground-owned work.
     Foreground(Duration),
     /// Subagents clean up their shells on return. Join only finite jobs.
-    Worker,
+    Worker(Option<Held>),
 }
 
 pub(super) struct Wait {
     worker: bool,
+    held: Option<Held>,
     remaining: Option<Duration>,
     final_join_started: bool,
     // Bound to freshly generated assistant message IDs, not tool names,
@@ -31,7 +35,11 @@ pub(super) struct Wait {
 impl Wait {
     pub(super) fn new(policy: Option<Policy>) -> Self {
         Self {
-            worker: matches!(policy, Some(Policy::Worker)),
+            worker: matches!(policy, Some(Policy::Worker(_))),
+            held: match policy.as_ref() {
+                Some(Policy::Worker(held)) => held.clone(),
+                _ => None,
+            },
             remaining: match policy {
                 Some(Policy::Foreground(budget)) => Some(budget),
                 _ => None,
@@ -124,6 +132,7 @@ impl Wait {
         &mut self,
         runner: &AgentRunner,
         last_answer: bool,
+        completed: Option<&crate::Message>,
     ) -> Result<(), AgentError> {
         self.final_join_started |= last_answer;
         if !self.enabled() || runner.pending_steers() != 0 || runner.is_cancelled() {
@@ -146,6 +155,11 @@ impl Wait {
         }
         if pending.is_empty() {
             return Ok(());
+        }
+        // Only an actual wait after a completed prose response establishes
+        // prior output. Reserving a step after tools does not.
+        if let (Some(held), Some(message)) = (&self.held, completed) {
+            held.remember(&runner.config.store, message);
         }
         let worker = self.worker;
         let mut completions = pending

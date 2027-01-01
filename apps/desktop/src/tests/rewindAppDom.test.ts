@@ -8,7 +8,7 @@ import { PROMPT_HISTORY_STORAGE_KEY, draftStorageKey, loadDrafts, saveDrafts } f
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { FOLLOWUPS_STORAGE_KEY, loadQueueStore, queueStorageKey, saveQueueStore } from '../lib/followups';
 import { REWIND_CHANGED, REWIND_QUEUE, REWIND_RECOVERY, REWOUND_TOAST } from '../lib/messageHistory';
-import { SESSION_ID, SESSION_ID_2, assistantMessage, session, snapshot, textPart, userMessage } from './fixtures';
+import { writeOtherDrafts, SESSION_ID, SESSION_ID_2, assistantMessage, session, snapshot, textPart, userMessage } from './fixtures';
 
 const bridge = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -876,7 +876,7 @@ it('rejects a stale completion and preserves newer storage during a pending revi
   const owner = draftStorageKey(SESSION_ID);
   const other = draftStorageKey(SESSION_ID_2);
   const changed = { [owner]: 'From another window', [other]: 'Another draft' };
-  saveDrafts(changed);
+  writeOtherDrafts(changed);
   await click('.composer-popup-row[aria-label="/undo turn"]');
   expect(composer().value).toBe('/undo');
   expect(loadDrafts()).toEqual(changed);
@@ -884,7 +884,7 @@ it('rejects a stale completion and preserves newer storage during a pending revi
   await draft('/undo turn');
   await key('Enter', composer());
   expect(get(confirm)?.textContent).toBe('Undo');
-  saveDrafts(changed);
+  writeOtherDrafts(changed);
   await click(confirm);
   expect(undo).toHaveBeenCalledOnce();
   expect(get(bar)).not.toBeNull();

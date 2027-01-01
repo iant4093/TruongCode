@@ -952,6 +952,99 @@ async fn list_limits_depth_and_produces_deterministic_tree() {
 }
 
 #[tokio::test]
+async fn list_marks_safe_directory_links_without_descending_and_filters_before_paging() {
+    #[cfg(unix)]
+    use std::os::unix::fs::{symlink as dir_link, symlink as file_link};
+    #[cfg(windows)]
+    use std::os::windows::fs::{symlink_dir as dir_link, symlink_file as file_link};
+
+    let temp = TempDir::new().unwrap();
+    let other = TempDir::new().unwrap();
+    let root = temp.path();
+    write_file(root, "real/sub/leaf.txt", "leaf");
+    write_file(root, "denied/child/private.txt", "private");
+    write_file(other.path(), "foreign.txt", "outside");
+    write_file(root, ".git/objects/internal", "private");
+    dir_link(root.join("real/sub"), root.join("directory")).unwrap();
+    file_link(root.join("real/sub/leaf.txt"), root.join("file")).unwrap();
+    dir_link(root.join("directory"), root.join("chain")).unwrap();
+    dir_link(root.join("denied/child"), root.join("a-child")).unwrap();
+    dir_link(root.join("real"), root.join("a-blocked")).unwrap();
+    dir_link(other.path(), root.join("a-escape")).unwrap();
+    dir_link(root.join("gone"), root.join("a-broken")).unwrap();
+    dir_link(root.join(".git/objects"), root.join("a-git")).unwrap();
+    dir_link(root, root.join("real/back")).unwrap();
+
+    let mut ctx = context(root, Permissions::allowing());
+    ctx.permission_requester = Arc::new(
+        PermissionEngine::new(
+            ctx.events.clone(),
+            vec![
+                path_rule(
+                    PermissionAction::Read,
+                    &root.join("denied"),
+                    PermissionEffect::Deny,
+                ),
+                path_rule(
+                    PermissionAction::Read,
+                    &root.join("a-blocked"),
+                    PermissionEffect::Deny,
+                ),
+            ],
+            PermissionMode::AutoApprove,
+        )
+        .unwrap(),
+    );
+    let list = ListTool::new();
+    let result = list.execute(json!({"depth":5}), &ctx).await.unwrap();
+    assert_eq!(
+        result.content,
+        "chain/\ndirectory/\nfile\nreal/\nreal/back/\nreal/sub/\nreal/sub/leaf.txt"
+    );
+    assert_eq!(result.metadata["count"], 7);
+    let page = list
+        .execute(json!({"limit":2,"exclude":["chain/", "file/"]}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(
+        page.content.lines().take(2).collect::<Vec<_>>(),
+        ["directory/", "file"]
+    );
+    assert!(page.truncated);
+    assert_eq!(page.metadata["next_offset"], 3);
+    let next = list
+        .execute(
+            json!({"depth":1,"offset":3,"exclude":["chain/", "file/"]}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(next.content, "real/");
+    assert!(!next.truncated);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn list_omits_disconnected_link_cycles_and_special_link_targets() {
+    use std::os::unix::fs::symlink;
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let _socket = std::os::unix::net::UnixListener::bind(root.join(".socket")).unwrap();
+    symlink(".socket", root.join("local")).unwrap();
+    symlink("b", root.join("a")).unwrap();
+    symlink("a", root.join("b")).unwrap();
+    write_file(root, "folder/file", "visible");
+    symlink("folder", root.join("line\nbreak")).unwrap();
+    let ctx = context(root, Permissions::allowing());
+    let result = ListTool::new()
+        .execute(json!({"depth":1}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(result.content, "folder/\nline\\nbreak/");
+    assert_eq!(result.metadata["count"], 2);
+}
+
+#[tokio::test]
 async fn list_respects_gitignore() {
     let temp = TempDir::new().unwrap();
     let root = temp.path();

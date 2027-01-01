@@ -3,8 +3,10 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
-import { draftStorageKey, loadDrafts, saveDrafts } from '../lib/drafts';
-import { defaultPreferences, savePreferences, type InterfaceLayout } from '../lib/preferences';
+import {
+  DRAFTS_STORAGE_KEY, draftStorageKey, loadDraftState, loadDrafts, saveDrafts, saveNamedDraft,
+} from '../lib/drafts';
+import { defaultPreferences, PREFS_STORAGE_KEY, savePreferences, type InterfaceLayout } from '../lib/preferences';
 import { loadSessionState, parseSessionState, saveSessionState } from '../lib/sessionState';
 import { NOW, session, snapshot, userMessage } from './fixtures';
 
@@ -271,6 +273,169 @@ const openRow = (i: number) => act(async () => {
   button.focus();
   button.click();
 });
+const originalOwner = {
+  kind: 'chat' as const, sessionId: id(0), workspace: initial.workspace_path, createdAt: sessions[0].created_at,
+};
+function localRows() {
+  const source = invoke.getMockImplementation()!;
+  invoke.mockImplementation(async (name, args) => name === 'load_session'
+    ? { ...initial, session: sessions.find(chat => chat.id === args.sessionId), messages: [] } : source(name, args));
+}
+const savedWire = () => localStorage.getItem(DRAFTS_STORAGE_KEY);
+const preview = () => holder.querySelector<HTMLElement>('[aria-label="Saved draft"]');
+const review = () => Array.from(holder.querySelectorAll('summary')).find(node => node.textContent === 'Review saved text');
+const edit = (text: string) => act(async () => {
+  Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(composer(), text);
+  composer().dispatchEvent(new Event('input', { bubbles: true }));
+});
+
+it.each(['workspace', 'creation time'])('keeps a saved draft out of a replacement %s until explicit review', async cause => {
+  localRows();
+  const original = cause === 'workspace' ? { ...originalOwner, workspace: '/original' } :
+    { ...originalOwner, createdAt: originalOwner.createdAt - 1 };
+  const text = '<strong>Private local text</strong>\nSecond line';
+  expect(saveNamedDraft(id(0), '', text, {}, localStorage, original)).toBe(true);
+  const wire = savedWire();
+  await mount('inbox', false);
+  expect(composer().value).toBe('');
+  expect(composer().readOnly || composer().disabled).toBe(true);
+  expect(row(0)?.dataset.inboxSection).toBe('recent');
+  expect(holder.innerHTML).not.toContain('Private local text');
+  expect(review()?.closest('details')?.open).toBe(false);
+  await act(async () => review()!.click());
+  expect(preview()?.textContent).toBe(text);
+  expect(preview()?.childElementCount).toBe(0);
+  expect(preview()?.tabIndex).toBe(0);
+  expect(composer().value).toBe('');
+  await act(async () => {
+    preview()!.focus();
+    preview()!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  });
+  expect(document.activeElement).toBe(review());
+  expect(holder.innerHTML).not.toContain('Private local text');
+  for (const [target, event] of [[window, 'blur'], [document, 'visibilitychange'], [window, 'pagehide']] as const) {
+    await act(async () => review()!.click());
+    expect(preview()?.textContent).toBe(text);
+    await act(async () => { target.dispatchEvent(new Event(event)); });
+    expect(holder.innerHTML).not.toContain('Private local text');
+  }
+  for (const key of [DRAFTS_STORAGE_KEY, PREFS_STORAGE_KEY]) {
+    await act(async () => review()!.click());
+    expect(preview()?.textContent).toBe(text);
+    await act(async () => { window.dispatchEvent(new StorageEvent('storage', { key })); });
+    expect(holder.innerHTML).not.toContain('Private local text');
+  }
+  await act(async () => review()!.click());
+  await openRow(1);
+  expect(review()).toBeUndefined();
+  expect(holder.innerHTML).not.toContain('Private local text');
+  await openRow(0);
+  expect(review()?.closest('details')?.open).toBe(false);
+  expect(preview()).toBeNull();
+  expect(composer().value).toBe('');
+  expect(savedWire()).toBe(wire);
+  expect(archiveWrites()).toEqual([
+    ['load_session', { sessionId: id(1) }], ['load_session', { sessionId: id(0) }],
+  ]);
+});
+
+it.each(['hidden', 'archived'])('blocks explicit draft review for a replacement marked %s', async key => {
+  expect(saveNamedDraft(id(0), '', foreignText, {}, localStorage, { ...originalOwner, workspace: '/previous' })).toBe(true);
+  const wire = savedWire();
+  await mount('inbox', false);
+  expect(review()).toBeDefined();
+  expect(saveSessionState(parseSessionState({ [key]: [id(0)] }))).toBe(true);
+  await act(async () => review()!.click());
+  expect(preview()).toBeNull();
+  expect(composer().value).toBe('');
+  expect(holder.innerHTML).not.toContain(foreignText);
+  expect(savedWire()).toBe(wire);
+});
+
+it('restores exact and legacy drafts without stamping on mount and binds only the edited chat', async () => {
+  localRows();
+  const named = { [draftStorageKey(id(1))]: foreignText };
+  expect(saveDrafts(named)).toBe(true);
+  expect(saveNamedDraft(id(0), '', localText, named, localStorage, originalOwner)).toBe(true);
+  const wire = savedWire();
+  await mount('inbox', false);
+  expect(composer().value).toBe(localText);
+  expect(review()).toBeUndefined();
+  await openRow(1);
+  expect(composer().value).toBe(foreignText);
+  expect(savedWire()).toBe(wire);
+  await edit('Updated in this project');
+  expect(loadDraftState().owners).toEqual(new Map([
+    [id(0), originalOwner], [id(1), { ...originalOwner, sessionId: id(1), createdAt: sessions[1].created_at }],
+  ]));
+  expect(loadDrafts()).toEqual({ [draftStorageKey(id(0))]: localText, [draftStorageKey(id(1))]: 'Updated in this project' });
+});
+
+it.each(['confirmed', 'replaced', 'updated', 'refused', 'background', 'unverified'])(
+  'carries only the same reviewed draft through a %s Move', async outcome => {
+    const background = outcome === 'background' || outcome === 'unverified';
+    const index = background ? 1 : 0;
+    const chat = sessions[index];
+    const owner = { ...originalOwner, sessionId: chat.id, createdAt: chat.created_at };
+    const source = initial.workspace_path;
+    const destination = '/work/next';
+    const before = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async (name, args) => {
+      switch (name) {
+        case 'move_session_targets': return {
+          session_id: chat.id, workspace_path: source, warnings: [],
+          groups: [{ project_name: 'Demo', project_path: source, is_active: true, is_current: true, locations: [
+            { path: source, name: 'Demo', kind: 'root', branch: null, is_current: true, is_active: true },
+            { path: destination, name: 'Next', kind: 'worktree', branch: 'next', is_current: false, is_active: false },
+          ] }],
+        };
+        case 'prepare_session_move': return {
+          session_id: chat.id, review_id: 'review', source, destination, branch: 'next',
+          workers: 0, snapshots: 0, title: chat.title,
+        };
+        case 'closed_chat_owners': return outcome === 'unverified' ? [] :
+          [{ id: chat.id, workspace_path: destination, created_at: chat.created_at }];
+        case 'move_session': {
+          if (outcome === 'refused') throw new Error('Move refused');
+          if (outcome === 'updated') {
+            if (!saveNamedDraft(chat.id, localText, foreignText, loadDrafts(), localStorage, owner)) {
+              throw new Error('Competing edit failed');
+            }
+          }
+          if (background) return { ...initial, sessions: sessions.filter(row => row !== chat) };
+          const row = outcome === 'replaced' ? { ...chat, created_at: chat.created_at + 1 } : chat;
+          return { ...initial, workspace_path: destination, session: row, sessions: [row] };
+        }
+        default: return before(name, args);
+      }
+    });
+    const other = { [draftStorageKey(id(2))]: 'Unrelated' };
+    expect(saveDrafts(other)).toBe(true);
+    expect(saveNamedDraft(chat.id, '', localText, other, localStorage, owner)).toBe(true);
+    await mount('inbox', false);
+    await act(async () => {
+      row(index)!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2, cancelable: true }));
+    });
+    await act(async () => document.querySelector<HTMLElement>('[data-session-action="move"]')!.click());
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="move-session-confirm"]')!.click());
+    expect(invoke).toHaveBeenCalledWith('move_session', { sessionId: chat.id, workspacePath: destination, reviewId: 'review' });
+    const saved = loadDraftState();
+    expect(saved.drafts).toEqual({ ...other, [draftStorageKey(chat.id)]: outcome === 'updated' ? foreignText : localText });
+    expect(saved.owners.get(chat.id)).toEqual(
+      ['confirmed', 'background'].includes(outcome) ? { ...owner, workspace: destination } : owner);
+    if (outcome === 'replaced' || outcome === 'updated') {
+      expect(composer().value).toBe('');
+      expect(composer().readOnly || composer().disabled).toBe(true);
+      expect(preview()).toBeNull();
+      await act(async () => review()!.click());
+      expect(preview()?.textContent).toBe(localText);
+    } else {
+      expect(composer().value).toBe(background ? '' : localText);
+      expect(review()).toBeUndefined();
+    }
+  },
+);
+
 const foreignTarget = {
   sessionId: foreignChat.id, expectedWorkspace: foreignChat.workspace_path, expectedCreatedAt: foreignChat.created_at,
 };

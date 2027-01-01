@@ -37,8 +37,8 @@
 //! runs on [`tokio::task::spawn_blocking`].
 //!
 //! Note: `git add -A` honors the workspace's `.gitignore` files, so ignored
-//! files are not captured in the tree; a recorded path that is absent from the
-//! tree is removed on restore, as documented by the snapshot contract.
+//! files are not captured in the tree. An existing requested file must have
+//! an index entry: restore interprets an absent path as a new file to remove.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -58,6 +58,7 @@ use opencode_core::snapshot::{SnapshotError, SnapshotManager, SnapshotRecord};
 use crate::repository::SqliteRepository;
 
 mod history_state;
+mod ignored;
 mod inspection;
 mod rewind;
 pub use rewind::{turn_undo_too_large, RewindAction, RewindPreview, TurnRedo};
@@ -552,6 +553,7 @@ impl Inner {
         for path in paths {
             let relative = self.workspace_relative(path)?;
             if seen.insert(relative.clone()) {
+                staging::check_parents(&self.canonical_workspace_root, &relative)?;
                 files.push(relative);
             }
         }
@@ -620,7 +622,6 @@ impl Inner {
             ));
         }
         let mut missing = HashSet::new();
-        let mut links = false;
         for (idx, relative) in files.iter().enumerate() {
             let path = self.canonical_workspace_root.join(relative);
             match staging::metadata(&path)? {
@@ -629,7 +630,7 @@ impl Inner {
                         "path {relative} is a directory; snapshots track files only"
                     )));
                 }
-                Some(meta) => links |= meta.is_symlink(),
+                Some(_) => {}
                 None => {
                     missing.insert(idx);
                 }
@@ -637,7 +638,7 @@ impl Inner {
         }
         if seed {
             self.run_git_in(&["add", "-A"], None)?;
-            if !links || !staging::CHECK_CASE {
+            if files.is_empty() {
                 return Ok(());
             }
         }
@@ -649,7 +650,7 @@ impl Inner {
             files
                 .iter()
                 .enumerate()
-                .filter(|(idx, _)| staging::CHECK_CASE || missing.contains(idx))
+                .filter(|(idx, _)| seed || staging::CHECK_CASE || missing.contains(idx))
                 .map(|(_, name)| name.as_str()),
         )?;
         let aliases = staging::case_aliases(
@@ -664,6 +665,13 @@ impl Inner {
         for (idx, name) in files.iter_mut().enumerate() {
             if let Some(alias) = aliases.get(name) {
                 name.clone_from(alias);
+            }
+            // A successful full add silently skips ignored files. Accepting
+            // that absence would make undo delete pre-existing user data.
+            if seed && !missing.contains(&idx) && !tracked.contains(name) {
+                return Err(SnapshotError::Git(format!(
+                    "existing file was not captured by the snapshot: {name}"
+                )));
             }
             if !seed && (!missing.contains(&idx) || tracked.contains(name)) {
                 stageable.push(name.clone());
@@ -722,9 +730,36 @@ impl Inner {
         // particular an older macOS record may retain the decomposed name
         // while Git stored the composed spelling. A missed blob must not
         // be interpreted as an instruction to delete a workspace file.
+        // Older captures could list a child of a gitlink in the receipt
+        // without storing its bytes. Even if the nested checkout has gone,
+        // that absence must never authorize a deletion.
+        let checkout_key = |name: &str| {
+            if staging::CHECK_CASE {
+                name.to_lowercase()
+            } else {
+                name.to_owned()
+            }
+        };
+        let gitlinks: HashSet<_> = entries
+            .iter()
+            .filter(|(_, entry)| entry.kind == "commit")
+            .map(|(raw, _)| checkout_key(&String::from_utf8_lossy(raw)))
+            .collect();
         let mut plan = Vec::with_capacity(record.files.len());
         for relative in &record.files {
             let path = validate_relative_path(relative)?;
+            staging::check_parents(&self.canonical_workspace_root, relative).map_err(|e| {
+                SnapshotError::Other(format!("refusing to restore {relative}: {e}"))
+            })?;
+            if !gitlinks.is_empty()
+                && relative
+                    .match_indices('/')
+                    .any(|(i, _)| gitlinks.contains(&checkout_key(&relative[..i])))
+            {
+                return Err(SnapshotError::Other(format!(
+                    "snapshot path crosses a gitlink: {relative}"
+                )));
+            }
             let absolute = self.canonical_workspace_root.join(path);
             plan.push((relative, absolute, entries.get(relative.as_bytes())));
         }
@@ -801,7 +836,8 @@ impl Inner {
             }
         }
         let root = &self.canonical_workspace_root;
-        plan.into_iter()
+        let targets = plan
+            .into_iter()
             .map(|(name, path, entry)| {
                 // Inspect each parent without following links. A regular file
                 // proves absence only after all blob aliases have been resolved.
@@ -825,7 +861,9 @@ impl Inner {
                     entry: entry.cloned(),
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>, SnapshotError>>()?;
+        self.check_deletions(&entries, &targets)?;
+        Ok(targets)
     }
 
     fn latest_blocking(&self, session_id: Uuid) -> Result<Option<SnapshotRecord>, SnapshotError> {

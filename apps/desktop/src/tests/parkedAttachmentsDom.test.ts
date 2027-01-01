@@ -7,9 +7,10 @@ import { getContextMenuRequest, hideContextMenu } from '../components/ContextMen
 import * as recordings from '../lib/recordings';
 import * as revisions from '../lib/reviewCommentRevision';
 import type { AgentEvent, AsideTarget, QueuedFileRequest, WorkspaceSnapshot } from '../contract';
-import { DRAFTS_STORAGE_KEY, draftStorageKey, loadDrafts, saveDrafts } from '../lib/drafts';
+import { DRAFTS_STORAGE_KEY, draftStorageKey, loadDrafts } from '../lib/drafts';
 import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
 import {
+  writeOtherDrafts,
   assistantMessage, MESSAGE_ID, MESSAGE_ID_2, model, session, snapshot, SESSION_ID_2,
   textPart, userMessage,
 } from './fixtures';
@@ -197,7 +198,7 @@ it.each(['unchanged', 'different owner', 'external edit', 'failed load'])(
     expect(host.innerHTML).not.toContain(photo);
     await pick(first.id);
     expect(restore()).toBeNull();
-    if (change === 'external edit') saveDrafts({ [draftStorageKey(first.id)]: 'Changed elsewhere' });
+    if (change === 'external edit') writeOtherDrafts({ [draftStorageKey(first.id)]: 'Changed elsewhere' });
     await act(async () => complete());
     expect(tray()).toHaveLength(0);
     if (change === 'unchanged') {
@@ -321,7 +322,7 @@ it.each(['edit', 'attachment', 'external', 'intervening', 'blur'])('rejects a st
     await attach('plan.pdf', pdf, 'application/pdf');
     await click(button('Remove plan.pdf'));
   } else if (change === 'external') {
-    saveDrafts({ [draftStorageKey(first.id)]: 'Changed elsewhere' });
+    writeOtherDrafts({ [draftStorageKey(first.id)]: 'Changed elsewhere' });
   } else if (change === 'intervening') {
     await act(async () => {
       window.dispatchEvent(new StorageEvent('storage', { key: DRAFTS_STORAGE_KEY, newValue: '{"version":1,"drafts":{}}' }));
@@ -603,22 +604,22 @@ it('preserves both owners when a saved draft changes before a hold or restore', 
   await type('Original');
   await attach();
   const key = draftStorageKey(first.id);
-  saveDrafts({ [key]: 'Newer' });
+  writeOtherDrafts({ [key]: 'Newer' });
   await click(hold());
   expect(editor().value).toBe('Original');
   expect(tray()).toHaveLength(1);
   expect(returnHeld()).toBeNull();
   expect(localStorage.getItem(DRAFTS_STORAGE_KEY)).toContain('Newer');
-  saveDrafts({ [key]: 'Original' });
+  writeOtherDrafts({ [key]: 'Original' });
   await click(hold());
   await finishHeld();
-  saveDrafts({ [key]: 'External' });
+  writeOtherDrafts({ [key]: 'External' });
   await click(returnHeld());
   expect(returnHeld()).toBeTruthy();
   expect(editor().value).toBe('');
   expect(tray()).toHaveLength(0);
   expect(localStorage.getItem(DRAFTS_STORAGE_KEY)).toContain('External');
-  saveDrafts({});
+  writeOtherDrafts({});
   await click(returnHeld());
   expect(editor().value).toBe('Original');
   expect(tray()).toHaveLength(1);
@@ -1240,13 +1241,13 @@ it.each(['append', 'send'])('refuses changed transcript history before %s of a f
 it('keeps a file-free quote on a saved draft conflict and retires its hold when the chat is replaced', async () => {
   const { requests, direct, settle } = await busyQuote(false);
   await editQuoteComment(comment);
-  saveDrafts({ [draftStorageKey(first.id)]: 'External' });
+  writeOtherDrafts({ [draftStorageKey(first.id)]: 'External' });
   await click(hold());
   await settle();
   expect(returnHeld()).toBeNull();
   expect(host.querySelector('.composer-quote-comment')?.textContent).toBe(comment);
   expect(localStorage.getItem(DRAFTS_STORAGE_KEY)).toContain('External');
-  saveDrafts({});
+  writeOtherDrafts({});
   await click(hold());
   await settle();
   const stale = returnHeld();
@@ -1699,7 +1700,7 @@ it('never appends into a command, protected prompt or another window’s changed
   }
   await type('');
   await type('Current');
-  saveDrafts({ [draftStorageKey(first.id)]: 'External' });
+  writeOtherDrafts({ [draftStorageKey(first.id)]: 'External' });
   await click(appendHeld()!);
   expect(editor().value).toBe('Current');
   expect(localStorage.getItem(DRAFTS_STORAGE_KEY)).toContain('External');
@@ -2008,7 +2009,7 @@ it.each(['edited', 'cancelled', 'other chat', 'storage', 'source changed', 'blur
       await pick(first.id);
       await toggleDisclosure();
     } else if (kind === 'storage') {
-      saveDrafts({ [draftStorageKey(first.id)]: 'From another window' });
+      writeOtherDrafts({ [draftStorageKey(first.id)]: 'From another window' });
     } else if (kind === 'source changed') {
       await completeFiles({ messages: [userMessage(MESSAGE_ID, prompt + ' tomorrow'), ...displayed.messages.slice(1)] });
     } else if (kind === 'blur') {

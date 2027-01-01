@@ -1,5 +1,5 @@
 import type { QueueTarget } from '../contract';
-import { MAX_DRAFT_LENGTH, replaceSavedDraft, type DraftMap } from './drafts';
+import { MAX_DRAFT_LENGTH, publishNamedDraft, replaceSavedDraft, type DraftMap } from './drafts';
 import {
   matchesSavedQueues, pauseForDraft, plainSteerText, queuedDraftSeparator, queueStorageKey,
   removeQueuedPrompt, replaceSavedQueues, sameQueueTarget, type QueuedPrompt, type QueueStore,
@@ -46,16 +46,17 @@ export function moveToDraft(
   const reserved = { ...previous, [key]: rows.map(pauseForDraft) };
   if (queue[key]) queue[key] = reserved[key].filter(row => row.id !== item.id);
   const next = withoutPending(queue);
-  const save = (before: string, after: string) => replaceSavedDraft(owner.sessionId, before, after, storage);
-  if (!matchesSavedQueues(previous, storage) || !save(draft, draft)) return 'changed';
+  const check = (value: string) => replaceSavedDraft(owner.sessionId, value, value, storage, owner);
+  if (!matchesSavedQueues(previous, storage) || !check(draft)) return 'changed';
   if (!replaceSavedQueues(previous, reserved, storage)) {
     return matchesSavedQueues(previous, storage) ? 'changed' : 'review';
   }
-  if (!save(draft, text)) {
-    return save(draft, draft) && replaceSavedQueues(reserved, previous, storage) ? 'changed' : 'review';
+  const rollback = publishNamedDraft(owner.sessionId, draft, text, storage, owner);
+  if (!rollback) {
+    return check(draft) && replaceSavedQueues(reserved, previous, storage) ? 'changed' : 'review';
   }
-  if (save(text, text) && replaceSavedQueues(reserved, next, storage)) {
-    const drafts = save(text, text);
+  if (check(text) && replaceSavedQueues(reserved, next, storage)) {
+    const drafts = check(text);
     if (drafts) return { text, queue, drafts };
     // A concurrent editor replaced the draft. Restore only if the queue
     // still contains precisely our write. Never replace a competitor.
@@ -64,6 +65,6 @@ export function moveToDraft(
   }
   // A failed read-back is ambiguous. Remove the extra draft copy only
   // if the original row definitely still exists and the text is ours.
-  return matchesSavedQueues(reserved, storage) && save(text, draft) &&
+  return matchesSavedQueues(reserved, storage) && rollback(storage) &&
     replaceSavedQueues(reserved, previous, storage) ? 'changed' : 'review';
 }

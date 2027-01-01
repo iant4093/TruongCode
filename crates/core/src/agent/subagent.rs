@@ -100,7 +100,10 @@ mod nested;
 mod review;
 mod session;
 
+use super::foreground_wait::Held;
+
 struct Progress {
+    held: Option<Held>,
     state: tokio::sync::watch::Sender<State>,
     launch: SessionSender,
 }
@@ -658,6 +661,7 @@ impl SubagentTool {
             .enter(ctx.session_id, child_id, progress.is_some());
         // Pass the ID back before the provider has to make progress. Keep
         // the same binding across a failure or cancellation after launch.
+        let held = progress.as_ref().and_then(|p| p.held.clone());
         let progress = progress.map(|progress| {
             progress.launch.send_replace(Some(WorkerSession {
                 id: child_id,
@@ -727,7 +731,7 @@ impl SubagentTool {
         // never makes a child eligible for resumption.
         child.recover_empty_answer = false;
         if !mode.is_read_only() {
-            child.job_wait = Some(super::foreground_wait::Policy::Worker);
+            child.job_wait = Some(super::foreground_wait::Policy::Worker(held));
         }
         child.active_children = self.active_children.descendant();
         child.directory = runtime.directory.clone();
@@ -1382,6 +1386,7 @@ impl Tool for SubagentTool {
             ));
             reply.metadata = json!({"thread":label,"agent":role});
             tokio::spawn(async move {
+                let held = task.writer.clone().map(Held::new);
                 let result = tool
                     .named(
                         &owned,
@@ -1389,13 +1394,14 @@ impl Tool for SubagentTool {
                         &task,
                         claim,
                         Some(Progress {
+                            held: held.clone(),
                             state: progress.clone(),
                             launch,
                         }),
                         false,
                     )
                     .await;
-                progress.send_replace(State::done(result));
+                progress.send_replace(State::settled(result, held));
             });
             // If creation failed, the existing job still delivers the error
             // through wait or the parent's automatic result collection.

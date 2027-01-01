@@ -272,10 +272,32 @@ impl DenyFilter {
                 || self.denied_path(&self.workspace.join(relative)).is_none())
     }
 
+    fn visible_link_target(&self, path: &Path) -> Option<PathBuf> {
+        let target = fs::canonicalize(path).ok()?;
+        let relative = target.strip_prefix(&self.physical).ok()?;
+        if relative
+            .iter()
+            .any(|part| part.eq_ignore_ascii_case(std::ffi::OsStr::new(".git")))
+            || self.denial(path, &target).is_some()
+        {
+            return None;
+        }
+        Some(target)
+    }
+
     pub(crate) fn visible_link(&self, path: &Path) -> bool {
-        fs::canonicalize(path).is_ok_and(|target| {
-            target.starts_with(&self.physical) && self.denial(path, &target).is_none()
-        })
+        self.visible_link_target(path).is_some()
+    }
+
+    /// Classify a listing row without making the link a traversal root.
+    /// A vanished, replaced or newly denied link is no longer a candidate.
+    pub(crate) fn link_is_directory(&self, path: &Path) -> Option<bool> {
+        let target = self.visible_link_target(path)?;
+        let meta = fs::symlink_metadata(&target).ok()?;
+        if crate::file_io::linked(&meta) || !(meta.is_dir() || meta.is_file()) {
+            return None;
+        }
+        (self.visible_link_target(path)? == target).then_some(meta.is_dir())
     }
 
     /// Check an already guarded target and its ancestors for an explicit

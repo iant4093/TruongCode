@@ -128,7 +128,20 @@ impl Work<'_> {
                 .map(|done| done.status == ShellStatus::Killed && shell.claim_notice()),
         };
         match settled {
-            Ok(true) => format!("Cancelled {label}."),
+            Ok(true) => {
+                let summary = format!("Cancelled {label}.");
+                if let Self::Worker(_, job) = &self {
+                    if let Some(text) = job.take_prior() {
+                        // A worker's prose must not supply a second status
+                        // line in a mixed acknowledgement.
+                        return format!(
+                            "{summary} Partial worker output: {}",
+                            serde_json::Value::String(text)
+                        );
+                    }
+                }
+                summary
+            }
             Ok(false) => self.unchanged(&label),
             Err(_) => {
                 format!("Requested cancellation of {label}. The final result is still pending.")

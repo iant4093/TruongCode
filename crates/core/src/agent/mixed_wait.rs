@@ -368,6 +368,7 @@ mod tests {
         let answer = |order, summary| State::Done {
             at: shell.started_at() + 20,
             order,
+            held: None,
             result: Ok(ToolOutput::text(summary)),
         };
         first.send_replace(answer(1, "first"));

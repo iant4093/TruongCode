@@ -540,12 +540,24 @@ async function closeForRestart(tabs = [{ id: localTab, sessionId: local.id }]) {
   for (const item of tabs) await close(item.id);
   expect(loadClosedTabs().map((entry) => entry.id)).toEqual(tabs.map((t) => t.id));
   expect(localStorage.getItem(CLOSED_TABS_KEY)).not.toMatch(/Private|Local changes|Other project|classified|demo/);
-  const restart = async () => {
+  const restart = async (moved = false) => {
     act(() => root.unmount());
     root = createRoot(container);
     await start();
     expect(tab(liveTab).getAttribute('aria-selected')).toBe('true');
-    expect((get('.composer-input') as HTMLTextAreaElement).value).toBe('Private draft');
+    const field = get('.composer-input') as HTMLTextAreaElement;
+    if (moved) {
+      expect(field.value).toBe('');
+      expect(field.readOnly || field.disabled).toBe(true);
+      expect(container.textContent).not.toContain('Private draft');
+      const summary = get('.steer-recovery summary');
+      await click(summary);
+      expect(get('[aria-label="Saved draft"]').textContent).toBe('Private draft');
+      expect(loadDrafts()[draftStorageKey(main.id)]).toBe('Private draft');
+      await click(summary);
+    } else {
+      expect(field.value).toBe('Private draft');
+    }
   };
   return { restart, now, opens, digests, settleIdentities };
 }
@@ -608,7 +620,7 @@ it.each(['moved', 'replaced', 'deleted', 'hidden', 'archived', 'expired', 'worke
     };
     if (change === 'hidden') localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ hidden: [local.id] }));
     if (change === 'expired') now.mockReturnValue(NOW + CLOSED_TAB_AGE + 1);
-    await restart();
+    await restart(change === 'moved');
     await reopen();
     await history();
     expect(closed()).toHaveLength(0);

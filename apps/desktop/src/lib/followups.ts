@@ -23,6 +23,7 @@
 //
 // No React/DOM/Tauri here so the logic is unit-testable in isolation.
 
+import { cleanTarget, NEW_THREAD_QUEUE_KEY, queueStorageKey, queueTarget, sameQueueTarget } from './queueTarget';
 import { historyKey } from './historyNamespace';
 import { isPrivateCommand } from './secretCommands';
 import { ordinaryPrompt, recallablePrompt } from './promptHistory';
@@ -32,6 +33,8 @@ import { detectComposerTrigger } from './composer';
 import {
   composePromptWithQuotes, MAX_QUOTES, QUOTE_CONTEXT_HEADER, quoteSourceName, validQuoteComment, type MessageQuote,
 } from './messageQuotes';
+
+export { NEW_THREAD_QUEUE_KEY, queueStorageKey, queueTarget, sameQueueTarget } from './queueTarget';
 
 export interface FollowUpStorage {
   getItem: (key: string) => string | null;
@@ -72,8 +75,6 @@ export interface QueuedPrompt {
 export type QueueStore = Record<string, QueuedPrompt[]>;
 
 export const FOLLOWUPS_STORAGE_KEY = historyKey('truongcode.composer.queue.v1');
-/** Bucket key for the composer shown before any session exists. */
-export const NEW_THREAD_QUEUE_KEY = 'new';
 /** Most queued prompts kept per session (oldest are kept; new enqueues fail). */
 export const MAX_QUEUE_ITEMS = 20;
 /** Longest single queued prompt (matches the composer draft cap). */
@@ -138,12 +139,6 @@ function defaultStorage(): FollowUpStorage | null {
   }
 }
 
-/** Bucket key for a session (`null` / blank → the new-thread bucket). */
-export function queueStorageKey(sessionId: string | null | undefined): string {
-  const id = typeof sessionId === 'string' ? sessionId.trim() : '';
-  return id.length > 0 ? `session:${id}` : NEW_THREAD_QUEUE_KEY;
-}
-
 /** True for `new` and non-empty `session:<id>` bucket keys. */
 export function isQueueBucketKey(key: string): boolean {
   const trimmed = key.trim();
@@ -151,34 +146,6 @@ export function isQueueBucketKey(key: string): boolean {
   return (
     trimmed.startsWith('session:') && trimmed.slice('session:'.length).trim().length > 0
   );
-}
-
-// An id can survive a move and a path can host a different chat. Keep the
-// exact workspace string returned by the host, including Windows separators.
-function cleanTarget(raw: unknown, bucket: string): QueueTarget | undefined {
-  if (!isRecord(raw) || typeof raw.workspace !== 'string' || !raw.workspace.trim() ||
-      raw.workspace.includes('\0') || raw.workspace.length > 32_768) return;
-  const workspace = raw.workspace;
-  if (raw.kind === 'draft' && bucket === NEW_THREAD_QUEUE_KEY && Object.keys(raw).length === 2) {
-    return { kind: 'draft', workspace };
-  }
-  if (raw.kind === 'chat' && Object.keys(raw).length === 4 && typeof raw.sessionId === 'string' &&
-      raw.sessionId.length > 0 && raw.sessionId.length <= 128 && raw.sessionId.trim() === raw.sessionId &&
-      !raw.sessionId.includes('\0') && bucket === queueStorageKey(raw.sessionId) &&
-      typeof raw.createdAt === 'number' && Number.isSafeInteger(raw.createdAt) && raw.createdAt >= 0) {
-    return { kind: 'chat', workspace, sessionId: raw.sessionId, createdAt: raw.createdAt };
-  }
-  return;
-}
-
-export function queueTarget(
-  workspace: string,
-  sessionId: string | null,
-  createdAt?: number,
-): QueueTarget | undefined {
-  return cleanTarget(sessionId === null
-    ? { kind: 'draft', workspace }
-    : { kind: 'chat', workspace, sessionId, createdAt }, queueStorageKey(sessionId));
 }
 
 type QueueView = {
@@ -195,12 +162,6 @@ export function displayedQueueTarget(view: QueueView): QueueTarget | undefined {
   if (!row || row.id !== id || row.parent_id !== null || view.sessions.some((known) =>
     known.id === id && (known.parent_id !== null || known.created_at !== row.created_at))) return;
   return queueTarget(workspacePath, id, row.created_at);
-}
-
-export function sameQueueTarget(a: QueueTarget | undefined, b: QueueTarget | undefined): boolean {
-  return !!a && !!b && a.workspace === b.workspace && (a.kind === 'draft'
-    ? b.kind === 'draft'
-    : b.kind === 'chat' && a.sessionId === b.sessionId && a.createdAt === b.createdAt);
 }
 
 // Saved data cannot attest that a prompt was typed by this user instead of

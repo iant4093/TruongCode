@@ -12,6 +12,8 @@
 //
 // No React/DOM/Tauri here so the logic is unit-testable in isolation.
 
+import type { QueueTarget } from '../contract';
+import { cleanTarget, queueTarget, sameQueueTarget } from './queueTarget';
 import { DRAFT_REVISION, newDraftRevision, type DraftReceipt } from './draftRevision';
 import { historyKey } from './historyNamespace';
 import { isPrivateCommand } from './secretCommands';
@@ -30,6 +32,8 @@ export const NEW_THREAD_DRAFT_KEY = 'new';
 export const MAX_DRAFT_LENGTH = 50_000;
 /** Most recent per-session draft entries kept (oldest pruned first). */
 export const MAX_DRAFT_ENTRIES = 20;
+/** Keep an explicit recovery separate from the ordinary draft pruning limit. */
+export const MAX_RETAINED_DRAFTS = 8;
 /** Longest prompt remembered in the recall history. */
 export const MAX_HISTORY_PROMPT_LENGTH = 10_000;
 /** Most recent prompts remembered (newest first). */
@@ -38,6 +42,22 @@ export const MAX_PROMPT_HISTORY = 50;
 const SCHEMA_VERSION = 1;
 
 export type DraftMap = Record<string, string>;
+export type DraftOwner = Extract<QueueTarget, { kind: 'chat' }>;
+export type DraftOwners = ReadonlyMap<string, DraftOwner>;
+export interface RetainedDraft {
+  owner: DraftOwner;
+  text: string;
+}
+export interface DraftTransfer {
+  kind: 'keep' | 'restore';
+  draft: RetainedDraft;
+  chat: DraftOwner;
+}
+export interface DraftState {
+  drafts: DraftMap;
+  owners: Map<string, DraftOwner>;
+  retained?: readonly RetainedDraft[];
+}
 export type HistoryDirection = 'older' | 'newer';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -80,44 +100,96 @@ function cleanDrafts(source: Record<string, unknown>): DraftMap {
   return Object.fromEntries(entries);
 }
 
-/**
- * Validate arbitrary parsed JSON into a draft map. Accepts only the versioned
- * `{ version: 1, drafts: {...} }` shape; unknown keys, non-string, empty and
- * oversized values are dropped, and only the newest entries are kept.
- */
-export function parseDrafts(raw: unknown): DraftMap {
-  if (!isRecord(raw) || raw.version !== SCHEMA_VERSION || !isRecord(raw.drafts)) return {};
-  if ('revision' in raw && (typeof raw.revision !== 'string' || !DRAFT_REVISION.test(raw.revision))) return {};
-  return cleanDrafts(raw.drafts);
+function retainedDraft(raw: unknown): RetainedDraft | undefined {
+  if (!isRecord(raw) || Object.keys(raw).length !== 2 || !isRecord(raw.owner) ||
+      typeof raw.owner.sessionId !== 'string' || typeof raw.text !== 'string' ||
+      !raw.text || raw.text.length > MAX_DRAFT_LENGTH || isPrivateCommand(raw.text)) return;
+  const owner = cleanTarget(raw.owner, draftStorageKey(raw.owner.sessionId));
+  if (owner?.kind === 'chat' && owner.createdAt > 0) return { owner, text: raw.text };
 }
 
-/** Load validated drafts (empty on missing/corrupt values or storage errors). */
-export function loadDrafts(storage: ComposerStorage | null = defaultStorage()): DraftMap {
-  if (storage === null) return {};
+function emptyDrafts(): DraftState {
+  return { drafts: {}, owners: new Map() };
+}
+
+/** The text and its optional owner live in one record. A malformed owner
+ * must never turn a bound draft into apparently unbound legacy text. */
+function parseDraftState(raw: unknown): DraftState {
+  if (!isRecord(raw) || raw.version !== SCHEMA_VERSION || !isRecord(raw.drafts)) return emptyDrafts();
+  if ('revision' in raw && (typeof raw.revision !== 'string' || !DRAFT_REVISION.test(raw.revision))) return emptyDrafts();
+  const drafts = cleanDrafts(raw.drafts);
+  const owners = new Map<string, DraftOwner>();
+  if ('owners' in raw) {
+    if (!isRecord(raw.owners)) return emptyDrafts();
+    for (const [key, stamp] of Object.entries(raw.owners)) {
+      if (!Object.hasOwn(drafts, key.trim())) continue;
+      const id = key.slice('session:'.length);
+      const owner = key.startsWith('session:') && isRecord(stamp) && Object.keys(stamp).length === 2 &&
+        typeof stamp.workspace === 'string' && typeof stamp.createdAt === 'number'
+        ? queueTarget(stamp.workspace, id, stamp.createdAt) : undefined;
+      if (owner?.kind !== 'chat' || owner.createdAt <= 0 || key !== draftStorageKey(owner.sessionId)) {
+        delete drafts[key.trim()];
+        continue;
+      }
+      owners.set(id, owner);
+    }
+  }
+  if (!('retained' in raw)) return { drafts, owners };
+  if (!Array.isArray(raw.retained) || !raw.retained.length || raw.retained.length > MAX_RETAINED_DRAFTS) {
+    return emptyDrafts();
+  }
+  const retained: RetainedDraft[] = [];
+  for (const row of raw.retained) {
+    const item = retainedDraft(row);
+    if (!item || retained.some(prior => sameQueueTarget(prior.owner, item.owner))) return emptyDrafts();
+    retained.push(item);
+  }
+  return { drafts, owners, retained };
+}
+
+export function parseDrafts(raw: unknown): DraftMap {
+  return parseDraftState(raw).drafts;
+}
+
+/** Load the text and owner from the same storage read. */
+export function loadDraftState(storage: ComposerStorage | null = defaultStorage()): DraftState {
   try {
-    const raw = storage.getItem(DRAFTS_STORAGE_KEY);
-    if (raw === null || raw.trim().length === 0) return {};
-    return parseDrafts(JSON.parse(raw) as unknown);
+    const raw = storage?.getItem(DRAFTS_STORAGE_KEY);
+    return raw ? parseDraftState(JSON.parse(raw) as unknown) : emptyDrafts();
   } catch {
-    return {};
+    return emptyDrafts();
   }
 }
 
-function encodeDrafts(drafts: DraftMap, revision?: string) {
-  return JSON.stringify({ version: SCHEMA_VERSION, drafts: cleanDrafts(drafts), revision });
+export function loadDrafts(storage: ComposerStorage | null = defaultStorage()): DraftMap {
+  return loadDraftState(storage).drafts;
+}
+
+function encodeDrafts(
+  source: DraftMap, revision?: string, bindings?: DraftOwners, retained?: readonly RetainedDraft[],
+) {
+  const drafts = cleanDrafts(source);
+  const owners: Record<string, Pick<DraftOwner, 'workspace' | 'createdAt'>> = {};
+  for (const key of Object.keys(drafts)) {
+    if (!key.startsWith('session:')) continue;
+    const owner = bindings?.get(key.slice('session:'.length));
+    if (owner) owners[key] = { workspace: owner.workspace, createdAt: owner.createdAt };
+  }
+  return JSON.stringify({ version: SCHEMA_VERSION, drafts, revision,
+    owners: Object.keys(owners).length ? owners : undefined, retained: retained?.length ? retained : undefined });
 }
 
 /** A missing key or canonical legacy map has no revision. Never normalize
  * ambiguous bytes into an apparently empty, writable record. */
-export function draftRecord(raw: string | null): { drafts: DraftMap; revision?: string } | null {
-  if (raw === null) return { drafts: {} };
+export function draftRecord(raw: string | null): DraftState & { revision?: string } | null {
+  if (raw === null) return emptyDrafts();
   try {
     const value: unknown = JSON.parse(raw);
     if (!isRecord(value)) return null;
     const revision = value.revision;
     if (revision !== undefined && (typeof revision !== 'string' || !DRAFT_REVISION.test(revision))) return null;
-    const drafts = parseDrafts(value);
-    return raw === encodeDrafts(drafts, revision) ? { drafts, revision } : null;
+    const saved = parseDraftState(value);
+    return raw === encodeDrafts(saved.drafts, revision, saved.owners, saved.retained) ? { ...saved, revision } : null;
   } catch {
     return null;
   }
@@ -127,7 +199,9 @@ export function draftRecord(raw: string | null): { drafts: DraftMap; revision?: 
  * before writing, and re-evaluate an ordinary edit at most once if it moved.
  * Separate storage calls are not atomic across processes. */
 function updateDrafts(
-  storage: ComposerStorage | null, change: (disk: DraftMap) => DraftMap | null, retry = true,
+  storage: ComposerStorage | null,
+  change: (disk: DraftMap, owners: Map<string, DraftOwner>, retained: RetainedDraft[]) => DraftMap | null,
+  retry = true,
 ): DraftMap | null {
   if (!storage) return null;
   try {
@@ -136,11 +210,12 @@ function updateDrafts(
     const receipt = storage.draftReceipt;
     if (!record || (receipt && !receipt.matches(raw))) return null;
     const disk = record.drafts;
-    const next = change(disk);
+    const retained = [...(record.retained ?? [])];
+    const next = change(disk, record.owners, retained);
     if (!next || next === disk) return next;
     if (record.revision && !receipt) return null;
     const revision = receipt && newDraftRevision();
-    const encoded = encodeDrafts(next, revision);
+    const encoded = encodeDrafts(next, revision, record.owners, retained);
     if (storage.getItem(DRAFTS_STORAGE_KEY) !== raw) return retry ? updateDrafts(storage, change, false) : null;
     storage.setItem(DRAFTS_STORAGE_KEY, encoded);
     if (revision) receipt?.written(encoded, revision);
@@ -150,41 +225,123 @@ function updateDrafts(
   }
 }
 
-function changeSavedDraft(
-  id: string, expected: string, value: string, storage: ComposerStorage | null, known?: DraftMap,
-): DraftMap | null {
-  if (!id || id.trim() !== id || value.length > MAX_DRAFT_LENGTH || isPrivateCommand(value)) return null;
-  const key = draftStorageKey(id);
-  return updateDrafts(storage, disk => {
-    if (draftForSessionId(disk, id) !== expected) return null;
-    if (expected === value) return disk;
-    const next = setDraftEntry(disk, key, value);
-    // Only ordinary typing may prune the oldest entry, and only when this
-    // window knows its current contents. The pending bucket is never ours.
-    for (const other of Object.keys(disk)) {
-      if (other === key || next[other] === disk[other]) continue;
-      if (other === NEW_THREAD_DRAFT_KEY || known?.[other] !== disk[other]) return null;
-    }
-    return draftForSessionId(next, id) === value ? next : null;
-  }, !!known);
+function validOwner(id: string, owner: DraftOwner) {
+  return owner.kind === 'chat' && owner.createdAt > 0 &&
+    sameQueueTarget(owner, queueTarget(owner.workspace, id, owner.createdAt));
 }
 
-/** A delayed admission or an explicit recovery must not replace a newer
- * editor or evict another chat. Refuse malformed data without rewriting it. */
+function changeSavedDraft(
+  id: string, expected: string, value: string, storage: ComposerStorage | null, owner?: DraftOwner,
+  known?: { drafts: DraftMap; owners?: DraftOwners }, restore?: { owner?: DraftOwner },
+) {
+  if (!id || id.trim() !== id || value.length > MAX_DRAFT_LENGTH || isPrivateCommand(value) ||
+      (owner && !validOwner(id, owner))) return null;
+  const key = draftStorageKey(id);
+  let previous: DraftOwner | undefined;
+  const drafts = updateDrafts(storage, (disk, owners) => {
+    previous = owners.get(id);
+    if (draftForSessionId(disk, id) !== expected || (previous && !sameQueueTarget(previous, owner)) ||
+        (restore && owner && expected && !previous)) return null;
+    if (expected === value) return disk;
+    const next = setDraftEntry(disk, key, value);
+    // Only ordinary typing may prune a known older entry. Matching text
+    // alone does not identify a replacement chat with the same ID.
+    for (const other of Object.keys(disk)) {
+      if (other === key || next[other] === disk[other]) continue;
+      const stamp = owners.get(other.slice('session:'.length));
+      if (other === NEW_THREAD_DRAFT_KEY || known?.drafts[other] !== disk[other] ||
+          (stamp && !sameQueueTarget(stamp, known.owners?.get(stamp.sessionId)))) return null;
+    }
+    const nextOwner = restore ? restore.owner : owner;
+    if (nextOwner && value) owners.set(id, nextOwner);
+    else owners.delete(id);
+    return draftForSessionId(next, id) === value ? next : null;
+  }, !!known);
+  return drafts && { drafts, previous };
+}
+
+/** A delayed admission or explicit recovery must not replace a newer
+ * editor or evict another chat. A same-text check never acquires ownership. */
 export function replaceSavedDraft(
-  id: string, expected: string, value: string, storage: ComposerStorage | null = defaultStorage(),
+  id: string, expected: string, value: string, storage: ComposerStorage | null = defaultStorage(), owner?: DraftOwner,
 ): DraftMap | null {
-  return changeSavedDraft(id, expected, value, storage);
+  return changeSavedDraft(id, expected, value, storage, owner)?.drafts ?? null;
+}
+
+/** A rollback restores the previous stamp as well as the text. In
+ * particular it cannot bind a previously unowned legacy entry. */
+export function publishNamedDraft(
+  id: string, expected: string, value: string, storage: ComposerStorage | null = defaultStorage(), owner?: DraftOwner,
+) {
+  const saved = changeSavedDraft(id, expected, value, storage, owner);
+  if (!saved) return null;
+  return (driver: ComposerStorage | null = defaultStorage()) =>
+    !!changeSavedDraft(id, value, expected, driver, owner, undefined, { owner: saved.previous });
 }
 
 export function saveNamedDraft(
   id: string, expected: string, value: string, known: DraftMap, storage: ComposerStorage | null = defaultStorage(),
+  owner?: DraftOwner, knownOwners?: DraftOwners,
 ): boolean {
-  return !!changeSavedDraft(id, expected, value, storage, known);
+  return !!changeSavedDraft(id, expected, value, storage, owner, { drafts: known, owners: knownOwners });
 }
 
-export function removeSavedDrafts(removed: ReadonlySet<string>, storage = defaultStorage()): boolean {
-  return !!updateDrafts(storage, disk => clearSessionDrafts(disk, removed));
+/** Move exactly one reviewed draft between the active slot and read-only
+ * recovery in one publication. Neither direction can evict another draft.
+ * The writer may reverse its own unchanged publication if the review ends. */
+export function publishDraftTransfer(action: DraftTransfer, storage: ComposerStorage) {
+  const draft = retainedDraft(action.draft);
+  if (!draft || (action.kind !== 'keep' && action.kind !== 'restore')) return null;
+  const { owner, text } = draft;
+  const id = owner.sessionId;
+  const chat = cleanTarget(action.chat, draftStorageKey(id));
+  const keep = action.kind === 'keep';
+  if (chat?.kind !== 'chat' || chat.createdAt <= 0 || sameQueueTarget(owner, chat) === keep) return null;
+  const transfer = (driver: ComposerStorage, retaining: boolean) =>
+    !!updateDrafts(driver, (disk, owners, retained) => {
+      const index = retained.findIndex(item => sameQueueTarget(item.owner, owner));
+      const key = draftStorageKey(id);
+      if (retaining) {
+        if (index >= 0 || retained.length >= MAX_RETAINED_DRAFTS || disk[key] !== text ||
+            !sameQueueTarget(owners.get(id), owner)) return null;
+        retained.push(draft);
+        owners.delete(id);
+        return clearDraftEntry(disk, key);
+      }
+      if (index < 0 || retained[index].text !== text || Object.hasOwn(disk, key) ||
+          Object.keys(disk).length >= MAX_DRAFT_ENTRIES) return null;
+      retained.splice(index, 1);
+      owners.set(id, owner);
+      return setDraftEntry(disk, key, text);
+    }, false);
+  return transfer(storage, keep) ? (driver: ComposerStorage) => transfer(driver, !keep) : null;
+}
+
+/** Called only after the exact chat move has been confirmed by the host. */
+export function rebindSavedDraft(
+  from: DraftOwner, to: DraftOwner, text: string, storage: ComposerStorage | null = defaultStorage(),
+): boolean {
+  const id = from.sessionId;
+  if (!text || !validOwner(id, from) || !validOwner(id, to) ||
+      to.createdAt !== from.createdAt || to.workspace === from.workspace) return false;
+  return !!updateDrafts(storage, (disk, owners) => {
+    if (draftForSessionId(disk, id) !== text || !sameQueueTarget(owners.get(id), from)) return null;
+    owners.set(id, to);
+    return { ...disk };
+  }, false);
+}
+
+export function removeSavedDrafts(
+  removed: ReadonlySet<string>, storage = defaultStorage(), known?: { drafts: DraftMap; owners: DraftOwners },
+): boolean {
+  return !!updateDrafts(storage, (disk, owners) => {
+    for (const id of removed) {
+      const owner = owners.get(id);
+      if ((owner && !sameQueueTarget(owner, known?.owners.get(id))) ||
+          (known && draftForSessionId(disk, id) !== draftForSessionId(known.drafts, id))) return null;
+    }
+    return clearSessionDrafts(disk, removed);
+  });
 }
 
 /** Only retire the exact legacy text already copied into the workspace book. */
@@ -200,7 +357,7 @@ export function saveDrafts(
   if (storage === null) return false;
   try {
     const current = draftRecord(storage.getItem(DRAFTS_STORAGE_KEY));
-    if (storage.draftReceipt || !current || current.revision) return false;
+    if (storage.draftReceipt || !current || current.revision || current.owners.size || current.retained) return false;
     storage.setItem(DRAFTS_STORAGE_KEY, encodeDrafts(drafts));
     return true;
   } catch {

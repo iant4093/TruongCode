@@ -187,6 +187,24 @@ it('observes intervening external edits even if a later write brought the origin
   expect(stillSaved(rows[0])).toBe(false);
 });
 
+it('checks bound chat ownership even when the original draft bytes return', () => {
+  const rows = switchTo();
+  const { session, workspace, created } = rows[0];
+  const key = draftStorageKey(session);
+  const wire = (path: string, createdAt: number) => JSON.stringify({
+    version: 1, drafts: { [key]: note }, owners: { [key]: { workspace: path, createdAt } },
+  });
+  const event = (newValue: string) => new StorageEvent('storage', { key: DRAFTS_STORAGE_KEY, newValue });
+  localStorage.setItem(DRAFTS_STORAGE_KEY, wire(workspace, created));
+  expect(stillSaved(rows[0])).toBe(true);
+  expect(afterExternalEdit(rows, event(wire(workspace, created)))).toBe(rows);
+  for (const changed of [wire(workspace, created + 1), wire('/other', created)]) {
+    localStorage.setItem(DRAFTS_STORAGE_KEY, changed);
+    expect(stillSaved(rows[0])).toBe(false);
+    expect(afterExternalEdit(rows, event(changed))).toEqual([]);
+  }
+});
+
 it('bounds the list by both chat count and aggregate bytes without splitting or swapping files', () => {
   const chats = Array.from({ length: 9 }, (_, i) =>
     session({ id: String(i) + '4444444-4444-4444-8444-444444444444' }));

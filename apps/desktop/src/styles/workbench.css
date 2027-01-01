@@ -3203,6 +3203,8 @@ html[data-reduce-motion='true'] .tool-result-image-loading {
 
 .steer-recovery-body { display: grid; gap: 5px; padding-top: 5px; }
 .steer-recovery-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+.retained-drafts-nav { align-items: center; }
+.retained-drafts .button { max-width: 100%; height: auto; white-space: normal; }
 .steer-recovery-actions .button { padding-inline: 6px; }
 .checkout-offer { flex-wrap: wrap; }
 .checkout-offer > div { flex-basis: min(12rem, 100%); }
@@ -32350,6 +32352,7 @@ html[data-resolved-scheme='light'] .inbox-row-wrap .inbox-row-draft.is-active {
     padding-block: 8px;
   }
 
+  .new-thread-stage:has(.retained-drafts) .brand-wordmark { display: none; }
   .new-thread-inner { gap: 12px; }
 }
 

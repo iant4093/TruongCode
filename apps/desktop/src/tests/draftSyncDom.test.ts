@@ -120,3 +120,35 @@ it('keeps a mutation local when coordination is unavailable even with accessible
   expect(latest()).toBe('Original');
   expect(warn).toHaveBeenCalledTimes(1);
 });
+
+const originalOwner = { kind: 'chat', sessionId: id, createdAt: 101, workspace: '/alpha' } as const;
+const replacementOwner = { ...originalOwner, createdAt: 124 };
+
+it('does not coalesce a waiting edit with an identical-ID replacement chat', async () => {
+  const { writer, release, history } = gate();
+  const warn = vi.fn();
+  writer.edit(id, '1', baseline, false, warn, originalOwner);
+  writer.edit(id, '12', { [key]: '1' }, false, warn, originalOwner);
+  writer.edit(id, '123', { [key]: '12' }, false, warn, replacementOwner);
+  release();
+  await writer.pending;
+  expect(history).toEqual(['1', '12', '12']);
+  expect(warn).toHaveBeenCalledTimes(1);
+  expect(writer.unsavedFor(id)).toBe(true);
+  expect(draftRecord(localStorage.getItem(DRAFTS_STORAGE_KEY))?.owners.get(id)).toEqual(originalOwner);
+});
+
+it('retains the original unbound record when a reviewed edit loses its owner during commit', async () => {
+  const { writer, release, history } = gate('commit');
+  let current = true;
+  const done = vi.fn();
+  writer.replace(id, 'Original', 'Proposed', () => current, done, originalOwner);
+  expect(latest()).toBe('Proposed');
+  expect(draftRecord(localStorage.getItem(DRAFTS_STORAGE_KEY))?.owners.get(id)).toEqual(originalOwner);
+  current = false;
+  release();
+  await writer.pending;
+  expect(done).toHaveBeenCalledExactlyOnceWith(false);
+  expect(history).toEqual(['Proposed', 'Original']);
+  expect(draftRecord(localStorage.getItem(DRAFTS_STORAGE_KEY))?.owners.size).toBe(0);
+});

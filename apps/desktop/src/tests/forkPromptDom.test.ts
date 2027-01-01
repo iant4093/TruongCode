@@ -4,11 +4,12 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import type { AgentEvent, SessionDto, SessionForkPreview, WorkspaceSnapshot } from '../contract';
-import { draftForSessionId, draftStorageKey, loadDrafts, saveDrafts } from '../lib/drafts';
+import { draftForSessionId, draftStorageKey, loadDrafts } from '../lib/drafts';
 import { setFieldValue } from '../lib/fieldEdit';
 import * as revisions from '../lib/reviewCommentRevision';
 import { enqueuePrompt, saveQueueStore } from '../lib/followups';
 import {
+  writeOtherDrafts,
   assistantMessage, MESSAGE_ID, MESSAGE_ID_2, NOW, SESSION_ID_2, session, snapshot, textPart, userMessage,
 } from './fixtures';
 
@@ -351,7 +352,7 @@ it.each(['owner', 'draft', 'provider', 'metadata', 'approval', 'error'] as const
   if (cause === 'approval') act(() => emit({ type: 'permission_requested', request: {
     id: 'other', action: 'read', session_id: source.id, target: 'other.ts',
   } }));
-  if (cause === 'draft') saveDrafts({ ...loadDrafts(), [draftStorageKey(copy.id)]: 'Existing saved draft' });
+  if (cause === 'draft') writeOtherDrafts({ ...loadDrafts(), [draftStorageKey(copy.id)]: 'Existing saved draft' });
   await act(async () => {
     if (cause === 'error') fail(new Error('PRIVATE FAILURE'));
     else if (cause === 'metadata') finish({ ...created, session: { ...copy, fork_origin: null } });
@@ -475,7 +476,7 @@ it.each(['saved', 'failed', 'conflict', 'running', 'replaced'] as const)(
       expect(editor().disabled || editor().readOnly).toBe(true);
       if (result === 'replaced') retireOwner();
       if (result === 'running') await act(async () => emit(external(source)));
-      if (result === 'conflict') saveDrafts({ ...loadDrafts(), [draftStorageKey(source.id)]: 'Another edit' });
+      if (result === 'conflict') writeOtherDrafts({ ...loadDrafts(), [draftStorageKey(source.id)]: 'Another edit' });
       await act(async () => release());
       expect(editor().disabled || editor().readOnly).toBe(false);
       if (result === 'saved') {
@@ -496,7 +497,7 @@ it.each(['saved', 'failed', 'conflict', 'running', 'replaced'] as const)(
 
 it('keeps the editor when the durable draft does not match the visible one', async () => {
   await mount(chats);
-  saveDrafts({ ...loadDrafts(), [draftStorageKey(source.id)]: 'Newer text in another window' });
+  writeOtherDrafts({ ...loadDrafts(), [draftStorageKey(source.id)]: 'Newer text in another window' });
   await commands();
   await click(command('Fork session'));
   expect(host.legacy).not.toHaveBeenCalled();

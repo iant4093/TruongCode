@@ -240,6 +240,46 @@ pub(super) fn metadata(path: &Path) -> Result<Option<fs::Metadata>, SnapshotErro
     }
 }
 
+// Never turn a nested checkout into ordinary files when staging a
+// Windows short-path mirror. A submodule or linked worktree has a .git
+// file instead of a directory. The marker itself need not be opened.
+fn checkout(dir: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(dir.join(".git")) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+pub(super) fn check_parents(root: &Path, name: &str) -> Result<(), SnapshotError> {
+    let Some((parents, _)) = name.rsplit_once('/') else {
+        return Ok(());
+    };
+    let mut dir = root.to_path_buf();
+    for part in parents.split('/') {
+        dir.push(part);
+        let Some(meta) = metadata(&dir)? else { break };
+        if link(&meta) {
+            return Err(SnapshotError::Other(format!(
+                "refusing a linked snapshot parent for {name}"
+            )));
+        }
+        if !meta.is_dir() {
+            // The restore planner distinguishes an absent child from a
+            // blocked write. Do not probe any deeper through this file.
+            break;
+        }
+        if checkout(&dir)
+            .map_err(|e| SnapshotError::Io(format!("inspect snapshot parent for {name}: {e}")))?
+        {
+            return Err(SnapshotError::Other(format!(
+                "cannot snapshot a path inside a nested checkout: {name}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Anonymous stdin avoids both argv limits and blocked stdin/stdout pipes.
 /// NUL separators preserve whitespace, quotes and embedded newlines.
 pub(super) fn pathspec_file(names: &[String]) -> Result<File, SnapshotError> {
@@ -457,6 +497,7 @@ impl Tree<'_> {
                 };
                 if link(&meta)
                     || !meta.is_dir()
+                    || (!dir.as_os_str().is_empty() && checkout(&path)?)
                     || !fs::canonicalize(path)?.starts_with(self.source)
                 {
                     return Err(io::Error::other("refusing linked snapshot parent"));
@@ -492,7 +533,7 @@ impl Tree<'_> {
                     }
                     let relative = dir.join(name);
                     if meta.is_dir() {
-                        if fs::canonicalize(entry.path())? == hidden {
+                        if fs::canonicalize(entry.path())? == hidden || checkout(&entry.path())? {
                             continue;
                         }
                         fs::create_dir_all(self.target.join(&relative))?;
@@ -588,6 +629,11 @@ mod tests {
         fs::write(root.join("src/skip.bin"), "ignored").unwrap();
         fs::write(root.join("src/keep.bin"), "content").unwrap();
         fs::write(root.join("extra"), "unrelated").unwrap();
+        fs::create_dir_all(root.join("other/.git")).unwrap();
+        fs::write(root.join("other/local"), "unrelated changes").unwrap();
+        fs::create_dir(root.join("linked")).unwrap();
+        fs::write(root.join("linked/.git"), "gitdir: ../another").unwrap();
+        fs::write(root.join("linked/local"), "unrelated changes").unwrap();
         let external = lab.path().join("outside");
         fs::create_dir(&external).unwrap();
         fs::write(external.join("key"), "secret").unwrap();
@@ -608,6 +654,10 @@ mod tests {
         }
         for present in ["extra", "src/keep.bin", ".gitattributes", "src/.gitignore"] {
             assert!(full.path().join(present).is_file(), "{present}");
+        }
+        for name in ["other", "linked"] {
+            assert!(!full.path().join(name).exists());
+            assert!(prepare(&root, &git, Some(&[format!("{name}/local")])).is_err());
         }
         let stage_path = full.path().to_owned();
         drop(full);

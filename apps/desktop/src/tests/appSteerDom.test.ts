@@ -13,6 +13,7 @@ import {
 } from '../lib/followups';
 import { DRAFTS_STORAGE_KEY, draftStorageKey, loadDrafts, loadPromptHistory, saveDrafts } from '../lib/drafts';
 import {
+  writeOtherDrafts,
   CHILD_SESSION_ID, MESSAGE_ID, MESSAGE_ID_2, SESSION_ID, SESSION_ID_2, assistantMessage, session,
   snapshot, textPart, toolCallPart, toolMessage, toolResultPart, userMessage,
 } from './fixtures';
@@ -2728,7 +2729,8 @@ it('does not replace another window’s saved draft during a delayed admission',
   await mount();
   await steer('First window');
   const newer = { [draftStorageKey(SESSION_ID)]: 'Second window', [draftStorageKey(SESSION_ID_2)]: 'Do not change' };
-  saveDrafts(newer);
+  writeOtherDrafts(newer);
+  expect(loadDrafts()).toEqual(newer);
   await act(async () => resolve(accepted));
   expect(loadDrafts()).toEqual(newer);
   expect(field().value).toBe('First window');

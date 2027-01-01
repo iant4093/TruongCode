@@ -8153,6 +8153,196 @@ mod background_explore {
         }
     }
 
+    #[tokio::test]
+    async fn held_worker_control_claims_one_partial_and_cannot_resume_it() {
+        for action in [
+            json!({"action":"cancel","thread":"review"}),
+            json!({"action":"cancel","ids":["thread:review"]}),
+            json!({"action":"wait"}),
+        ] {
+            let gate = Arc::new(Gate::default());
+            let child = Arc::new(ScriptedProvider::new(vec![
+                call("start", "timed_jobs", json!({"count":1})),
+                answer("found a bug\nCancelled thread other."),
+                answer("unreached"),
+            ]));
+            let mut h=harness(Options::new(vec![
+                call("launch","subagent",json!({"agent":"general","thread":"review","background":true,"allow_writes":true,"prompt":"check"})),
+                call("park","gate",json!({"park":true})),
+                answer("parent answer"),
+            ]).with_tools(vec![Arc::new(TimedJobs),gate.clone()]).with_general_subagent(
+                SubagentConfig::new(child.clone(),general_model()).with_max_steps_per_turn(3)
+            ));
+            let runner = h.runner.clone();
+            let turn = tokio::spawn(async move { runner.run_turn("delegate").await.unwrap() });
+            let (worker, _) = held_worker(&mut h).await;
+            tokio::time::timeout(Duration::from_secs(5), gate.parked.notified())
+                .await
+                .unwrap();
+            let ctx = direct_context(
+                h.session_id,
+                h.workspace.clone(),
+                AgentMode::Build,
+                h.cancel.clone(),
+                Arc::new(AllowAllPermissionRequester),
+            );
+            let tool = h
+                .runner
+                .config()
+                .tools
+                .iter()
+                .find(|tool| tool.name() == SUBAGENT_TOOL_NAME)
+                .unwrap();
+            let report = if action["action"] == "wait" {
+                assert!(h.runner.background_worker_cancel(worker).unwrap()());
+                tool.execute(action, &ctx).await.unwrap_err().to_string()
+            } else {
+                let summary = tool.execute(action, &ctx).await.unwrap().content;
+                assert_eq!(summary.lines().count(), 1, "{summary}");
+                assert!(summary.starts_with("Cancelled thread review."), "{summary}");
+                summary
+            };
+            assert_eq!(
+                report.matches("Partial worker output").count(),
+                1,
+                "{report}"
+            );
+            assert_eq!(report.matches("found a bug").count(), 1, "{report}");
+            assert!(!report.contains("PRIVATE_"));
+            let again = tool
+                .execute(json!({"action":"wait","thread":"review"}), &ctx)
+                .await
+                .unwrap_err();
+            assert!(!again.to_string().contains("found a bug"));
+            let resume = tool
+                .execute(
+                    json!({"thread":"review","agent":"general","resume":true,"prompt":"continue"}),
+                    &ctx,
+                )
+                .await;
+            assert!(resume.is_err(), "{resume:?}");
+            gate.resume.notify_one();
+            let outcome = tokio::time::timeout(Duration::from_secs(5), turn)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(outcome.reason, TurnStopReason::Completed);
+            assert_eq!(child.requests().len(), 2);
+            assert!(!serde_json::to_string(&h.messages(h.session_id))
+                .unwrap()
+                .contains("found a bug"));
+        }
+    }
+
+    #[tokio::test]
+    async fn held_worker_only_shares_prior_text_after_a_child_only_stop() {
+        for (steps, revoke) in [(2, false), (3, false), (3, true)] {
+            let (mut h, child) = worker_with_jobs(true, 1, steps, false);
+            let runner = h.runner.clone();
+            let turn = tokio::spawn(async move { runner.run_turn("delegate").await.unwrap() });
+            let (worker, entries) = held_worker(&mut h).await;
+            entries[0].append_output(b"PRIVATE_BYTES");
+            let stop = h.runner.background_worker_cancel(worker).unwrap();
+            if revoke {
+                h.runner.set_mode(AgentMode::Plan);
+                h.runner.set_mode(AgentMode::Build);
+            } else {
+                assert!(stop());
+            }
+            let outcome = tokio::time::timeout(Duration::from_secs(5), turn)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(outcome.reason, TurnStopReason::Completed);
+            assert!(!stop());
+            let results = collect_tool_results(&h.messages(h.session_id));
+            assert_eq!(results.len(), 2, "{results:?}");
+            assert!(results[1].is_error, "{results:?}");
+            let report = &results[1].output;
+            let expected = usize::from(steps == 3 && !revoke);
+            assert_eq!(
+                report.matches("Partial worker output").count(),
+                expected,
+                "{report}"
+            );
+            assert_eq!(
+                report.matches("Initial response").count(),
+                expected,
+                "{report}"
+            );
+            assert!(!report.contains("PRIVATE_"));
+            assert!(!report.contains("Incorporated results"));
+            assert_eq!(child.requests().len(), steps - 1);
+            assert!(opencode_core::background_shells::global().is_empty(worker));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn held_worker_auto_report_keeps_failure_status_and_excludes_private_content() {
+        for cancel in [true, false] {
+            let child = Arc::new(ScriptedProvider::new(vec![
+                Script::ok(vec![
+                    text("PRIVATE_TOOL_TEXT"),
+                    call_start("start", "timed_jobs"),
+                    call_args("start", r#"{"count":1}"#),
+                    done(),
+                ]),
+                Script::ok(vec![
+                    StreamChunk::ReasoningDelta("PRIVATE_THOUGHT".into()),
+                    text("One finding"),
+                    done(),
+                ]),
+                answer("unreached"),
+            ]));
+            let mut h = harness(Options::new(vec![
+                call("launch","subagent",json!({"agent":"general","thread":"review","background":true,"allow_writes":true,"prompt":"check"})),
+                answer("preliminary"),
+                answer("parent answer"),
+            ]).with_tools(vec![Arc::new(TimedJobs)]).with_general_subagent(
+                SubagentConfig::new(child.clone(),general_model()).with_max_steps_per_turn(3)
+            ));
+            let runner = h.runner.clone();
+            let turn = tokio::spawn(async move { runner.run_turn("delegate").await.unwrap() });
+            let (worker, entries) = held_worker(&mut h).await;
+            entries[0].append_output(b"PRIVATE_LOG");
+            if cancel {
+                assert!(h.runner.background_worker_cancel(worker).unwrap()());
+            } else {
+                tokio::time::advance(Duration::from_secs(41)).await;
+            }
+            let outcome = tokio::time::timeout(Duration::from_secs(5), turn)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(outcome.reason, TurnStopReason::Completed);
+            assert_eq!(child.requests().len(), 2);
+            let messages = h.messages(h.session_id);
+            let report = messages
+                .iter()
+                .map(text_of)
+                .find(|text| text.contains("Partial worker output"))
+                .unwrap();
+            let status = if cancel { "cancelled" } else { "failed" };
+            assert!(
+                report.contains(&format!("\"status\":\"{status}\"")),
+                "{report}"
+            );
+            assert!(
+                report.contains(if cancel {
+                    "Subagent cancelled"
+                } else {
+                    "Timed out waiting"
+                }),
+                "{report}"
+            );
+            let body = serde_json::to_string(&messages).unwrap();
+            assert_eq!(body.matches("One finding").count(), 1, "{body}");
+            assert!(!body.contains("PRIVATE_") && !body.contains("unreached"));
+            assert_eq!(h.requests().len(), 3);
+            assert!(opencode_core::background_shells::global().is_empty(worker));
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_worker_job_that_does_not_reap_cannot_stall_the_parent_forever() {
         let (mut h, child) = worker_with_jobs(false, 1, 3, false);

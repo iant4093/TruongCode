@@ -1,5 +1,6 @@
 //! Turn-scoped concurrent delegation. The parent turn owns every job. No
 //! registry is shared across runners, and no job survives its turn guard.
+use super::foreground_wait::Held;
 use super::{
     runner::AgentRunner,
     steer::{SteerChannel, SteerMessage},
@@ -55,18 +56,25 @@ pub(super) enum State {
     Done {
         at: i64,
         order: u64,
+        held: Option<Held>,
         result: Result<ToolOutput, ToolError>,
     },
 }
 
 impl State {
+    #[cfg(test)]
     pub(super) fn done(result: Result<ToolOutput, ToolError>) -> Self {
+        Self::settled(result, None)
+    }
+
+    pub(super) fn settled(result: Result<ToolOutput, ToolError>, held: Option<Held>) -> Self {
         // Shells expose wall-clock milliseconds. Use a separate sequence
         // for siblings so a clock adjustment or tie cannot reorder them.
         static NEXT: AtomicU64 = AtomicU64::new(0);
         Self::Done {
             at: crate::now_millis(),
             order: NEXT.fetch_add(1, Ordering::Relaxed),
+            held: if result.is_err() { held } else { None },
             result,
         }
     }
@@ -625,7 +633,9 @@ impl Delegation {
                         format!("{} thread {label}\n{}", job.display_role(), output.content);
                     output
                 })
-                .map_err(|error| ToolError::Other(format!("Thread {label}: {error}"))),
+                .map_err(|error| {
+                    ToolError::Other(job.with_prior(format!("Thread {label}: {error}")))
+                }),
         )
     }
 
@@ -703,7 +713,7 @@ impl Delegation {
         };
         self.claim(label, &job)?;
         // A child cancellation is a failed wait, never a parent cancellation.
-        result.map_err(|error| ToolError::Other(error.to_string()))
+        result.map_err(|error| ToolError::Other(job.with_prior(error.to_string())))
     }
 
     pub(super) fn claim(&self, label: &str, job: &Job) -> Result<(), ToolError> {
@@ -842,8 +852,10 @@ impl Delegation {
         for (label, job, answer) in claimed {
             let (status, mut text) = match answer {
                 Ok(output) => ("completed", output.content),
-                Err(ToolError::Cancelled) => ("cancelled", "Subagent cancelled".into()),
-                Err(error) => ("failed", error.to_string()),
+                Err(ToolError::Cancelled) => {
+                    ("cancelled", job.with_prior("Subagent cancelled".into()))
+                }
+                Err(error) => ("failed", job.with_prior(error.to_string())),
             };
             if text.len() > 8192 {
                 let mut end = 8192;
@@ -922,6 +934,28 @@ impl Job {
             .progress
             .wait_for(|s| matches!(s, State::Done { .. }))
             .await;
+    }
+
+    // Read only after an exact claim, outside the turn and watch locks.
+    // Keep the typed cancellation until then, including for batch cancels.
+    pub(super) fn take_prior(&self) -> Option<String> {
+        let held = match &*self.progress.borrow() {
+            State::Done {
+                held: Some(held),
+                result: Err(_),
+                ..
+            } => held.clone(),
+            _ => return None,
+        };
+        held.prior(self.session_id()?)
+    }
+
+    fn with_prior(&self, mut summary: String) -> String {
+        if let Some(text) = self.take_prior() {
+            summary.push_str("\n\nPartial worker output before background work finished:\n");
+            summary.push_str(&text);
+        }
+        summary
     }
 
     fn outcome(&self) -> Result<ToolOutput, ToolError> {

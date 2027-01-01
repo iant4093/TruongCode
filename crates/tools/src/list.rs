@@ -48,7 +48,8 @@ impl Tool for ListTool {
         ToolDefinition::new(
             self.name(),
             "List files and directories under a path using a deterministic, .gitignore-aware tree. \
-             Directories are suffixed with `/`; `depth` counts directory levels (1 = direct children).",
+             Directories are suffixed with `/`. Directory links inside the workspace are marked but not traversed. \
+             `depth` counts directory levels (1 = direct children).",
             json!({
                 "type": "object",
                 "properties": {
@@ -111,7 +112,7 @@ impl Tool for ListTool {
 
             let walker = args
                 .options
-                .walker(&guarded, filter)
+                .walker(&guarded, filter.clone())
                 .max_depth(Some(depth))
                 .build();
 
@@ -126,9 +127,21 @@ impl Tool for ListTool {
                 if entry.depth() == 0 {
                     continue;
                 }
-                let is_dir = entry
-                    .file_type()
-                    .is_some_and(|file_type| file_type.is_dir());
+                let is_dir = if entry.path_is_symlink() {
+                    let Some(directory) = filter.link_is_directory(entry.path()) else {
+                        continue;
+                    };
+                    // The walker sees a link, so directory-only exclusions
+                    // cannot be applied until after its target is checked.
+                    if directory && args.options.exclude.matches(entry.path(), &root, true) {
+                        continue;
+                    }
+                    directory
+                } else {
+                    entry
+                        .file_type()
+                        .is_some_and(|file_type| file_type.is_dir())
+                };
                 let path = display_path(entry.path(), &ctx.working_dir);
                 let bytes = path.capacity();
                 entries.push((path, is_dir), bytes)?;

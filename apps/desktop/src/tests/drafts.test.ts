@@ -15,6 +15,9 @@ import {
   draftForSessionId,
   draftStorageKey,
   historyStep,
+  draftRecord,
+  loadDraftState,
+  rebindSavedDraft,
   loadDrafts,
   loadPromptHistory,
   parseDrafts,
@@ -142,6 +145,98 @@ describe('named draft writes across windows', () => {
     }
     expect(saveNamedDraft('one', '', 'Typed', {}, null)).toBe(false);
     expect(saveNamedDraft('one', '', 'Typed', {}, { getItem: () => null, setItem: () => { throw new Error(); } })).toBe(false);
+  });
+});
+
+describe('named draft ownership', () => {
+  const chat = { kind: 'chat', sessionId: 'one', workspace: 'C:\\work\\demo', createdAt: 100 } as const;
+  const key = draftStorageKey(chat.sessionId);
+  const peer = draftStorageKey('other');
+  const original = { [key]: 'Original', [peer]: 'Legacy', new: 'Pending' };
+  const stamp = { workspace: chat.workspace, createdAt: chat.createdAt };
+
+  it('binds only an explicit edit in the same envelope and keeps legacy reads and probes unchanged', () => {
+    const storage = memoryStorage();
+    saveDrafts(original, storage);
+    const raw = storage.getItem(DRAFTS_STORAGE_KEY);
+    expect(loadDraftState(storage).owners.size).toBe(0);
+    expect(replaceSavedDraft('one', 'Original', 'Original', storage, chat)).toEqual(original);
+    expect(storage.getItem(DRAFTS_STORAGE_KEY)).toBe(raw);
+    expect(saveNamedDraft('one', 'Original', 'Edited', original, storage, chat)).toBe(true);
+    const next = { [peer]: 'Legacy', new: 'Pending', [key]: 'Edited' };
+    expect(JSON.parse(storage.getItem(DRAFTS_STORAGE_KEY)!)).toEqual({
+      version: 1, drafts: next, owners: { [key]: stamp },
+    });
+    expect(loadDraftState(storage)).toEqual({ drafts: next, owners: new Map([['one', chat]]) });
+    expect(saveDrafts({}, storage)).toBe(false);
+    expect(retireLegacyDraft('Pending', storage)).toBe(true);
+    expect(loadDraftState(storage).owners.get('one')).toEqual(chat);
+    expect(replaceSavedDraft('one', 'Edited', '', storage, chat)).toEqual({ [peer]: 'Legacy' });
+    expect(storage.getItem(DRAFTS_STORAGE_KEY)).toBe(JSON.stringify({ version: 1, drafts: { [peer]: 'Legacy' } }));
+  });
+
+  it.each([null, {}, { ...stamp, createdAt: 0 }, { ...stamp, createdAt: 1.1 },
+    { ...stamp, createdAt: Number.MAX_SAFE_INTEGER + 1 }, { ...stamp, workspace: '' },
+    { ...stamp, workspace: 'a\0b' }, { ...stamp, workspace: ' '.repeat(20) }, { ...stamp, extra: true }])(
+    'never treats an invalid binding as ordinary legacy text (%j)', malformed => {
+      const raw = JSON.stringify({ version: 1, drafts: original, owners: { [key]: malformed } });
+      const storage = memoryStorage({ [DRAFTS_STORAGE_KEY]: raw });
+      expect(loadDrafts(storage)).toEqual({ [peer]: 'Legacy', new: 'Pending' });
+      expect(draftRecord(raw)).toBeNull();
+      expect(saveNamedDraft('one', '', 'Replacement', {}, storage, chat)).toBe(false);
+      expect(storage.getItem(DRAFTS_STORAGE_KEY)).toBe(raw);
+    },
+  );
+
+  it('refuses equal-byte clears, overwrites and deletes from a different owner or stale editor', () => {
+    const storage = memoryStorage();
+    expect(saveNamedDraft('one', '', 'Text', {}, storage, chat)).toBe(true);
+    const raw = storage.getItem(DRAFTS_STORAGE_KEY);
+    const known = loadDraftState(storage);
+    for (const other of [undefined, { ...chat, createdAt: 101 }, { ...chat, workspace: 'C:/work/demo' },
+      { ...chat, sessionId: 'another' }]) {
+      expect(replaceSavedDraft('one', 'Text', 'Text', storage, other)).toBeNull();
+      expect(replaceSavedDraft('one', 'Text', '', storage, other)).toBeNull();
+      expect(saveNamedDraft('one', 'Text', 'Revised', known.drafts, storage, other)).toBe(false);
+      const owners = other ? new Map([['one', other]]) : new Map();
+      expect(removeSavedDrafts(new Set(['one']), storage, { drafts: known.drafts, owners })).toBe(false);
+    }
+    expect(removeSavedDrafts(new Set(['one']), storage, { ...known, drafts: { [key]: 'Stale' } })).toBe(false);
+    expect(storage.getItem(DRAFTS_STORAGE_KEY)).toBe(raw);
+    expect(removeSavedDrafts(new Set(['one']), storage, known)).toBe(true);
+    expect(loadDrafts(storage)).toEqual({});
+  });
+
+  it('requires the current oldest binding before pruning at capacity', () => {
+    const storage = memoryStorage();
+    expect(saveNamedDraft('one', '', 'Original', {}, storage, chat)).toBe(true);
+    for (let i = 1; i < MAX_DRAFT_ENTRIES; i++) {
+      expect(saveNamedDraft(String(i), '', 'Sibling', loadDrafts(storage), storage)).toBe(true);
+    }
+    const { drafts, owners } = loadDraftState(storage);
+    expect(saveNamedDraft('newest', '', 'Typing', drafts, storage)).toBe(false);
+    const stale = new Map([['one', { ...chat, createdAt: 80 }]]);
+    expect(saveNamedDraft('newest', '', 'Typing', drafts, storage, undefined, stale)).toBe(false);
+    expect(loadDraftState(storage)).toEqual({ drafts, owners });
+    expect(saveNamedDraft('newest', '', 'Typing', drafts, storage, undefined, owners)).toBe(true);
+    expect(loadDraftState(storage).owners.size).toBe(0);
+    expect(Object.keys(loadDrafts(storage))).toHaveLength(MAX_DRAFT_ENTRIES);
+  });
+
+  it('moves only the exact reviewed draft and leaves other entries untouched', () => {
+    const storage = memoryStorage();
+    saveDrafts(original, storage);
+    expect(saveNamedDraft('one', 'Original', 'Edited', original, storage, chat)).toBe(true);
+    const target = { ...chat, workspace: '/new' };
+    const previous = storage.getItem(DRAFTS_STORAGE_KEY);
+    expect(rebindSavedDraft(chat, target, 'Original', storage)).toBe(false);
+    expect(rebindSavedDraft(chat, { ...target, createdAt: 102 }, 'Edited', storage)).toBe(false);
+    expect(rebindSavedDraft({ ...chat, workspace: 'stale' }, target, 'Edited', storage)).toBe(false);
+    expect(storage.getItem(DRAFTS_STORAGE_KEY)).toBe(previous);
+    expect(rebindSavedDraft(chat, target, 'Edited', storage)).toBe(true);
+    expect(loadDraftState(storage)).toEqual({ drafts: { ...original, [key]: 'Edited' },
+      owners: new Map([['one', target]]) });
+    expect(rebindSavedDraft(chat, target, 'Edited', storage)).toBe(false);
   });
 });
 

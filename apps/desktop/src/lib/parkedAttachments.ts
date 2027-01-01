@@ -204,11 +204,15 @@ function snapshot(files: PendingAttachment[], text: string, marks: SavedMarks) {
   return { files: Object.freeze(saved), bytes: media + context };
 }
 
+function parkedOwner(row: ParkedFiles) {
+  return { kind: 'chat' as const, sessionId: row.session, workspace: row.workspace, createdAt: row.created };
+}
+
 /** Equal expected and replacement values make replaceSavedDraft a strictly
  * read-only comparison, including for an empty draft with just an image. */
 export function stillSaved(row: ParkedFiles) {
   const ui = readSessionState();
-  return !!ui && visible(ui, row.session) && !!replaceSavedDraft(row.session, row.draft, row.draft);
+  return !!ui && visible(ui, row.session) && !!replaceSavedDraft(row.session, row.draft, row.draft, undefined, parkedOwner(row));
 }
 
 /** Check the event itself, even if an intervening edit or archive was
@@ -220,7 +224,7 @@ export function afterExternalEdit(rows: readonly ParkedFiles[], event: StorageEv
   const source = { getItem: () => event.newValue, setItem() { throw new Error('Read only'); } };
   const ui = event.key === SESSION_STATE_STORAGE_KEY && readSessionState(source);
   const kept = rows.filter(row => ui === false
-    ? !!replaceSavedDraft(row.session, row.draft, row.draft, source)
+    ? !!replaceSavedDraft(row.session, row.draft, row.draft, source, parkedOwner(row))
     : ui && visible(ui, row.session));
   return kept.length === rows.length ? rows : kept;
 }

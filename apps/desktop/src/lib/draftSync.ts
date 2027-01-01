@@ -1,7 +1,8 @@
 import {
-  DRAFTS_STORAGE_KEY, MAX_DRAFT_ENTRIES, draftForSessionId, draftRecord, replaceSavedDraft, saveNamedDraft,
-  type ComposerStorage, type DraftMap,
+  DRAFTS_STORAGE_KEY, MAX_DRAFT_ENTRIES, draftForSessionId, draftRecord, publishDraftTransfer, publishNamedDraft,
+  saveNamedDraft, type ComposerStorage, type DraftMap, type DraftOwner, type DraftOwners, type DraftTransfer,
 } from './drafts';
+import { sameQueueTarget } from './queueTarget';
 import { withReviewRevision, type ReviewRevision } from './reviewCommentRevision';
 
 export type DraftStorage = ComposerStorage & Pick<Storage, 'removeItem'>;
@@ -126,9 +127,13 @@ export async function writeNamedDraft<T>(
   }
 }
 
+function sameOwner(a?: DraftOwner, b?: DraftOwner) {
+  return a === b || sameQueueTarget(a, b);
+}
+
 interface Job {
   start: (done: () => void) => void;
-  typing?: { id: string; text: string };
+  typing?: { id: string; text: string; owner?: DraftOwner };
 }
 
 /** Serialize this window's intents before contending with other windows.
@@ -136,7 +141,7 @@ interface Job {
  * An action, clear or migration always separates two typing runs. */
 export class DraftWrites {
   private waiting: Job[] = [];
-  private unsaved = new Map<string, string>();
+  private unsaved = new Map<string, { expected: string; owner?: DraftOwner }>();
   private idle?: Promise<void>;
   private finish?: () => void;
 
@@ -190,20 +195,28 @@ export class DraftWrites {
     }
   }
 
-  edit(id: string, text: string, before: DraftMap, created: boolean, warn: () => void) {
+  edit(
+    id: string, text: string, before: DraftMap, created: boolean, warn: () => void,
+    owner?: DraftOwner, knownOwners?: DraftOwners,
+  ) {
     const last = this.waiting.at(-1)?.typing;
-    if (last?.id === id && text && !created) {
+    if (last?.id === id && text && !created && sameOwner(last.owner, owner) &&
+        last.text === draftForSessionId(before, id)) {
       last.text = text;
       return;
     }
-    const edit = { id, text };
-    const expected = () => created ? '' : this.unsaved.get(id) ?? draftForSessionId(before, id);
-    this.run(storage => saveNamedDraft(id, expected(), edit.text, before, storage), result => {
+    const edit = { id, text, owner };
+    const expected = () => {
+      if (created) return '';
+      const prior = this.unsaved.get(id);
+      return prior && sameOwner(prior.owner, owner) ? prior.expected : draftForSessionId(before, id);
+    };
+    this.run(storage => saveNamedDraft(id, expected(), edit.text, before, storage, owner, knownOwners), result => {
       if (result.ok && result.value) {
         this.forget(id);
-      } else if (created || !this.unsaved.has(id)) {
+      } else if (created || !this.unsaved.has(id) || !sameOwner(this.unsaved.get(id)?.owner, owner)) {
         if (this.unsaved.size >= MAX_DRAFT_ENTRIES) this.unsaved.delete(this.unsaved.keys().next().value!);
-        this.unsaved.set(id, expected());
+        this.unsaved.set(id, { expected: expected(), owner });
         warn();
       }
     }, text && !created ? edit : undefined);
@@ -214,14 +227,31 @@ export class DraftWrites {
    * between, undo only this exact publication ahead of subsequent edits. */
   replace(
     id: string, expected: string, text: string, current: (written: boolean) => boolean,
-    complete: (saved: boolean) => void,
+    complete: (saved: boolean) => void, owner?: DraftOwner,
+  ) {
+    this.publish(id, current, complete, storage => publishNamedDraft(id, expected, text, storage, owner), text !== expected);
+  }
+
+  transfer(action: DraftTransfer, current: (written: boolean) => boolean, complete: (saved: boolean) => void) {
+    const reviewed: DraftTransfer = {
+      kind: action.kind, chat: { ...action.chat }, draft: { ...action.draft, owner: { ...action.draft.owner } },
+    };
+    const id = reviewed.chat.sessionId;
+    this.publish(id, current, complete,
+      storage => this.unsavedFor(id) ? null : publishDraftTransfer(reviewed, storage), true);
+  }
+
+  private publish(
+    id: string, current: (written: boolean) => boolean, complete: (saved: boolean) => void,
+    write: (storage: DraftStorage) => ((storage: DraftStorage) => boolean) | null, changed: boolean,
   ) {
     this.run(storage => {
-      if (!current(false) || !replaceSavedDraft(id, expected, text, storage)) return null;
-      return { wire: storage.getItem(DRAFTS_STORAGE_KEY) };
+      if (!current(false)) return null;
+      const rollback = write(storage);
+      return rollback && { wire: storage.getItem(DRAFTS_STORAGE_KEY), rollback };
     }, result => {
       if (!result.ok || !result.value) return complete(false);
-      const { wire } = result.value;
+      const { wire, rollback } = result.value;
       try {
         if (window.localStorage.getItem(DRAFTS_STORAGE_KEY) !== wire) return complete(false);
       } catch {
@@ -231,9 +261,9 @@ export class DraftWrites {
         this.forget(id);
         return complete(true);
       }
-      if (text === expected) return complete(false);
+      if (!changed) return complete(false);
       this.run(storage => storage.getItem(DRAFTS_STORAGE_KEY) === wire &&
-        !!replaceSavedDraft(id, text, expected, storage), () => complete(false), undefined, true);
+        rollback(storage), () => complete(false), undefined, true);
     });
   }
 }
