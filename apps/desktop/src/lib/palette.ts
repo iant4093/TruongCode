@@ -49,6 +49,9 @@ export type PaletteCommandId =
   | 'open-file'
   | 'toggle-files'
   | 'toggle-dock'
+  | 'panel-chat-only'
+  | 'panel-split'
+  | 'panel-full'
   | 'expand-review'
   | 'worker-sessions'
   | 'worker-parent'
@@ -216,6 +219,12 @@ export interface PaletteCommandInput {
   canCycleAgent?: boolean;
   canToggleSidebar?: boolean;
   dockBlocked?: string;
+  panelLayouts?: {
+    chatOnly: string;
+    split: string;
+    hideBlocked?: string;
+    full?: { active: boolean; shortcut: string };
+  };
   reviewExpansion?: { expanded: boolean; shortcut?: string };
   canAttachFile?: boolean;
   reference?: { blocked?: string; shortcut?: string };
@@ -813,11 +822,21 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
   add('move-session', 'Move session…', 'Choose a different project or worktree', ['session.move'], undefined, primaryOnly ?? locked ?? busyReason);
   add('toggle-dock', 'Toggle workspace dock', 'Hide the side panel or restore the last open panel',
     ['side', 'side.toggle'], hints.dock, input.dockBlocked ?? locked);
+  if (input.panelLayouts) {
+    const { chatOnly, split, hideBlocked, full } = input.panelLayouts;
+    add('panel-chat-only', 'Chat only', 'Hide the workspace panel',
+      ['panel.chatOnly', 'layout', 'hide panel'], chatOnly, hideBlocked ?? input.dockBlocked ?? locked);
+    add('panel-split', 'Split panel', 'Show the last workspace panel beside the chat',
+      ['panel.split', 'layout', 'show panel'], split, locked);
+    if (full) add('panel-full', full.active ? 'Exit full panel' : 'Full panel',
+      full.active ? 'Return to the previous layout' : 'Focus the workspace panel and keep the prompt available',
+      ['panel.full', 'panel.focus', 'focus mode', 'layout'], full.shortcut, locked);
+  }
   if (input.reviewExpansion) {
     const { expanded, shortcut } = input.reviewExpansion;
     add('expand-review', expanded ? 'Restore Review' : 'Expand Review',
       expanded ? 'Return Review to the workspace dock' : 'Use the full workspace width for the diff',
-      ['panel.focus', 'width', 'resize', 'changes'], shortcut, locked);
+      [...(input.panelLayouts?.full ? [] : ['panel.focus']), 'width', 'resize', 'changes'], shortcut, locked);
   }
   add('toggle-sidebar', 'Toggle sidebar', 'Show or hide side tabs', ['sidebar.toggle'], hints.toggleSidebar,
     input.canToggleSidebar === false ? 'Requires Side tabs' : undefined);

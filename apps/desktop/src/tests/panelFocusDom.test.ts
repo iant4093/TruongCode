@@ -70,6 +70,7 @@ async function mount(screenReader = 'off') {
   }));
   invoke.mockReset().mockImplementation(async (cmd: string) => {
     switch (cmd) {
+      case 'get_session_archives': return {};
       case 'bootstrap': return page(primary);
       case 'load_session': return page(second);
       case 'screen_reader_active': return false;

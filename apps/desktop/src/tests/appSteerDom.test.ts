@@ -84,6 +84,7 @@ beforeEach(() => {
   bridge.run.mockReset().mockResolvedValue({ session_id: SESSION_ID, turn_id: run });
   bridge.invoke.mockReset().mockImplementation(async (name: string, args: unknown) => {
     switch (name) {
+      case 'get_session_archives': return {};
       case 'bootstrap': return displayed;
       case 'load_session': return displayed;
       case 'steer_active_turn': return bridge.steer(args);

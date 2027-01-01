@@ -109,6 +109,23 @@ export function useTabDrag(prepare: PrepareTabMove | undefined, disabled: boolea
       scroll.update(hit?.scroll, time);
     }
 
+    // Wheel, trackpad and programmatic scrolling can move the tabs while
+    // the pointer stays still. Reuse the release hit test without advancing
+    // the edge-scroll clock or installing listeners for ordinary clicks.
+    function watchStrip() {
+      const repaint = () => {
+        if (!listeners.signal.aborted) paint();
+      };
+      strip.addEventListener('scroll', repaint, { signal: listeners.signal });
+      if (typeof ResizeObserver === 'undefined') {
+        window.addEventListener('resize', repaint, { signal: listeners.signal });
+      } else {
+        const observer = new ResizeObserver(repaint);
+        observer.observe(strip);
+        listeners.signal.addEventListener('abort', () => observer.disconnect(), { once: true });
+      }
+    }
+
     function handlePointer(e: PointerEvent) {
       if (e.pointerId !== pointerId) return;
       const up = e.type === 'pointerup';
@@ -121,6 +138,7 @@ export function useTabDrag(prepare: PrepareTabMove | undefined, disabled: boolea
         started = true;
         if (!up) {
           try { strip.setPointerCapture?.(pointerId); } catch { return cancel(); }
+          if (gesture) watchStrip();
         }
       }
       if (!up) {

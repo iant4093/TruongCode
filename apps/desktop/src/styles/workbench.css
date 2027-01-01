@@ -31400,6 +31400,55 @@ html[data-resolved-scheme='light'] .inbox-row-wrap .inbox-row-draft.is-active {
   margin-right: 0;
 }
 
+/* Full panel is a temporary presentation of the same dock and editor.
+   Keep native caption controls, the terminal and prompt popovers accessible. */
+.studio-shell.is-panel-focused:is(.layout-side, .layout-inbox) {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.studio-shell.is-panel-focused:is(.layout-side, .layout-inbox) .workspace.panel-shell {
+  margin-left: 8px;
+}
+
+.studio-shell.is-panel-focused > :is(.sidebar-rail, .app-sidebar),
+.has-full-panel .session-tabs-strip,
+.has-full-panel .workbench-shell > :is(.session-panel-header, .workbench-scroll-wrap),
+.has-full-panel .workspace-dock-resizer,
+.has-full-panel .review-expand-action {
+  display: none;
+}
+
+.workspace-body.has-full-panel {
+  grid-template-rows: minmax(0, 1fr) auto;
+}
+
+.has-full-panel .workspace-dock {
+  position: relative;
+  inset: auto;
+  grid-row: 1;
+  min-height: 0;
+  width: 100%;
+  transition: none;
+}
+
+.has-full-panel .workbench-viewport {
+  grid-row: 2;
+  z-index: 21;
+  overflow: visible;
+}
+
+.has-full-panel .workbench-shell {
+  margin-right: 0;
+  container-type: inline-size;
+  transition: none;
+}
+
+.has-full-panel .dock-exit-full {
+  height: 28px;
+  gap: 6px;
+  white-space: nowrap;
+}
+
 /* No margin easing while the separator is being dragged (zero-lag resize). */
 .workspace-body.is-dock-resizing .workbench-shell {
   transition: none;

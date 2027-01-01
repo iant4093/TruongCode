@@ -46,6 +46,7 @@ beforeEach(() => {
   bridge.agent = null;
   bridge.invoke.mockReset().mockImplementation(async (name: string) => {
     switch (name) {
+      case 'get_session_archives': return {};
       case 'bootstrap': return displayed;
       case 'send_prompt': return new Promise(() => {});
       case 'steer_prompt': return { session_id: SESSION_ID, message_id: 'steering' };

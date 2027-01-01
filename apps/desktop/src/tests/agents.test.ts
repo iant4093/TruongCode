@@ -176,7 +176,17 @@ describe('agent cycle keymap actions (T65)', () => {
       ['general', 'toggleDock', { mac: [], other: [] }],
       ['general', 'expandReview', { mac: [], other: [] }],
     ]);
-    expect(shortcutRowCounts(groups)).toEqual({ editable: 66 + sessionFind.length + dock.length, fixed: 12 });
+    const layouts = groups.flatMap(group => group.rows.flatMap(row =>
+      row.kind === 'action' && ['panelChatOnly', 'panelSplit', 'panelFull'].includes(row.action.id)
+        ? [[group.id, row.action.id, row.action.defaults]] : []));
+    expect(layouts).toEqual([
+      ['general', 'panelChatOnly', { mac: [], other: [] }],
+      ['general', 'panelSplit', { mac: [], other: [] }],
+      ['general', 'panelFull', { mac: [], other: [] }],
+    ]);
+    expect(shortcutRowCounts(groups)).toEqual({
+      editable: 66 + sessionFind.length + dock.length + layouts.length, fixed: 12,
+    });
     const models = groups.find((group) => group.id === 'models');
     const actions = (models?.rows ?? [])
       .filter((row) => row.kind === 'action')

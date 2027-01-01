@@ -123,6 +123,7 @@ async function mount(
   }
   bridge.invoke.mockImplementation(async (command: string) => {
     switch (command) {
+      case 'get_session_archives': return {};
       case 'bootstrap': return displayed;
       case 'generate_title': return bridge.title();
       case 'change_session_directory': return bridge.cd();

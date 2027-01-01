@@ -45,6 +45,7 @@ beforeEach(() => {
   saveDrafts({ [draftStorageKey(first.id)]: 'Keep this draft' });
   invoke.mockReset().mockImplementation(async (name: string, args?: { sessionId: string; title: string }) => {
     switch (name) {
+      case 'get_session_archives': return {};
       case 'bootstrap': return display(first);
       case 'load_session': return deferred ?? display(sessions.find((row) => row.id === args?.sessionId)!);
       case 'rename_session': return display({ ...first, title: args!.title });

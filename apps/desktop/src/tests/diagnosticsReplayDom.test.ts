@@ -308,6 +308,7 @@ async function mount(running = false) {
   }));
   host.invoke.mockImplementation(async (name, args) => {
     switch (name) {
+      case 'get_session_archives': return {};
       case 'bootstrap': return board(SESSION_ID);
       case 'open_session_anywhere': return board(args.sessionId);
       case 'get_home_overview': return { workspace_path: workspace, projects: [], sessions: [

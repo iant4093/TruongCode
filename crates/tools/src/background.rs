@@ -84,9 +84,9 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use opencode_core::background_shells::{
-    command_preview, is_valid_shell_id, shell_log_path, BackgroundShells, KillReason,
-    ShellCompletion, ShellEntry, ShellOutput, ShellStatus, BACKGROUND_LOG_CAP_BYTES,
-    BACKGROUND_LOG_TRUNCATION_MARKER, BACKGROUND_OUTPUT_CAPACITY,
+    command_preview, is_valid_shell_id, BackgroundShells, KillReason, ShellCompletion, ShellEntry,
+    ShellOutput, ShellStatus, BACKGROUND_LOG_CAP_BYTES, BACKGROUND_LOG_TRUNCATION_MARKER,
+    BACKGROUND_OUTPUT_CAPACITY,
 };
 use opencode_core::permission::PermissionAction;
 use opencode_core::secret_redaction::{Redactor, StreamingRedactor};
@@ -96,6 +96,7 @@ use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
+#[cfg(test)]
 use uuid::Uuid;
 
 use crate::bash::{decode_output, is_history_selector, is_provider_api_key, ShellCommand};
@@ -205,6 +206,7 @@ pub(crate) async fn spawn_background(
     command: &ShellCommand<'_>,
     workdir: &Path,
     ctx: &ToolContext,
+    start: opencode_core::background_shells::ShellStart<'_>,
     timeout_ms: Option<u64>,
     log_root: Option<&Path>,
     secrets: ShellSecrets<'_>,
@@ -212,16 +214,16 @@ pub(crate) async fn spawn_background(
     let session_id = ctx.session_id;
     let workspace_root = &ctx.workspace_root;
     let ShellSecrets { env, redactor } = secrets;
-    let registry = BackgroundShells::global();
-    registry
-        .ensure_capacity(session_id)
-        .map_err(|error| ToolError::Other(error.to_string()))?;
-
+    let approved = workdir;
     #[cfg(windows)]
     let workdir = &crate::bash::windows_shell_directory(workdir)
         .map_err(|error| ToolError::InvalidInput(error.to_string()))?;
     command.shell.check(workspace_root)?;
     let mut command_builder = pipe_command(command, workdir, env);
+    crate::bash::check_spawn(&ctx.cancel, approved)?;
+    if start.is_cancelled() {
+        return Err(ToolError::Cancelled);
+    }
     let mut child = command_builder
         .spawn()
         .map_err(|error| ToolError::Io(format!("failed to spawn background shell: {error}")))?;
@@ -260,16 +262,19 @@ pub(crate) async fn spawn_background(
     // failure is non-fatal: the shell runs without a full log (no `Full log:`
     // line, no path in metadata/output).
     let log = open_log(log_root, &entry, redactor);
-    if let Err(error) = registry.register(Arc::clone(&entry)) {
-        // The slot was taken between the capacity check and registration:
-        // stop the just-spawned child so no unregistered process leaks, and
-        // remove the log file created for the failed registration.
+    // The runner may examine deadline ownership as soon as the entry
+    // appears. Publish only a fully initialized job.
+    if let Some(timeout_ms) = timeout_ms {
+        entry.set_deadline(tokio::time::Instant::now() + Duration::from_millis(timeout_ms));
+    }
+    if let Err(error) = start.register(Arc::clone(&entry)) {
+        // A session can close during process creation. Remove the private
+        // log before the first await, even if the launch future is dropped.
+        drop(log);
+        entry.discard_log();
         stop_unregistered_child(&mut child, &group).await;
-        if let Some(path) = entry.log_path() {
-            let _ = std::fs::remove_file(path);
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::remove_dir(parent);
-            }
+        if start.is_cancelled() {
+            return Err(ToolError::Cancelled);
         }
         return Err(ToolError::Other(error.to_string()));
     }
@@ -279,9 +284,6 @@ pub(crate) async fn spawn_background(
     let exited = CancellationToken::new();
     if matches!(child.try_wait(), Ok(Some(_))) {
         exited.cancel();
-    }
-    if let Some(timeout_ms) = timeout_ms {
-        entry.set_deadline(tokio::time::Instant::now() + Duration::from_millis(timeout_ms));
     }
     tokio::spawn(supervise(
         child,
@@ -375,125 +377,24 @@ pub(crate) fn open_log(
     entry: &ShellEntry,
     redactor: &Redactor,
 ) -> Option<Arc<ShellLog>> {
-    let (path, log) = create_shell_log(root?, entry.session_id(), entry.id(), redactor).ok()?;
-    entry.set_log_path(path);
-    Some(log)
-}
-
-/// Create `dir` (and parents) with owner-only permissions, refusing a symlink
-/// or non-directory at the final component. The state root's own parents are
-/// trusted; the log root and per-session directory are ours and checked.
-fn ensure_private_dir(dir: &Path) -> Result<(), String> {
-    let metadata = match std::fs::symlink_metadata(dir) {
-        Ok(metadata) => Some(metadata),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(format!(
-                "cannot inspect background log directory {}: {error}",
-                dir.display()
-            ))
-        }
-    };
-    match metadata {
-        Some(metadata) => {
-            if metadata.file_type().is_symlink() {
-                return Err(format!(
-                    "refusing symlinked background log directory {}",
-                    dir.display()
-                ));
-            }
-            if !metadata.is_dir() {
-                return Err(format!(
-                    "background log path {} is not a directory",
-                    dir.display()
-                ));
-            }
-        }
-        None => {
-            let mut builder = std::fs::DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            builder.create(dir).map_err(|error| {
-                format!(
-                    "cannot create background log directory {}: {error}",
-                    dir.display()
-                )
-            })?;
-            let created = std::fs::symlink_metadata(dir).map_err(|error| {
-                format!(
-                    "cannot inspect created background log directory {}: {error}",
-                    dir.display()
-                )
-            })?;
-            if created.file_type().is_symlink() || !created.is_dir() {
-                return Err(format!(
-                    "background log directory {} was replaced while creating it",
-                    dir.display()
-                ));
-            }
-        }
-    }
+    let options = OpenOptions::new();
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-    }
-    Ok(())
-}
-
-/// Create the private full log file for `shell_id` under `log_root`:
-/// `<log_root>/<session_uuid>/<shell_id>.log`, mode `0600`, created
-/// exclusively (`create_new`; `O_NOFOLLOW` on Unix) so an existing file or
-/// symlink is never followed or overwritten. Directories are `0700`.
-fn create_shell_log(
-    log_root: &Path,
-    session_id: Uuid,
-    shell_id: &str,
-    redactor: &Redactor,
-) -> Result<(PathBuf, Arc<ShellLog>), String> {
-    let path = shell_log_path(log_root, session_id, shell_id)
-        .ok_or_else(|| format!("invalid shell id `{shell_id}` for a log path"))?;
-    ensure_private_dir(log_root)?;
-    let session_dir = path
-        .parent()
-        .ok_or_else(|| "background log path has no session directory".to_owned())?;
-    ensure_private_dir(session_dir)?;
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create_new(true);
-    #[cfg(unix)]
-    {
+    let options = {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = options.open(&path).map_err(|error| {
-        format!(
-            "cannot create background shell log {}: {error}",
-            path.display()
-        )
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // `mode` is subject to the process umask; set it explicitly so the log
-        // is always owner-only.
-        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-    }
-    Ok((
-        path,
-        Arc::new(ShellLog {
-            state: Mutex::new(ShellLogState {
-                file: Some(file),
-                written: 0,
-                truncated: false,
-                digest: blake3::Hasher::new(),
-                redactor: redactor.streaming(),
-            }),
+        let mut options = options;
+        options.custom_flags(libc::O_NOFOLLOW);
+        options
+    };
+    let file = entry.create_log(root?, options).ok()?;
+    Some(Arc::new(ShellLog {
+        state: Mutex::new(ShellLogState {
+            file: Some(file),
+            written: 0,
+            truncated: false,
+            digest: blake3::Hasher::new(),
+            redactor: redactor.streaming(),
         }),
-    ))
+    }))
 }
 
 /// Remove provider API-key variables from a background shell's inherited

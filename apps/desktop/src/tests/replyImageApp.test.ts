@@ -67,6 +67,7 @@ beforeEach(async () => {
   host.read.mockReset().mockResolvedValue(media);
   host.invoke.mockReset().mockImplementation(async (name: string, args) => {
     switch (name) {
+      case 'get_session_archives': return {};
       case 'bootstrap': return displayed(SESSION_ID);
       case 'load_session': case 'open_session_anywhere': return displayed(args.sessionId);
       case 'read_workspace_media': return host.read(args);

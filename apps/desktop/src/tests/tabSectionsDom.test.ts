@@ -86,6 +86,7 @@ async function mount(options: { top?: boolean; grouped?: boolean; running?: numb
   saveDrafts({ [draftStorageKey(sessions[0]!.id)]: 'Keep my draft' });
   invoke.mockImplementation(async (command: string, args?: { sessionId: string }) => {
     switch (command) {
+      case 'get_session_archives': return {};
       case 'bootstrap': return display(sessions[0]!.id);
       case 'cancel_turn': return true;
       case 'load_session':
@@ -283,7 +284,8 @@ function placeTabs() {
   const width = strip.children.length * 100;
   strip.getBoundingClientRect = () => new DOMRect(0, 0, width, 28);
   for (const child of Array.from(strip.children)) {
-    child.getBoundingClientRect = () => new DOMRect(Array.from(strip.children).indexOf(child) * 100, 0, 100, 28);
+    child.getBoundingClientRect = () =>
+      new DOMRect(Array.from(strip.children).indexOf(child) * 100 - strip.scrollLeft, 0, 100, 28);
   }
   return strip;
 }
@@ -330,6 +332,92 @@ describe('tab movement in the workbench', () => {
     expect(tab('Beta2').dataset.busy).toBe('true');
     expect(document.activeElement).toBe(input);
     expect([input.selectionStart, input.selectionEnd]).toEqual([2, 5]);
+    stableChat();
+  });
+
+  it.each([false, true])('updates the destination under a stationary pointer after horizontal scrolling (top=%s)', async top => {
+    await mount({ top });
+    const strip = placeTabs();
+    strip.getBoundingClientRect = () => new DOMRect(0, 0, 250, 28);
+    if (top) {
+      await click(tab('Gamma'), { ctrlKey: true });
+      await click(tab('Alpha'), { ctrlKey: true });
+    }
+    const before = names();
+    const scroll = (left: number) => act(async () => {
+      strip.scrollLeft = left;
+      strip.dispatchEvent(new Event('scroll'));
+    });
+    await pointer(tab('Alpha'), 'pointerdown', 20);
+    await scroll(3);
+    expect(strip.hasAttribute('data-tab-dragging')).toBe(false);
+    await pointer(strip, 'pointermove', 175);
+    expect(marker()).toBe(tab('Beta'));
+    expect(marker()?.dataset.tabDrop).toBe('after');
+    await scroll(150);
+    expect(marker()).toBe(tab('Delta'));
+    expect(marker()?.dataset.tabDrop).toBe('before');
+    expect(document.querySelectorAll('[data-tab-moving]')).toHaveLength(top ? 2 : 1);
+    expect(storedTabs()).toEqual(before);
+    await pointer(strip, 'pointerup', 175);
+    expect(names()).toEqual(top ? ['Beta', 'Alpha', 'Gamma', 'Delta'] : ['Beta', 'Gamma', 'Alpha', 'Delta']);
+    expect(storedTabs()).toEqual(names());
+    await scroll(0);
+    expect(marker()).toBeNull();
+    stableChat();
+  });
+
+  it('drops stale feedback after a scroll back over the source and ignores scroll after cancellation', async () => {
+    await mount();
+    const strip = placeTabs();
+    const before = names();
+    await pointer(tab('Gamma'), 'pointerdown', 235);
+    await pointer(strip, 'pointermove', 115);
+    expect(marker()).toBe(tab('Beta'));
+    await act(async () => {
+      strip.scrollLeft = 120;
+      strip.dispatchEvent(new Event('scroll'));
+    });
+    expect(marker()).toBeNull();
+    expect(strip.dataset.tabDragging).toBe('none');
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    await act(async () => {
+      strip.scrollLeft = 0;
+      strip.dispatchEvent(new Event('scroll'));
+    });
+    expect(strip.hasAttribute('data-tab-dragging')).toBe(false);
+    expect(marker()).toBeNull();
+    await pointer(strip, 'pointerup', 115);
+    expect(storedTabs()).toEqual(before);
+    stableChat();
+  });
+
+  it('clears a destination after a resize and disconnects the observer on Escape', async () => {
+    await mount();
+    const strip = placeTabs();
+    const before = names();
+    let resize!: () => void;
+    const observe = vi.fn(), disconnect = vi.fn();
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(callback: () => void) { resize = callback; }
+      observe = observe;
+      disconnect = disconnect;
+    });
+    await pointer(tab('Alpha'), 'pointerdown', 35);
+    expect(observe).not.toHaveBeenCalled();
+    await pointer(strip, 'pointermove', 270);
+    expect(observe).toHaveBeenCalledWith(strip);
+    expect(marker()).toBe(tab('Gamma'));
+    strip.getBoundingClientRect = () => new DOMRect(0, 0, 160, 28);
+    act(resize);
+    expect(marker()).toBeNull();
+    await key(window, 'Escape');
+    expect(disconnect).toHaveBeenCalledOnce();
+    placeTabs();
+    act(resize);
+    expect(strip.hasAttribute('data-tab-dragging')).toBe(false);
+    await pointer(strip, 'pointerup', 270);
+    expect(storedTabs()).toEqual(before);
     stableChat();
   });
 

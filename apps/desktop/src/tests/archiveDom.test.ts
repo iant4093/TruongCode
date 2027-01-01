@@ -429,6 +429,58 @@ describe('archive replay scope and tabs', () => {
 
   const tabs = () => loadPreferences().openTabs.map((tab) => tab.id);
 
+  it('ignores an older complete response while the replacement read is pending', async () => {
+    seedTabs();
+    const reads: ((rows: Record<string, boolean>) => void)[] = [];
+    await mount(() => new Promise(done => { reads.push(done); }));
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    expect(reads).toHaveLength(2);
+    await act(async () => reads[0]!({}));
+    await act(async () => button('[role=tab][data-tab-id="before"]').click());
+    expect(invoke.mock.calls.filter(([name]) => name === 'load_session')).toEqual([]);
+    expect(tabs()).toEqual(['before', 'active', 'after']);
+    await act(async () => reads[1]!({ [other.id]: true }));
+    expect(tabs()).toEqual(['active']);
+  });
+
+  it('applies an explicit archive even when the startup read has not settled', async () => {
+    seedTabs();
+    let resolve!: (value: Record<string, boolean>) => void;
+    const pending = new Promise<Record<string, boolean>>(done => { resolve = done; });
+    await mount(() => pending);
+    await archiveOther();
+    expect(tabs()).toEqual(['active']);
+    await act(async () => resolve({ [other.id]: false }));
+    expect(archived()).toEqual([other.id]);
+    expect(tabs()).toEqual(['active']);
+  });
+
+  it('keeps cached archives provisional until a current read reconciles them', async () => {
+    seedTabs();
+    saveSessionState({ ...emptySessionUiState(), archived: [other.id] });
+    let resolve!: (value: Record<string, boolean>) => void;
+    const pending = new Promise<Record<string, boolean>>(done => { resolve = done; });
+    await mount(() => pending);
+    expect(tabs()).toEqual(['before', 'active', 'after']);
+    await act(async () => resolve({ [other.id]: false }));
+    expect(tabs()).toEqual(['before', 'active', 'after']);
+    expect(archived()).toEqual([]);
+  });
+
+  it('removes inactive workers with their archived parent and keeps the live owner', async () => {
+    const worker = { ...other, parent_id: active.id };
+    seedTabs();
+    let resolve!: (value: Record<string, boolean>) => void;
+    const pending = new Promise<Record<string, boolean>>(done => { resolve = done; });
+    await mount(() => pending, { bootstrap: () => ({ ...snapshot, sessions: [active, worker] }) });
+    await act(async () => button('[role=tab][data-tab-id="before"]').click());
+    await act(async () => resolve({ [active.id]: true }));
+    expect(tabs()).toEqual(['active']);
+    expect(loadPreferences().activeTabId).toBe('active');
+    expect(invoke.mock.calls.filter(([name]) => name === 'load_session' || name === 'open_session_anywhere')).toEqual([]);
+  });
+
   it('returns both auto-closed primary tabs without selecting a chat, including after redo', async () => {
     seedTabs();
     await mount(async () => ({}), { replay: async () => true });

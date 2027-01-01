@@ -62,6 +62,7 @@ beforeEach(() => {
   running = [task.id, second.id];
   host.invoke.mockReset().mockImplementation(async (name: string, args?: { sessionId: string }) => {
     switch (name) {
+      case 'get_session_archives': return {};
       case 'load_session':
       case 'bootstrap': {
         if (name === 'load_session') displayed = sessions.find((s) => s.id === args!.sessionId)!;

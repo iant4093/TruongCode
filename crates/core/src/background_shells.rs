@@ -51,12 +51,17 @@
 //! `bash_output` / `bash_wait` / `bash_kill` tools live in
 //! `crates/tools/src/background.rs`.
 
+mod logs;
+mod startup;
+pub use startup::ShellStart;
+use startup::{Pending, Registry, Scope};
+
 #[cfg(windows)]
 mod windows_job;
 #[cfg(windows)]
 pub use windows_job::WindowsJob;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
@@ -347,7 +352,7 @@ pub struct ShellEntry {
     notification_id: Uuid,
     /// T90: path of the optional full log file (set once by the tool after the
     /// file exists). `None` when no log root was configured or creation failed.
-    log_path: OnceLock<PathBuf>,
+    log_path: OnceLock<logs::Location>,
     /// The original private log handle and its writer's content digest.
     /// Never reopen the display path to serve a page of shell output.
     retained_log: Mutex<RetainedLog>,
@@ -462,19 +467,6 @@ impl ShellEntry {
     /// persisted twice.
     pub fn notification_id(&self) -> Uuid {
         self.notification_id
-    }
-
-    /// Record the full log file path for this shell (first call wins). Called
-    /// by the `bash` tool after creating the private log file.
-    pub fn set_log_path(&self, path: PathBuf) {
-        let _ = self.log_path.set(path);
-    }
-
-    /// Path of the shell's full log file, when one was created. Kept after the
-    /// shell exits so `bash_output` / notices can point at it; removed when the
-    /// entry is evicted or its session/workspace/registry is shut down.
-    pub fn log_path(&self) -> Option<&Path> {
-        self.log_path.get().map(PathBuf::as_path)
     }
 
     /// Transfer ownership of the original file from the shell supervisor
@@ -915,6 +907,9 @@ pub enum ShellRegistryError {
     /// A user requested removal of the directory before shell registration.
     #[error("A worktree is being removed. Wait for it to finish before running a command.")]
     WorktreeBusy,
+    /// A shutdown withdrew this launch, or its reservation is no longer valid.
+    #[error("The background shell launch is no longer active.")]
+    LaunchClosed,
 }
 
 /// Shorthand for [`BackgroundShells::global`] (the process-global registry).
@@ -958,7 +953,7 @@ impl DirectoryClaims {
 /// Process-global, session-scoped background shell registry.
 #[derive(Debug)]
 pub struct BackgroundShells {
-    inner: Mutex<HashMap<Uuid, Vec<Arc<ShellEntry>>>>,
+    inner: Mutex<Registry>,
     directories: Mutex<DirectoryClaims>,
     /// T90: completion broadcast. Cloned into each registered entry so a
     /// terminal transition reaches subscribers without the registry polling.
@@ -983,7 +978,7 @@ impl BackgroundShells {
     pub fn new() -> Self {
         let (completions, _) = broadcast::channel(COMPLETION_EVENT_CAPACITY.max(1));
         Self {
-            inner: Mutex::new(HashMap::new()),
+            inner: Mutex::new(Registry::default()),
             directories: Mutex::new(DirectoryClaims::default()),
             completions,
         }
@@ -1002,7 +997,7 @@ impl BackgroundShells {
         self.completions.subscribe()
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<Uuid, Vec<Arc<ShellEntry>>>> {
+    fn lock(&self) -> MutexGuard<'_, Registry> {
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1046,7 +1041,7 @@ impl BackgroundShells {
                 .iter()
                 .filter_map(Weak::upgrade)
                 .any(|path| path.starts_with(root.as_path()))
-            || self.lock().values().flatten().any(|entry| {
+            || self.lock().entries.values().flatten().any(|entry| {
                 entry.status().is_running() && entry.workdir.starts_with(root.as_path())
             })
         {
@@ -1061,29 +1056,15 @@ impl BackgroundShells {
     /// T90: an evicted entry's full log file (and its now-empty session log
     /// directory) is removed.
     pub fn ensure_capacity(&self, session_id: Uuid) -> Result<(), ShellRegistryError> {
-        let mut evicted: Vec<Arc<ShellEntry>> = Vec::new();
-        let result = {
+        let evicted = {
             let mut inner = self.lock();
-            let entries = inner.entry(session_id).or_default();
-            loop {
-                if entries.len() < MAX_SHELLS_PER_SESSION {
-                    break Ok(());
-                }
-                match entries
-                    .iter()
-                    .position(|entry| entry.status().is_finished())
-                {
-                    Some(index) => evicted.push(entries.remove(index)),
-                    None => {
-                        break Err(ShellRegistryError::TooManyRunning {
-                            limit: MAX_SHELLS_PER_SESSION,
-                        })
-                    }
-                }
-            }
+            inner.check_capacity(session_id)?;
+            inner.make_room(session_id)?
         };
-        remove_entry_logs(&evicted);
-        result
+        if let Some(old) = evicted {
+            remove_entry_logs(&[old]);
+        }
+        Ok(())
     }
 
     /// Register a newly spawned shell. Evicts the oldest finished entries of
@@ -1091,41 +1072,38 @@ impl BackgroundShells {
     /// files). Installs the completion-event sink so later terminal transitions
     /// are broadcast to [`Self::subscribe_completions`] subscribers.
     pub fn register(&self, entry: Arc<ShellEntry>) -> Result<(), ShellRegistryError> {
+        self.install(entry, None)
+    }
+
+    fn install(
+        &self,
+        entry: Arc<ShellEntry>,
+        pending: Option<&Arc<Pending>>,
+    ) -> Result<(), ShellRegistryError> {
         let _registration = self
             .claim_workdir(&entry.workdir)
             .ok_or(ShellRegistryError::WorktreeBusy)?;
         let session_id = entry.session_id;
-        entry.set_completion_sink(self.completions.clone());
-        let mut evicted: Vec<Arc<ShellEntry>> = Vec::new();
-        let result = {
-            let mut inner = self.lock();
-            let entries = inner.entry(session_id).or_default();
-            if entries.iter().any(|existing| existing.id() == entry.id()) {
-                Err(ShellRegistryError::DuplicateId(entry.id().to_owned()))
-            } else {
-                let mut outcome = Ok(());
-                while entries.len() >= MAX_SHELLS_PER_SESSION {
-                    match entries
-                        .iter()
-                        .position(|existing| existing.status().is_finished())
-                    {
-                        Some(index) => evicted.push(entries.remove(index)),
-                        None => {
-                            outcome = Err(ShellRegistryError::TooManyRunning {
-                                limit: MAX_SHELLS_PER_SESSION,
-                            });
-                            break;
-                        }
-                    }
+        let evicted =
+            {
+                let mut inner = self.lock();
+                if inner.entries.get(&session_id).is_some_and(|entries| {
+                    entries.iter().any(|existing| existing.id() == entry.id())
+                }) {
+                    return Err(ShellRegistryError::DuplicateId(entry.id().to_owned()));
                 }
-                if outcome.is_ok() {
-                    entries.push(entry);
-                }
-                outcome
-            }
-        };
-        remove_entry_logs(&evicted);
-        result
+                inner.admit(session_id, entry.workspace_root(), pending)?;
+                let evicted = inner.make_room(session_id)?;
+                // Rejected handoffs must not broadcast a completion for a job
+                // that never entered the registry.
+                entry.set_completion_sink(self.completions.clone());
+                inner.entries.entry(session_id).or_default().push(entry);
+                evicted
+            };
+        if let Some(old) = evicted {
+            remove_entry_logs(&[old]);
+        }
+        Ok(())
     }
 
     /// Look up a shell by id, restricted to its owning session and workspace.
@@ -1136,7 +1114,7 @@ impl BackgroundShells {
         shell_id: &str,
     ) -> Option<Arc<ShellEntry>> {
         let inner = self.lock();
-        inner.get(&session_id).and_then(|entries| {
+        inner.entries.get(&session_id).and_then(|entries| {
             entries
                 .iter()
                 .find(|entry| entry.id() == shell_id && entry.workspace_root() == workspace_root)
@@ -1146,7 +1124,11 @@ impl BackgroundShells {
 
     /// All entries owned by `session_id`, in spawn order.
     pub fn list(&self, session_id: Uuid) -> Vec<Arc<ShellEntry>> {
-        self.lock().get(&session_id).cloned().unwrap_or_default()
+        self.lock()
+            .entries
+            .get(&session_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Active jobs across this process. A desktop quit review can compare
@@ -1154,6 +1136,7 @@ impl BackgroundShells {
     /// Reading this snapshot never claims completion notices.
     pub fn running_notification_ids(&self) -> Vec<Uuid> {
         self.lock()
+            .entries
             .values()
             .flatten()
             .filter(|entry| entry.status().is_running())
@@ -1164,7 +1147,7 @@ impl BackgroundShells {
     /// Number of entries (running + finished) currently registered for a
     /// session.
     pub fn len(&self, session_id: Uuid) -> usize {
-        self.lock().get(&session_id).map_or(0, Vec::len)
+        self.lock().entries.get(&session_id).map_or(0, Vec::len)
     }
 
     /// Whether the session has no registered shells.
@@ -1213,7 +1196,9 @@ impl BackgroundShells {
     pub fn request_kill_workspace(&self, workspace_root: &Path) -> usize {
         let entries: Vec<Arc<ShellEntry>> = {
             let inner = self.lock();
+            inner.withdraw(&Scope::Workspace(workspace_root.to_owned()));
             inner
+                .entries
                 .values()
                 .flatten()
                 .filter(|entry| {
@@ -1238,20 +1223,8 @@ impl BackgroundShells {
     /// `Runtime::shutdown` calls this so no background process group outlives
     /// the runtime that started it.
     pub async fn shutdown_workspace(&self, workspace_root: &Path, grace: Duration) -> usize {
-        let entries: Vec<Arc<ShellEntry>> = {
-            let inner = self.lock();
-            inner
-                .values()
-                .flatten()
-                .filter(|entry| entry.workspace_root() == workspace_root)
-                .cloned()
-                .collect()
-        };
-        let killed = self.terminate_and_wait(&entries, grace).await;
-        let removed = self.remove_workspace(workspace_root);
-        // T90: full log files are removed with the workspace's shells.
-        remove_entry_logs(&removed);
-        killed
+        self.shutdown(Scope::Workspace(workspace_root.to_owned()), grace)
+            .await
     }
 
     /// Kill every running shell for `session_id`, wait (bounded by `grace`)
@@ -1264,76 +1237,14 @@ impl BackgroundShells {
     /// Like [`BackgroundShells::shutdown_session`] for several sessions (for
     /// example a session and its cascaded children).
     pub async fn shutdown_sessions(&self, sessions: &[Uuid], grace: Duration) -> usize {
-        let entries: Vec<Arc<ShellEntry>> = {
-            let inner = self.lock();
-            sessions
-                .iter()
-                .filter_map(|session| inner.get(session))
-                .flatten()
-                .cloned()
-                .collect()
-        };
-        let killed = self.terminate_and_wait(&entries, grace).await;
-        {
-            let mut inner = self.lock();
-            for session in sessions {
-                inner.remove(session);
-            }
-        }
-        // T90: remove the deleted sessions' full log files and directories.
-        remove_entry_logs(&entries);
-        killed
+        self.shutdown(Scope::Sessions(sessions.iter().copied().collect()), grace)
+            .await
     }
 
     /// Kill every registered shell in the process, bounded by `grace`, and
     /// clear the registry. Returns the number of shells that were running.
     pub async fn shutdown_all(&self, grace: Duration) -> usize {
-        let entries: Vec<Arc<ShellEntry>> = {
-            let inner = self.lock();
-            inner.values().flatten().cloned().collect()
-        };
-        let killed = self.terminate_and_wait(&entries, grace).await;
-        self.lock().clear();
-        // T90: every registry log is removed with its entry.
-        remove_entry_logs(&entries);
-        killed
-    }
-
-    async fn terminate_and_wait(&self, entries: &[Arc<ShellEntry>], grace: Duration) -> usize {
-        let running: Vec<Arc<ShellEntry>> = entries
-            .iter()
-            .filter(|entry| entry.status().is_running())
-            .cloned()
-            .collect();
-        for entry in &running {
-            entry.request_kill(KillReason::Killed);
-        }
-        if !running.is_empty() {
-            let wait_all = async {
-                for entry in &running {
-                    let _ = entry.wait_for_completion().await;
-                }
-            };
-            let _ = tokio::time::timeout(grace, wait_all).await;
-        }
-        running.len()
-    }
-
-    fn remove_workspace(&self, workspace_root: &Path) -> Vec<Arc<ShellEntry>> {
-        let mut inner = self.lock();
-        let mut removed = Vec::new();
-        inner.retain(|_, entries| {
-            entries.retain(|entry| {
-                if entry.workspace_root() == workspace_root {
-                    removed.push(Arc::clone(entry));
-                    false
-                } else {
-                    true
-                }
-            });
-            !entries.is_empty()
-        });
-        removed
+        self.shutdown(Scope::All, grace).await
     }
 
     /// Remove a session's finished entries without touching running shells
@@ -1343,7 +1254,7 @@ impl BackgroundShells {
         let removed = {
             let mut inner = self.lock();
             let mut removed = Vec::new();
-            if let Some(entries) = inner.get_mut(&session_id) {
+            if let Some(entries) = inner.entries.get_mut(&session_id) {
                 entries.retain(|entry| {
                     if entry.status().is_running() {
                         true
@@ -1353,8 +1264,8 @@ impl BackgroundShells {
                     }
                 });
             }
-            if inner.get(&session_id).is_some_and(Vec::is_empty) {
-                inner.remove(&session_id);
+            if inner.entries.get(&session_id).is_some_and(Vec::is_empty) {
+                inner.entries.remove(&session_id);
             }
             removed
         };
@@ -1362,31 +1273,9 @@ impl BackgroundShells {
     }
 }
 
-/// T90: best-effort removal of a shell's full log file and its session log
-/// directory (only when the parent directory is a UUID-named session dir, so a
-/// hostile path can never make this delete anything outside the log root).
 fn remove_entry_logs(entries: &[Arc<ShellEntry>]) {
     for entry in entries {
-        // Close before unlinking (especially on Windows). External entry
-        // references must not keep the log readable after registry removal.
-        *entry.retained_log.lock().unwrap_or_else(|p| p.into_inner()) = RetainedLog::Closed;
-        let Some(path) = entry.log_path() else {
-            continue;
-        };
-        let _ = std::fs::remove_file(path);
-        let Some(parent) = path.parent() else {
-            continue;
-        };
-        let is_session_dir = parent
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| Uuid::parse_str(name).ok())
-            .is_some();
-        if is_session_dir {
-            // Fails harmlessly when other shells in the same session still have
-            // log files; the last removal empties and deletes the directory.
-            let _ = std::fs::remove_dir(parent);
-        }
+        entry.discard_log();
     }
 }
 

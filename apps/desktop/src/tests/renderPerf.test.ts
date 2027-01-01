@@ -137,6 +137,7 @@ async function mount(layout: 'side' | 'inbox' = 'side', newChat = false, changes
   savePreferences({ ...defaultPreferences(), interfaceLayout: layout, openTabs, activeTabId: openTabs[0]?.id ?? null });
   host.invoke.mockReset().mockImplementation(async (name) => {
     switch (name) {
+      case 'get_session_archives': return {};
       case 'bootstrap': return snapshot({
         session: newChat ? null : primary, sessions: [primary, other, third], busy: !newChat,
         running_session_id: newChat ? null : SESSION_ID, running_session_ids: newChat ? [] : [SESSION_ID],

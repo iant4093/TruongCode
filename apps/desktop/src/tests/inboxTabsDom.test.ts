@@ -70,6 +70,7 @@ beforeEach(() => {
   });
   invoke.mockReset().mockImplementation(async (name: string, args) => {
     switch (name) {
+      case 'get_session_archives': return {};
       case 'bootstrap': return initial;
       case 'load_session': return load(args.sessionId);
       case 'open_session_anywhere': return open(args);

@@ -407,7 +407,12 @@ impl AgentRunner {
         let execute = async {
             // A tool waiting on another call's mutation lock is not yet working.
             let run = |args| async {
-                if self.config.store.check_submitted_turn().is_err() {
+                // Path resolution and ownership validation can take time,
+                // yet both may finish in one poll of the outer select. Do
+                // not enter a new tool after a stop received in that gap.
+                if self.config.store.check_submitted_turn().is_err()
+                    || context.cancel.is_cancelled()
+                {
                     return Err(ToolError::Cancelled);
                 }
                 let _resource = self.active_children.executing(context.session_id);

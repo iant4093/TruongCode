@@ -145,17 +145,31 @@ pub async fn with_local_display(
 }
 
 fn check_foreground_launch(cancel: &CancellationToken) -> Result<(), ToolError> {
-    let Ok(current) = FOREGROUND_ACCESS.try_with(|current| current()) else {
-        return Ok(());
-    };
+    let current = FOREGROUND_ACCESS.try_with(|current| current());
     if cancel.is_cancelled() {
         return Err(ToolError::Cancelled);
     }
-    if !current {
+    if matches!(current, Ok(false)) {
         return Err(ToolError::PermissionDenied {
             action: PermissionAction::Shell,
             target: "Local shell context changed before launch".into(),
         });
+    }
+    Ok(())
+}
+
+/// Recheck the physical directory and cancellation after potentially slow
+/// environment resolution, terminal allocation and command setup. Model
+/// launches have no host callback but share the same final stop boundary.
+pub(crate) fn check_spawn(cancel: &CancellationToken, workdir: &Path) -> Result<(), ToolError> {
+    check_foreground_launch(cancel)?;
+    if !workdir.is_dir() || workdir.canonicalize().as_deref().ok() != Some(workdir) {
+        return Err(ToolError::InvalidInput(
+            "Shell working directory changed before launch.".into(),
+        ));
+    }
+    if cancel.is_cancelled() {
+        return Err(ToolError::Cancelled);
     }
     Ok(())
 }
@@ -429,9 +443,6 @@ impl Tool for BashTool {
         ctx.check_permission(PermissionAction::Shell, permission_target)
             .await?;
         check_foreground_launch(&ctx.cancel)?;
-        if ctx.cancel.is_cancelled() {
-            return Err(ToolError::Cancelled);
-        }
 
         // Hold the directory through execution or transfer to a registered
         // shell. Revalidate after acquiring it in case a removal just ended.
@@ -447,6 +458,17 @@ impl Tool for BashTool {
             ));
         }
 
+        // Reserve capacity before startup work. A failed launch must not
+        // evict a completed job, and a concurrent handoff cannot take its slot.
+        let start = if args.background || args.yield_ms.is_some() {
+            Some(
+                opencode_core::background_shells::BackgroundShells::global()
+                    .reserve_start(ctx.session_id, &ctx.workspace_root)
+                    .map_err(|error| ToolError::Other(error.to_string()))?,
+            )
+        } else {
+            None
+        };
         // T107: resolve the env secrets for this workspace at spawn time so a
         // secret added or rotated in Settings → Secrets applies to the next
         // command without rebuilding the runtime.
@@ -471,7 +493,7 @@ impl Tool for BashTool {
             .handoffs
             .as_ref()
             .filter(|_| FOREGROUND_LAUNCH.try_with(|_| ()).is_err());
-        if args.background || args.yield_ms.is_some() {
+        if let Some(start) = start {
             // Only explicit background launches have no default deadline.
             // A yield changes who is waiting, never the command's lifetime.
             let background_timeout = if args.background {
@@ -484,6 +506,7 @@ impl Tool for BashTool {
                 &command,
                 &workdir,
                 ctx,
+                start,
                 background_timeout,
                 self.background_log_root(),
                 crate::background::ShellSecrets {
@@ -571,7 +594,7 @@ async fn run_raw_command(
     let (reader, writer) = std::io::pipe().map_err(io_error)?;
     builder.stdout(Stdio::from(writer.try_clone().map_err(io_error)?));
     builder.stderr(Stdio::from(writer));
-    check_foreground_launch(&foreground.ctx.cancel)?;
+    check_spawn(&foreground.ctx.cancel, foreground.workdir)?;
     let mut child = builder.spawn().map_err(io_error)?;
     drop(builder); // Release our copies of the writers so the reader observes EOF.
     let mut job = child.raw_handle().and_then(ProcessTree::from_handle);
@@ -664,24 +687,15 @@ async fn run_command(
         })
     })
     .await?;
-    // Allocation can yield. A replacement symlink must not redirect the
-    // already approved physical directory while we wait for a terminal.
-    if cancel.is_cancelled() {
-        return Err(ToolError::Cancelled);
-    }
-    if !workdir.is_dir() || workdir.canonicalize().as_deref().ok() != Some(workdir) {
-        return Err(ToolError::InvalidInput(
-            "Shell working directory changed before launch.".into(),
-        ));
-    }
     let PtyPair { slave, master } = pair;
     #[cfg(windows)]
     let workdir = &windows_shell_directory(workdir)
         .map_err(|error| ToolError::InvalidInput(error.to_string()))?;
     command.shell.check(&foreground.ctx.workspace_root)?;
-    check_foreground_launch(cancel)?;
+    let builder = shell_command(command, workdir, env);
+    check_spawn(cancel, foreground.workdir)?;
     let mut child = slave
-        .spawn_command(shell_command(command, workdir, env))
+        .spawn_command(builder)
         .map_err(|error| ToolError::Io(format!("failed to spawn shell: {error}")))?;
     // Close this process's copy of the slave side so the reader observes EOF
     // once the shell and every process attached to the terminal have exited.

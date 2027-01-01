@@ -213,6 +213,7 @@ async function workbench(layout: string) {
   saveDrafts({ [draftStorageKey(sessions[0]!.id)]: 'Keep this draft' });
   invoke.mockReset().mockImplementation(async (name: string, args?: { sessionId: string }) => {
     switch (name) {
+      case 'get_session_archives': return {};
       case 'bootstrap':
       case 'load_session': {
         const current = name === 'bootstrap' ? sessions[0]! : sessions.find((s) => s.id === args?.sessionId)!;

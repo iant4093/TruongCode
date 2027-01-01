@@ -1091,7 +1091,7 @@ import { referenceQuery } from './lib/referenceSearch';
 import { currentToolChange, matchesTimelineFile, type ToolChangeRequest } from './lib/toolChange';
 import type { FilesReviewRequest } from './lib/reviewFile';
 import type { ReviewFileMemory } from './lib/reviewFileMemory';
-import type { ReviewDraftMemory } from './lib/reviewDrafts';
+import { belongsTo, type ReviewDraftMemory } from './lib/reviewDrafts';
 import { reviewQuoteTarget, type ReviewCommentRequest } from './lib/reviewCommentReveal';
 import type { ReviewFileWatch, ReviewObservation } from './lib/reviewCommentQuotes';
 import { readReviewQuoteRows } from './lib/reviewCommentStorage';
@@ -1577,6 +1577,8 @@ interface AppState {
    * can reopen it. `expanded` is the T61 Review full-width state.
    */
   workspaceDock: WorkspaceDockState;
+  /** Full panel is temporary and belongs only to this visible chat. */
+  panelReturn?: 'chat' | 'split' | 'review';
   diffJump?: InspectorDiffJump;
   planJump?: {
     owner: number;
@@ -1681,6 +1683,8 @@ interface AppState {
   closedTabs: ClosedTab[];
   closedWorkspaceIds: ReadonlyMap<string, string | null>;
   closedMetadataReady: boolean;
+  /** Persisted views awaiting the first complete archive read in this window. */
+  restoringTabs: OpenTab[];
   closedLookup: ClosedLookup | null;
   tabSections: TabSection[];
   tabSelection: TabSelection | null;
@@ -2425,6 +2429,15 @@ function fastUnavailable(s: AppState): string | undefined {
       isUpdateInFlight(s.update.phase)) return 'Another action is in progress';
 }
 
+/** Keep the current tab and any lower pane, even when the user changes
+ * panels in full view. Remember the ordinary layout, never the temporary one. */
+function restingDock(s: AppState): WorkspaceDockState {
+  const dock = s.workspaceDock;
+  if (s.panelReturn === 'chat') return closeWorkspaceDock(dock);
+  if (s.panelReturn === 'review' && !dock.split && !dock.sourceBelow) return setWorkspaceDockExpanded(dock, true);
+  return dock;
+}
+
 /** Resolve the next panel before React can paint the previous chat's
  * contents. Keep shared mode unchanged and avoid storage work on stream
  * updates, which normally change neither the owner nor the dock. */
@@ -2440,7 +2453,7 @@ function reconcileChatDock(previous: AppState, next: AppState): AppState {
   if (dockSource(next) && same && wasEnabled) return next;
   const here = next.phase === 'ready' && next.view === 'workbench' && !next.setupReconfigure;
   const wasHere = previous.phase === 'ready' && previous.view === 'workbench' && !previous.setupReconfigure;
-  const changed = next.workspaceDock !== previous.workspaceDock;
+  const changed = next.workspaceDock !== previous.workspaceDock || next.panelReturn !== previous.panelReturn;
   if (wasEnabled && same && here === wasHere && !changed) return next;
 
   const owner = chatDockOwner(next.board);
@@ -2449,7 +2462,7 @@ function reconcileChatDock(previous: AppState, next: AppState): AppState {
   if (previous.board.workspacePath !== next.board.workspacePath) {
     if (memory.some((item) => item.session === null)) memory = memory.filter((item) => item.session !== null);
   }
-  if (!wasEnabled && owner) memory = recordChatDock([], owner, next.workspaceDock);
+  if (!wasEnabled && owner) memory = recordChatDock([], owner, restingDock(next));
   if (!here || !owner) {
     return { ...next, workspaceDock: CLOSED_WORKSPACE_DOCK, chatDocks: memory, reviewChangedFiles: null };
   }
@@ -2458,7 +2471,7 @@ function reconcileChatDock(previous: AppState, next: AppState): AppState {
   if (!explicit && (!same || !wasEnabled || !wasHere)) {
     return { ...next, workspaceDock: restoreChatDock(memory, owner), chatDocks: memory, reviewChangedFiles: null };
   }
-  const chatDocks = recordChatDock(memory, owner, next.workspaceDock);
+  const chatDocks = recordChatDock(memory, owner, restingDock(next));
   return chatDocks === next.chatDocks ? next : { ...next, chatDocks };
 }
 
@@ -2538,6 +2551,7 @@ function initialAppState(): AppState {
   const preferences = loadPreferences();
   applyPreferencesToDocument(preferences);
   const sessionUi = loadSessionState();
+  const closedTabs = loadClosedTabs();
   return {
     phase: 'loading',
     view: 'workbench',
@@ -2702,9 +2716,10 @@ function initialAppState(): AppState {
     followLatest: true,
     showJump: false,
     transcriptFrame: 0,
-    closedTabs: loadClosedTabs(),
+    closedTabs,
     closedWorkspaceIds: new Map(),
     closedMetadataReady: false,
+    restoringTabs: [...preferences.openTabs, ...closedTabs, ...preferences.snoozedTabs],
     closedLookup: null,
     tabSections: loadTabSections(),
     tabSelection: null,
@@ -3936,6 +3951,13 @@ export function App() {
       );
       if (kept !== next.tabFailures) next = { ...next, tabFailures: kept };
     }
+    // A live host or an explicit open (e.g. browsing archived chats) already
+    // owns this session. It and any tabs created here stay usable offline.
+    if (next.restoringTabs.length && next.board.activeSessionId &&
+        next.board.activeSessionId !== previous.board.activeSessionId) {
+      const waiting = next.restoringTabs.filter(row => row.sessionId !== next.board.activeSessionId);
+      if (waiting.length !== next.restoringTabs.length) next = { ...next, restoringTabs: waiting };
+    }
     if (next.backgroundTabs.length && (next.preferences.openTabs !== previous.preferences.openTabs ||
         next.board.activeSessionId !== previous.board.activeSessionId)) {
       const waiting = next.backgroundTabs.filter((row) => row.id !== next.board.activeSessionId &&
@@ -3954,6 +3976,14 @@ export function App() {
         (reviewSnapshot && previous.board.mode !== next.board.mode) ||
         previous.preferences.rememberChatPanels !== next.preferences.rememberChatPanels)) {
       next = dockSource(next) ? retireSnapshot(next) : { ...next, treePosition: undefined };
+    }
+    if (next.panelReturn && (!next.workspaceDock.open || next.workspaceDock.expanded ||
+        next.view !== 'workbench' || next.setupReconfigure || next.findOpen ||
+        next.pendingSessionId || !sameFileOwner(previous, next))) {
+      // Find needs a visible transcript. Keep a live panel editor beside it.
+      // An explicit dock change also wins over a restoration on navigation.
+      const dock = next.findOpen || next.workspaceDock !== previous.workspaceDock ? next.workspaceDock : restingDock(next);
+      next = { ...next, workspaceDock: dock, panelReturn: undefined };
     }
     next = reconcileChatDock(previous, next);
     // A transient blocker or edit can disappear before the native reply.
@@ -4433,6 +4463,7 @@ export function App() {
     () => getSessionArchives(),
     (id, archived) => setSessionArchived(id, archived),
   ));
+  const pendingArchiveRead = useRef<Promise<void> | null>(null);
   const pruneDoneRef = useRef(false);
   const emptySessionsSeqRef = useRef(0);
 
@@ -12606,7 +12637,7 @@ export function App() {
     sessionId: string,
     options: {
       focusComposer?: boolean | (() => boolean); fork?: ForkScope; worker?: WorkerChoice;
-      localOnly?: boolean; localTab?: TabDestination; resume?: boolean;
+      localOnly?: boolean; localTab?: TabDestination; resume?: boolean; revealTab?: boolean;
     } = {},
   ) {
     const { fork, worker } = options;
@@ -12626,7 +12657,20 @@ export function App() {
       return;
     }
     if (sessionId === cur.board.activeSessionId) {
-      ensureTabForSession(sessionId);
+      const { openTabs, activeTabId } = cur.preferences;
+      if (options.revealTab && !cur.tabSelection && activeTabId &&
+          openTabs.some(tab => tab.id === activeTabId && tab.sessionId === sessionId)) {
+        // A deliberate return from the sidebar should reveal the exact
+        // duplicate already on screen. Passive tab sync stays idempotent.
+        const { activeSession, sessions, workspacePath } = cur.board;
+        const listed = sessions.filter(row => row.id === sessionId);
+        if (activeSession?.id !== sessionId || listed.length !== 1 ||
+            listed[0]!.created_at !== activeSession.created_at || listed[0]!.parent_id !== activeSession.parent_id ||
+            cur.overview?.sessions.some(row => row.id === sessionId && (row.workspace_path !== workspacePath ||
+              row.created_at !== activeSession.created_at || row.parent_id !== activeSession.parent_id))) return;
+        const touched = activateTab(openTabs, activeTabId, activeTabId);
+        updatePreferences({ openTabs: touched.tabs, activeTabId });
+      } else ensureTabForSession(sessionId);
       // T31: selecting the already-active thread still counts as opening it and
       // clears its manual unread mark (OpenCode clears on open/select).
       clearSessionUnread(sessionId);
@@ -13442,13 +13486,23 @@ export function App() {
   }
 
   function refreshSessionArchives(afterReplay = false) {
-    return archiveSync.refresh((overrides, protectedIds) => {
+    const read = archiveSync.refresh((overrides, protectedIds) => {
+      if (!overrides || typeof overrides !== 'object' || Array.isArray(overrides) ||
+          (Object.getPrototypeOf(overrides) !== Object.prototype && Object.getPrototypeOf(overrides) !== null) ||
+          Object.keys(overrides).some(id => normalizeSessionId(id) !== id || typeof overrides[id] !== 'boolean')) return;
       const current = ref.current.sessionUi;
       // Another window can edit unrelated legacy flags during an IPC call.
       const stored = afterReplay && readSessionState();
       const base = stored ? { ...current, archived: stored.archived } : current;
       const next = mergeSessionArchives(base, overrides, protectedIds);
       if (next !== current) commitSessionUi(next);
+      // Only the newest successful read reaches this callback. A rejected
+      // optional IPC also settles the outer promise and must not unlock tabs.
+      update(s => s.restoringTabs.length ? { ...s, restoringTabs: [] } : s);
+    });
+    pendingArchiveRead.current = read;
+    return read.finally(() => {
+      if (pendingArchiveRead.current === read) pendingArchiveRead.current = null;
     });
   }
 
@@ -13552,6 +13606,10 @@ export function App() {
     const nowArchived = !isSessionArchived(cur.sessionUi, sessionId);
     const next = mergeSessionArchives(cur.sessionUi, { [sessionId]: nowArchived });
     if (!commitSessionUi(next)) return;
+    // An explicit local choice also wins against a slow startup read.
+    if (cur.restoringTabs.some(tab => tab.sessionId === sessionId)) {
+      update(s => ({ ...s, restoringTabs: s.restoringTabs.filter(tab => tab.sessionId !== sessionId) }));
+    }
     const owner = nowArchived && closedOwner(cur, sessionId);
     const saved = archiveSync.set(sessionId, nowArchived);
     if (!owner) {
@@ -16351,11 +16409,17 @@ export function App() {
     paletteReturnFocusRef.current = null;
     update((s) => ({ ...s, paletteOpen: false }));
     if (restoreFocus && anchor) {
+      const dock = ref.current.workspaceDock;
       deferShellFocus(anchor, () => {
-        if (anchor.isConnected && !anchor.closest('[inert]')) {
-          anchor.focus();
-          if (document.activeElement === anchor) restoreSelection?.();
+        if (!anchor.isConnected || anchor.closest('[inert], [hidden]')) return;
+        // A resize while the palette is open can hide its original button.
+        if (dock === ref.current.workspaceDock && dock.tab && dockCoversWorkbench({ ...dock, expanded: false }) &&
+            anchor.matches('.review-expand-action, [data-dock-resizer]') && anchor.closest('.workspace-dock')) {
+          document.getElementById('dock-tab-' + dock.tab)?.focus({ preventScroll: true });
+          return;
         }
+        anchor.focus();
+        if (document.activeElement === anchor) restoreSelection?.();
       });
     }
   }
@@ -16993,6 +17057,7 @@ export function App() {
     }
     const { openTabs, snoozedTabs } = checked.preferences;
     if (active && next && next.sessionId !== tab.sessionId) {
+      if (tabAwaitingArchive(checked, next)) return;
       if (reply) switchingSnooze.current = target;
       try {
         await handleSelectSession(next.sessionId, { localOnly: true });
@@ -17104,6 +17169,37 @@ export function App() {
     update((s) => ({ ...s, closedTabs: [...s.closedTabs, ...additions].slice(-MAX_CLOSED_TABS) }));
   }
 
+  function archivedTabTree(cur: AppState) {
+    const archivedIds = new Set(cur.sessionUi.archived);
+    const parents = new Map<string, string | null>();
+    for (const session of [...cur.board.sessions, ...(cur.overview?.sessions ?? [])]) {
+      const parent = session.parent_id ?? null;
+      if (!parents.has(session.id)) parents.set(session.id, parent);
+    }
+    return (sessionId: string): boolean => {
+      let id: string | null | undefined = sessionId;
+      for (let depth = 0; depth < 32 && typeof id === 'string' && id.length > 0; depth += 1) {
+        if (archivedIds.has(id)) return true;
+        id = parents.get(id) ?? null;
+      }
+      return false;
+    };
+  }
+
+  function tabAwaitingArchive(cur: AppState, tab: OpenTab) {
+    if (tab.sessionId === cur.board.activeSessionId) return false;
+    if (cur.restoringTabs.some(row => row.id === tab.id && row.sessionId === tab.sessionId)) {
+      // Never queue a late activation. The user may already be editing
+      // another draft when the host replies. A later gesture can retry.
+      if (!pendingArchiveRead.current) void refreshSessionArchives();
+      pushToast('info', 'Checking saved tabs. Try opening this tab again shortly.');
+      return true;
+    }
+    // The render which removes an archived tab may still be pending.
+    return !!cur.sessionUi.archived.length && !runningSessionIdsForTabs(cur.board).has(tab.sessionId) &&
+      archivedTabTree(cur)(tab.sessionId);
+  }
+
   /** Switch to a tab by id. T56/T64: switching tabs while a turn runs is
    *  allowed for any target — same runtime, another model, a new session or
    *  another workspace (cross-workspace tabs delegate to the cross-workspace
@@ -17115,7 +17211,7 @@ export function App() {
     if (cur.phase !== 'ready' || cur.setupReconfigure || cur.retainedSubmission) return;
     const prefs = cur.preferences;
     const tab = prefs.openTabs.find((entry) => entry.id === tabId);
-    if (!tab) return;
+    if (!tab || tabAwaitingArchive(cur, tab)) return;
     // Never fall through to an unchecked session open in Inbox. This also
     // covers a digit dispatched after a menu closed or a delayed tab close.
     const inbox = inboxRoute(cur);
@@ -17400,6 +17496,14 @@ export function App() {
 
   const coveredWorkbench = useCoveredWorkbench(state.workspaceDock, !!reviewCommentRequest ||
     !!state.reviewChange || !!state.reviewFile || !!state.planJump || !!state.diffJump);
+  useLayoutEffect(() => {
+    // A compact window already dedicates its full width to the active
+    // panel. Keep the tab (and any live editor), then use normal overlay Esc.
+    if (!coveredWorkbench || !state.panelReturn) return;
+    const anchor = document.activeElement;
+    update(s => s.panelReturn && s.workspaceDock === state.workspaceDock ? { ...s, panelReturn: undefined } : s);
+    if (anchor instanceof HTMLElement && anchor.matches('.dock-exit-full')) focusPanelLayout(anchor);
+  }, [coveredWorkbench, state.panelReturn, state.workspaceDock, update]);
   const editorFocusSignal = state.browseEntry?.signal === state.focusSignal ? 0 : state.focusSignal;
   const composeInput = useTypeToCompose(state, (reason) => {
     const cur = ref.current;
@@ -17575,6 +17679,7 @@ export function App() {
       pushToast('info', 'No closed tabs.');
       return;
     }
+    if (tabAwaitingArchive(cur, last)) return;
     if (historyExcluded(cur, last.sessionId, readSessionState())) {
       pushToast('info', 'The chat is no longer available in history.');
       return;
@@ -18176,6 +18281,10 @@ export function App() {
   function toggleSidebar() {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure) return;
+    if (cur.panelReturn) {
+      choosePanelLayout('split', cur.paletteOpen);
+      return;
+    }
     if (cur.preferences.interfaceLayout === 'top') {
       pushToast('info', 'No sidebar in Top tabs.');
       return;
@@ -19308,7 +19417,7 @@ export function App() {
           if (!ready) return;
           if (transferred) anchor.focus({ preventScroll: true });
           const live = () => document.activeElement === anchor && available(transferred);
-          if (!live()) return;
+          if (!live() || reviewCommentBlocksNavigation()) return;
           void openTerminalBrowserLink(target.url, id, workspace, chat).then(() => {
             if (live()) openBrowser(anchor);
           }, () => {
@@ -19722,6 +19831,7 @@ export function App() {
   function resumeAvailable(cur: AppState) {
     const offer = cur.previousChat;
     return !!offer?.checked && cur.closedMetadataReady && cur.preferences.activeTabId === null &&
+      !cur.restoringTabs.some(tab => tab.sessionId === offer.saved.sessionId) &&
       cur.closedWorkspaceIds.get(offer.workspace) === offer.saved.workspaceId && primaryComposerAvailable(cur);
   }
 
@@ -19775,7 +19885,7 @@ export function App() {
             cur.composerRevision !== state.composerRevision || attachFileBlocked(cur)) return;
         const anchor = paletteReturnFocusRef.current;
         flushSync(() => closePalette(false));
-        if (dockCoversWorkbench(cur.workspaceDock) && reviewCommentBlocksFiles()) restoreShellFocus(anchor);
+        if (dockCoversWorkbench(cur.workspaceDock) && reviewCommentBlocksNavigation()) restoreShellFocus(anchor);
         else if (sameFileOwner(cur, ref.current)) void attachFileRef.current?.();
         return;
       }
@@ -19791,6 +19901,13 @@ export function App() {
         if (!requestPromptMode(shell)) restoreShellFocus(anchor);
         return;
       }
+      case 'panel-chat-only':
+      case 'panel-split':
+      case 'panel-full':
+        if (state.paletteOpen && cur.paletteOpen && cur.paletteMode === state.paletteMode) {
+          choosePanelLayout(id === 'panel-chat-only' ? 'chat' : id === 'panel-full' ? 'full' : 'split', true);
+        }
+        return;
       case 'expand-review': {
         if (!cur.paletteOpen || !state.paletteOpen || cur.paletteMode !== state.paletteMode ||
             !sameFileOwner(state, cur) || cur.workspaceDock !== state.workspaceDock ||
@@ -19971,6 +20088,10 @@ export function App() {
         if (!cur.paletteOpen || state.composerOwner !== cur.composerOwner ||
             state.preferences.activeTabId !== cur.preferences.activeTabId ||
             !sameComposerOrigin(state.board, cur.board) || workingPlanBlocked(cur)) return;
+        if (reviewBlocksInspectorJump()) {
+          closePalette();
+          return;
+        }
         const anchor = paletteReturnFocusRef.current;
         closePalette(false);
         showWorkingPlan(anchor);
@@ -20016,6 +20137,11 @@ export function App() {
         return;
       }
       case 'search-closed-tabs': return switchPalette('closed');
+    }
+    if ((id === 'browser' || id === 'toggle-files' || (id === 'toggle-inspector' && !cur.workspaceDock.split)) &&
+        reviewCommentBlocksNavigation()) {
+      closePalette();
+      return;
     }
     const paletteAnchor = paletteReturnFocusRef.current;
     paletteReturnFocusRef.current = null;
@@ -21318,6 +21444,7 @@ export function App() {
   // shows the newest diff the user was looking at.
   const handleSelectTool = useCallback((callId: string, tool: ToolStepView) => {
     if (tool.callId !== callId || !ref.current.board.turns.some((turn) => turn.tools.includes(tool))) return;
+    if (reviewBlocksInspectorJump()) return;
     rememberPanel('dock');
     update((s) => ({
       ...s,
@@ -21333,6 +21460,7 @@ export function App() {
     if (!edit.current() || !anchor.isConnected || document.activeElement !== anchor ||
         !current.board.turns.some(turn => turn.tools.includes(edit.tool)) ||
         !workbenchInputAvailable(current) || selectionTransition(current) || getContextMenuRequest()) return;
+    if (reviewBlocksInspectorJump()) return;
     const scope = workspacePanelOwner(current);
     rememberPanel('dock', anchor);
     update(s => {
@@ -21385,7 +21513,8 @@ export function App() {
   function showWorkingPlan(anchor: HTMLElement | null, source: 'palette' | 'command' | 'current' = 'palette') {
     const consume = source === 'command';
     const cur = ref.current;
-    if (workingPlanBlocked(cur) || cur.paletteOpen || document.querySelector('[data-review-comment-input]')) {
+    if (reviewBlocksInspectorJump()) return;
+    if (workingPlanBlocked(cur) || cur.paletteOpen) {
       pushToast('info', 'Finish the current action before opening the working plan.');
       return;
     }
@@ -21441,6 +21570,7 @@ export function App() {
       closeDock();
       return;
     }
+    if (reviewCommentBlocksNavigation()) return;
     rememberPanel('dock', anchor);
     update((s) => ({
       ...s,
@@ -21471,10 +21601,7 @@ export function App() {
 
   function closeReview(restoreFocus = true, fromStep = false) {
     if (!dockTabOpen(ref.current.workspaceDock, 'review')) return;
-    if (document.querySelector('[data-review-comment-input]')) {
-      pushToast('info', 'Save or cancel the comment first');
-      return;
-    }
+    if (reviewCommentBlocksNavigation()) return;
     const change = ref.current.reviewChange;
     const jump = change?.anchor;
     if (fromStep && change?.returnInspector && showingToolChange.current?.() === change) {
@@ -21504,15 +21631,27 @@ export function App() {
     returnFromPanel('dock', reviewTriggerRef.current, restoreFocus, jump);
   }
 
-  function reviewCommentBlocksFiles() {
-    if (!dockTabOpen(ref.current.workspaceDock, 'review') ||
-        !document.querySelector('[data-review-comment-input], [data-review-comment-confirm]')) return false;
-    pushToast('info', 'Save or cancel the comment first');
+  // Indirect navigation must not unmount a live editor or confirmation.
+  function reviewCommentBlock(dock: WorkspaceDockState): string | undefined {
+    if (!dockTabOpen(dock, 'review')) return;
+    if (document.querySelector('[data-review-comment-input]')) return 'Save or cancel the comment first';
+    if (document.querySelector('[data-review-comment-confirm]')) return 'Confirm or cancel the deletion first';
+  }
+
+  function reviewCommentBlocksNavigation() {
+    const reason = reviewCommentBlock(ref.current.workspaceDock);
+    if (!reason) return false;
+    pushToast('info', reason);
     return true;
   }
 
+  function reviewBlocksInspectorJump() {
+    // Tool and plan jumps reuse a lower Inspector while Review stays mounted.
+    return !inspectorVisible(ref.current.workspaceDock) && reviewCommentBlocksNavigation();
+  }
+
   function returnToFiles(file: NonNullable<AppState['reviewFile']>) {
-    if (ref.current.reviewFile !== file || reviewCommentBlocksFiles()) return;
+    if (ref.current.reviewFile !== file || reviewCommentBlocksNavigation()) return;
     const active = document.activeElement;
     update((s) => ({ ...s, workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'files') }));
     window.requestAnimationFrame(() => {
@@ -21542,7 +21681,7 @@ export function App() {
 
   function canResizeReview(cur: AppState) {
     // A compact dock covers the workspace at both expansion settings.
-    return dockTabOpen(cur.workspaceDock, 'review') &&
+    return !cur.panelReturn && dockTabOpen(cur.workspaceDock, 'review') &&
       !dockCoversWorkbench({ ...cur.workspaceDock, expanded: false }) &&
       workbenchInputAvailable(cur, cur.paletteOpen) && !cur.worktreeMenuAnchor;
   }
@@ -21555,14 +21694,36 @@ export function App() {
     });
   }, [update]);
 
-  /** T72: switch the dock to a tab (in-dock tab strip, ←/→/Home/End). */
-  const handleDockTabChange = useCallback((tab: WorkspaceDockTab) => {
-    if (tab === 'files' && reviewCommentBlocksFiles()) return;
+  /** A tab button can park a draft only after Review has kept this exact edit
+   * for the current session. Files may replace the diff, so keep that guard. */
+  function canParkReviewComment() {
+    const cur = ref.current;
+    if (!dockTabOpen(cur.workspaceDock, 'review') || selectionTransition(cur) ||
+        document.querySelector('[data-review-comment-confirm], [data-review-comment-action="save-comment"][aria-busy="true"]')) return false;
+    const note = document.querySelector<HTMLTextAreaElement>('[data-review-comment-input][data-review-comment-dirty="true"]');
+    if (!note || note.closest('[hidden], [inert]')) return false;
+    const { activeSessionId, activeSession, workspacePath } = cur.board;
+    const owner = {
+      sessionId: activeSessionId, workspace: workspacePath,
+      createdAt: activeSession?.id === activeSessionId ? activeSession.created_at : null,
+    };
+    return reviewDrafts.entries.some(row => belongsTo(row, owner) && row.body === note.value);
+  }
+
+  const handleDockTabChange = useCallback((tab: WorkspaceDockTab, gesture?: 'activate') => {
+    const parking = gesture === 'activate' && (tab === 'browser' || tab === 'inspector') && canParkReviewComment();
+    if (tab !== 'review' && !parking && reviewCommentBlocksNavigation()) {
+      if (document.activeElement === document.getElementById('dock-tab-' + tab)) {
+        document.getElementById('dock-tab-review')?.focus({ preventScroll: true });
+      }
+      return;
+    }
     update((s) => ({
       ...s,
       workspaceDock: openWorkspaceDockTab(s.workspaceDock, tab),
     }));
-  }, [update]);
+    if (parking) pushToast('info', 'Draft kept in Review. Choose Resume to continue editing.');
+  }, [update, reviewDrafts]);
 
   /** T72: Review's changed-file count drives the quiet badge on the Review tab. */
   const handleReviewRead = useCallback((reviewRead: ReviewObservation) => {
@@ -21588,6 +21749,7 @@ export function App() {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure) return;
     if (dockTabOpen(cur.workspaceDock, 'browser') && cur.view === 'workbench') return;
+    if (reviewCommentBlocksNavigation()) return;
     rememberPanel('dock', returnFocus);
     update((s) => ({
       ...s,
@@ -21645,7 +21807,7 @@ export function App() {
   // failed captures and ordinary typing must leave the current panel alone.
   function revealWorkbench() {
     if (!dockCoversWorkbench(ref.current.workspaceDock)) return true;
-    if (reviewCommentBlocksFiles()) return false;
+    if (reviewCommentBlocksNavigation()) return false;
     closeDock(false);
     return !ref.current.workspaceDock.open;
   }
@@ -21656,12 +21818,82 @@ export function App() {
     return true;
   }
 
+  function panelLayoutsAvailable(cur: AppState) {
+    return !!cur.board.activeSessionId && cur.board.activeSession?.id === cur.board.activeSessionId &&
+      !!cur.board.workspacePath && !cur.worktreeMenuAnchor && workbenchInputAvailable(cur, cur.paletteOpen) &&
+      !dockCoversWorkbench({ ...cur.workspaceDock, open: true, expanded: false });
+  }
+
+  // If the layout has hidden the triggering control, move to the active tab.
+  // A visible editor keeps its selection and a new keyboard owner always wins.
+  function focusPanelLayout(anchor: HTMLElement | null) {
+    const cur = ref.current;
+    const dock = cur.workspaceDock;
+    const keep = anchor && !anchor.matches('.dock-exit-full, .review-expand-action, [data-dock-resizer]') &&
+      (anchor.closest('.workspace-dock, .terminal-panel') ||
+        (!dock.expanded && anchor.closest('.composer-stage, .new-thread-stage')));
+    if (!keep && anchor && document.activeElement === anchor) anchor.blur();
+    deferShellFocus(anchor, () => {
+      const live = ref.current;
+      if (dock !== live.workspaceDock || live.panelReturn !== cur.panelReturn ||
+          !sameFileOwner(cur, live) || !workbenchInputAvailable(live)) return;
+      if (keep && anchor.isConnected && !anchor.closest('[hidden], [inert]')) anchor.focus({ preventScroll: true });
+      if (document.activeElement === document.body) document.getElementById('dock-tab-' + dock.tab)?.focus({ preventScroll: true });
+    });
+  }
+
+  function exitFullPanel() {
+    if (ref.current.panelReturn) choosePanelLayout('full', false);
+  }
+
+  // Chat only and Split are idempotent. Full returns to the previous layout.
+  function choosePanelLayout(layout: 'chat' | 'split' | 'full', fromPalette: boolean) {
+    const cur = ref.current;
+    if (cur.paletteOpen !== fromPalette || !panelLayoutsAvailable(cur) || !windowVisible() ||
+        getContextMenuRequest() || !sameFileOwner(state, cur) || cur.workspaceDock !== state.workspaceDock ||
+        cur.panelReturn !== state.panelReturn) return;
+    const dock = cur.workspaceDock;
+    const anchor = fromPalette ? paletteReturnFocusRef.current :
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (layout === 'chat') {
+      if (dock.open && (reviewCommentBlocksNavigation() || editingSourceComment())) {
+        if (fromPalette) closePalette();
+        return;
+      }
+      if (fromPalette) closePalette(!dock.open || !!anchor?.closest('.workbench-viewport:not([inert])'));
+      if (dock.open) closeDock();
+      return;
+    }
+    if (layout === 'full' || cur.panelReturn) {
+      if (fromPalette) closePalette(false);
+      if (cur.panelReturn) {
+        // Never make exiting full view depend on discarding a live comment.
+        if (layout === 'full' && cur.panelReturn === 'chat' && !reviewCommentBlock(dock) &&
+            !document.querySelector('[data-source-editor]')) {
+          closeDock();
+          return;
+        }
+        const next = layout === 'full' && cur.panelReturn !== 'chat' ? restingDock(cur) : dock;
+        update(s => ({ ...s, workspaceDock: next, panelReturn: undefined }));
+      } else {
+        if (!dock.open) rememberPanel('dock', anchor);
+        update(s => ({
+          ...s, panelReturn: !dock.open ? 'chat' : dock.expanded ? 'review' : 'split',
+          workspaceDock: dock.open ? setWorkspaceDockExpanded(dock, false) : toggleWorkspaceDock(dock),
+        }));
+      }
+      // The dock focuses its active tab on first opening.
+      if (dock.open) focusPanelLayout(anchor);
+      return;
+    }
+    if (fromPalette) closePalette(dock.open);
+    if (!dock.open) toggleDock(anchor);
+    else if (dock.expanded) setReviewExpanded(false);
+  }
+
   function dockToggleBlocked(cur: AppState): string | undefined {
     if (settingsActionLocked(cur) || cur.worktreeBusy || cur.permissionPending) return 'Another action is in progress';
-    if (dockTabOpen(cur.workspaceDock, 'review') &&
-        document.querySelector('[data-review-comment-input], [data-review-comment-confirm]')) {
-      return 'Save or cancel the comment first';
-    }
+    return reviewCommentBlock(cur.workspaceDock);
   }
 
   /**
@@ -21772,7 +22004,7 @@ export function App() {
       !s.setupFromComposer && !s.secretReview && !s.board.cancelling && !getContextMenuRequest() && windowVisible() &&
       !document.querySelector('[aria-modal="true"], dialog[open]');
     if (attachFileBlocked(cur) || !available(cur) ||
-        (dockCoversWorkbench(cur.workspaceDock) && reviewCommentBlocksFiles())) return null;
+        (dockCoversWorkbench(cur.workspaceDock) && reviewCommentBlocksNavigation())) return null;
     const read = beginAttachmentRead();
     if (!read) return null;
     const { composerRevision, selectionRevision } = ref.current;
@@ -22005,7 +22237,7 @@ export function App() {
           cur.board.activeSessionId === target.session && cur.board.workspacePath === target.workspace) &&
         cur.composerRevision === start.composerRevision && cur.workspaceDock === start.workspaceDock;
     };
-    if (!available() || reviewCommentBlocksFiles()) return;
+    if (!available() || reviewCommentBlocksNavigation()) return;
     // Safari does not focus a pointer-activated button. Establish the
     // original return target before waiting for the requested preview.
     anchor.focus({ preventScroll: true });
@@ -22104,7 +22336,7 @@ export function App() {
         cur.composerRevision === origin.composerRevision && cur.reviewRefreshKey === origin.reviewRefreshKey &&
         (opened ? dockTabOpen(cur.workspaceDock, 'review') : cur.workspaceDock === origin.workspaceDock);
     };
-    if (!available() || reviewCommentBlocksFiles()) return;
+    if (!available() || reviewCommentBlocksNavigation()) return;
     const request: ReviewCommentRequest = {
       target,
       valid: () => pendingReviewComment.current === request && performance.now() < deadline && available(),
@@ -23092,7 +23324,7 @@ export function App() {
 
   /** T32/T72: toggle the Files tab (header button, ⌘\, palette). */
   function toggleFilesPanel(anchor?: HTMLElement | null) {
-    if (reviewCommentBlocksFiles()) return;
+    if (reviewCommentBlocksNavigation()) return;
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure) return;
     if (cur.view === 'workbench' && dockTabOpen(cur.workspaceDock, 'files')) {
@@ -23619,6 +23851,14 @@ export function App() {
     // reaches here is left to its own handler.
     if (event.key === 'Escape' && !mod && !event.altKey && !event.shiftKey) {
       if (currentPermission(cur.board.permissions) !== null || cur.workspaceOpen) return;
+      if (cur.panelReturn) {
+        const target = event.target;
+        if (modalOpen || terminalFocus || cur.shellMode || getContextMenuRequest() ||
+            (target instanceof Element && target.closest('input, select, textarea:not(.composer-input), [contenteditable], [role="dialog"]'))) return;
+        event.preventDefault();
+        exitFullPanel();
+        return;
+      }
       // T72: focus on a top-right dock control (trigger or the dock toggle)
       // closes the dock on Esc, matching the old drawer affordance even when
       // focus has not moved into the dock itself.
@@ -23795,6 +24035,17 @@ export function App() {
       if (busyGuard || cur.workspaceBusy || cur.sessionMenu !== null) return;
       event.preventDefault();
       navigateUnseen(action === 'previousUnseen' ? 'previous' : 'next');
+      return;
+    }
+
+    if (action === 'panelChatOnly' || action === 'panelSplit' || action === 'panelFull') {
+      const target = event.target;
+      if (busyGuard || modalOpen || !panelLayoutsAvailable(cur) || !windowVisible() || getContextMenuRequest() ||
+          (target instanceof HTMLElement && (target !== document.activeElement ||
+            target.closest('[hidden], [inert], input, select, textarea:not(.composer-input), [contenteditable], .xterm, [role="dialog"]'))) ||
+          document.querySelector('.composer-popup, .plus-menu, .composer-access-menu, .dropdown-menu, [role="menu"], [aria-modal="true"], dialog[open]')) return;
+      event.preventDefault();
+      if (!event.repeat) choosePanelLayout(action === 'panelChatOnly' ? 'chat' : action === 'panelFull' ? 'full' : 'split', false);
       return;
     }
 
@@ -24260,7 +24511,7 @@ export function App() {
     if (!origin) return null;
     const owner = before.composerOwner + (before.board.activeSessionId === id ? 0 : 1);
     return {
-      activate: mayFocus => handleSelectSession(id, { localOnly: true, focusComposer: mayFocus }),
+      activate: mayFocus => handleSelectSession(id, { localOnly: true, focusComposer: mayFocus, revealTab: true }),
       review() {
         const selectedTab = ref.current.preferences.activeTabId;
         const target = renameTarget(ref.current);
@@ -24292,7 +24543,7 @@ export function App() {
       activeSessionId: cur.board.activeSessionId,
       overviewSessions: cur.overview?.sessions,
     });
-    if (target.inBoard) void handleSelectSession(sessionId);
+    if (target.inBoard) void handleSelectSession(sessionId, { revealTab: cur.preferences.interfaceLayout === 'side' });
     else void handleOpenSession(sessionId);
   }, []);
   const onOpenInboxArchiveStable = useCallback((inboxArchive: InboxArchive) => {
@@ -24860,23 +25111,10 @@ export function App() {
   useEffect(() => {
     if (state.phase !== 'ready' || state.setupReconfigure) return;
     const cur = ref.current;
-    const archivedIds = new Set(cur.sessionUi.archived);
-    if (archivedIds.size === 0) return;
-    const parents = new Map<string, string | null>();
-    for (const session of [...cur.board.sessions, ...(cur.overview?.sessions ?? [])]) {
-      const parent = session.parent_id ?? null;
-      if (!parents.has(session.id)) parents.set(session.id, parent);
-    }
+    if (!cur.sessionUi.archived.length) return;
+    const isArchivedTree = archivedTabTree(cur);
     const running = runningSessionIdsForTabs(cur.board);
     const activeId = cur.board.activeSessionId;
-    const isArchivedTree = (sessionId: string): boolean => {
-      let id: string | null | undefined = sessionId;
-      for (let depth = 0; depth < 32 && typeof id === 'string' && id.length > 0; depth += 1) {
-        if (archivedIds.has(id)) return true;
-        id = parents.get(id) ?? null;
-      }
-      return false;
-    };
     const prefs = cur.preferences;
     const { tabs: nextTabs, closed } = pruneTabs(
       prefs.openTabs,
@@ -24884,6 +25122,7 @@ export function App() {
       (sessionId) =>
         sessionId !== activeId &&
         !running.has(sessionId) &&
+        !cur.restoringTabs.some(tab => tab.sessionId === sessionId) &&
         isArchivedTree(sessionId),
     );
     if (closed.length === 0) return;
@@ -24898,6 +25137,7 @@ export function App() {
     state.setupReconfigure,
     state.board.activeSessionId,
     archivedTabKey,
+    state.restoringTabs,
     archiveHistory,
     tabRunningKey,
     state.board.sessions,
@@ -25075,7 +25315,7 @@ export function App() {
         origin.fileViewerDiagnosticWorkspace || (kind === 'file'
           ? path !== file.path || path !== origin.fileViewerPath || !visibleWorkspacePath(workspace, path)
           : replyFolder(path + '/', workspace) !== path) ||
-        editingSourceComment() || reviewCommentBlocksFiles()) return;
+        editingSourceComment() || reviewCommentBlocksNavigation()) return;
     const item = kind === 'file' ? 'file' : 'folder';
     if (document.querySelector<HTMLInputElement>('#dock-panel-files .files-filter input')?.value) {
       pushToast('info', `Clear the Files filter to show a ${item}.`);
@@ -25137,7 +25377,7 @@ export function App() {
         file.size !== snapshot.file.size || file.mtime_ms !== snapshot.file.mtime_ms ||
         getContextMenuRequest() || streamDocumentHidden() ||
         dockCoversWorkbench(openWorkspaceDockTab(cur.workspaceDock, 'files')) ||
-        (!belowReview && reviewCommentBlocksFiles())) return;
+        (!belowReview && reviewCommentBlocksNavigation())) return;
     if (changedSources.current.has(file)) {
       pushToast('info', 'Refresh the file before keeping a snapshot.');
       return;
@@ -25162,7 +25402,7 @@ export function App() {
   }
   function showSnapshotTarget(line?: number, snapshotSelection?: SnapshotSelection) {
     if (!dockSource(state) || !activeFileDock() || dockCoversWorkbench(ref.current.workspaceDock)) return;
-    if (sourceBelowReview(ref.current.workspaceDock) && (line === undefined || reviewCommentBlocksFiles())) return;
+    if (sourceBelowReview(ref.current.workspaceDock) && (line === undefined || reviewCommentBlocksNavigation())) return;
     if (line !== undefined) {
       const path = state.sourceSnapshot?.file.path ?? state.sourceRead?.path;
       if (!path || (snapshotSelection && snapshotSelection.snapshot !== state.sourceSnapshot)) return;
@@ -25322,7 +25562,7 @@ export function App() {
         !cur.permissionPending && !cur.board.permissions.length && !cur.questions.pending.length &&
         !cur.secretRequests.pending.length && !getContextMenuRequest() && !document.querySelector('[data-source-editor]');
     };
-    if (!target || url !== target.url || !available()) return false;
+    if (!target || url !== target.url || !available() || reviewCommentBlocksNavigation()) return false;
     await openPreviewBrowserLink(target.url, board.workspacePath, terminalChat(board.activeSession));
     if (!available()) return false;
     const anchor = fileViewerReturnFocusRef.current;
@@ -25970,7 +26210,7 @@ export function App() {
             ariaLabel: 'Open ' + host + ' in a new Browser tab',
             onClick: () => {
               dismissToast(id);
-              if (!available()) return;
+              if (!available() || reviewCommentBlocksNavigation()) return;
               void openBrowserTab(destination.url).then(() => {
                 if (available()) openBrowser(anchor);
               }).catch(() => {
@@ -26022,7 +26262,7 @@ export function App() {
             cur.board.activeSession?.created_at !== created || cur.composerOwner !== owner ||
             cur.preferences.activeTabId !== tab || !snapshotAllowed(cur) || !workbenchInputAvailable(cur) ||
             !canUseWorkbenchOverlay() || !windowVisible() || !document.hasFocus() ||
-            cur.sourceRead?.phase === 'loading' || getContextMenuRequest() || reviewCommentBlocksFiles()) return;
+            cur.sourceRead?.phase === 'loading' || getContextMenuRequest() || reviewCommentBlocksNavigation()) return;
         if (document.querySelector<HTMLInputElement>('#dock-panel-files .files-filter input')?.value) {
           pushToast('info', 'Clear the Files filter to show a folder.');
           return;
@@ -26146,10 +26386,7 @@ export function App() {
               isSessionArchived(cur.sessionUi, sessionId) || isSessionHidden(cur.sessionUi, sessionId) ||
               cur.pendingDelete?.hiddenIds.includes(sessionId) || getContextMenuRequest() ||
               isTauri() && (!windowVisible() || !visibleChangeButton(anchor, scrollerRef.current)))) return;
-          if (document.querySelector('[data-review-comment-input], [data-review-comment-confirm]')) {
-            pushToast('info', 'Save or cancel the comment first');
-            return;
-          }
+          if (reviewCommentBlocksNavigation()) return;
           anchor.focus({ preventScroll: true });
           const previous = cur.reviewChange;
           const active = previous && showingToolChange.current?.() === previous ? previous : null;
@@ -26843,7 +27080,7 @@ export function App() {
   const accessBlocked = workspaceAccessBlocked(state, workerParent);
   const workspaceChoiceLabel = workspaceAccessLabel(state.workspaceAccess?.enabled ?? null, state.preferences.autoAcceptPermissions);
   const draftBlocked = draftWorktreeBlocked(state);
-  const draftShortcut = (id: 'selectDraftWorkspace' | 'cycleDraftWorkspace' | 'chooseDraftBranch' | 'attachReference' | 'openSettingsWindow') => {
+  const actionShortcut = (id: KeymapActionId) => {
     const binding = currentKeymap.bindings[id][0];
     return binding ? formatChord(binding, IS_MAC_PLATFORM) : '';
   };
@@ -26874,9 +27111,9 @@ export function App() {
       redoBlocked: turnCommandBlocked(paletteScope, 'redo', false, sameWorkspaceRunningIds),
     } : { undoBlocked: 'Reopen the palette for this chat', redoBlocked: 'Reopen the palette for this chat' },
     draftWorktree: state.view === 'workbench' && !board.activeSessionId ? {
-      workspace: draftShortcut('selectDraftWorkspace'),
-      cycle: draftShortcut('cycleDraftWorkspace'),
-      branch: draftShortcut('chooseDraftBranch'),
+      workspace: actionShortcut('selectDraftWorkspace'),
+      cycle: actionShortcut('cycleDraftWorkspace'),
+      branch: actionShortcut('chooseDraftBranch'),
       blocked: draftBlocked,
     } : undefined,
     fast: offersFast ? { armed: state.fast?.status === 'armed', blocked: speedBlocked } : undefined,
@@ -26900,7 +27137,7 @@ export function App() {
     settingsLocked: navigationLocked(state),
     settingsWindow: isTauri() ? {
       blocked: settingsWindow.pending || settingsWindowLocked(state),
-      shortcut: draftShortcut('openSettingsWindow'),
+      shortcut: actionShortcut('openSettingsWindow'),
     } : undefined,
     chatWindow: isTauri() ? {
       blocked: chatWindowBlocked(state), reopenBlocked: windowActionBlocked(state),
@@ -26959,13 +27196,18 @@ export function App() {
     closedSearchShortcut: IS_MAC_PLATFORM ? undefined : 'Ctrl+H',
     canToggleSidebar: state.preferences.interfaceLayout === 'side',
     dockBlocked: dockToggleBlocked(state),
+    panelLayouts: panelLayoutsAvailable(state) ? {
+      chatOnly: actionShortcut('panelChatOnly'), split: actionShortcut('panelSplit'),
+      full: { active: !!state.panelReturn, shortcut: actionShortcut('panelFull') },
+      hideBlocked: document.querySelector('[data-source-editor]') ? 'Save or cancel the comment first' : undefined,
+    } : undefined,
     reviewExpansion: canResizeReview(state) ? {
       expanded: state.workspaceDock.expanded, shortcut: reviewExpansionShortcut(currentKeymap)?.hint,
     } : undefined,
     canCycleAgent: workerParent === null && board.mode !== 'explore' && board.agents.length > 0 &&
       agentAvailable(board.agent, board.agents),
     canAttachFile: !attachFileBlocked(state),
-    reference: isTauri() ? { blocked: referenceBlocked(state), shortcut: draftShortcut('attachReference') } : undefined,
+    reference: isTauri() ? { blocked: referenceBlocked(state), shortcut: actionShortcut('attachReference') } : undefined,
     canBackgroundShells: !!state.paletteShells && !shellPending && !!pendingShells(state.paletteShells, visibleShells),
     backgroundShortcut: shellShortcut,
     sessionJobs: jobs,
@@ -28194,6 +28436,7 @@ export function App() {
     'app-window-frame studio-shell',
     inboxLayoutActive ? 'layout-inbox' : topLayoutActive ? 'layout-top' : 'layout-side',
     showRail ? 'sidebar-collapsed' : '',
+    state.panelReturn ? 'is-panel-focused' : '',
     nativeMacTitlebar ? 'native-titlebar' : '',
     windowsCaption ? 'windows-caption' : '',
   ]
@@ -29443,7 +29686,7 @@ export function App() {
 
   const workbenchView = (
     <div
-      className={`workspace-body${state.workspaceDock.open ? ' with-dock' : ''}${
+      className={`workspace-body${state.workspaceDock.open ? ' with-dock' : ''}${state.panelReturn ? ' has-full-panel' : ''}${
         state.workspaceDock.open &&
         state.workspaceDock.tab === 'review' &&
         state.workspaceDock.expanded
@@ -29713,6 +29956,9 @@ export function App() {
         open={state.workspaceDock.open}
         tab={state.workspaceDock.tab}
         expanded={state.workspaceDock.expanded}
+        fullPanel={state.panelReturn ? {
+          onExit: exitFullPanel, shortcut: actionShortcut('panelFull'), aria: shortcutAriaMap.panelFull, busy: board.busy,
+        } : undefined}
         reviewCount={state.reviewChangedFiles}
         filesHasFocusTarget={!!dockSource(state) || !!state.treePosition?.jump}
         reviewHasFocusTarget={!!state.reviewChange || !!state.reviewFile || !!reviewCommentRequest}
@@ -29737,6 +29983,7 @@ export function App() {
           editors={state.openInEditors}
           revealLabel={REVEAL_LABEL}
           {...filePanelActions}
+          onClose={state.panelReturn ? exitFullPanel : filePanelActions.onClose}
         />}
         sourcePanel={state.sourceSnapshot && <SourceSnapshot snapshot={state.sourceSnapshot} files={dockFiles}
           wrapLines={state.preferences[dockWrap]}
@@ -29817,14 +30064,15 @@ export function App() {
           fileRequest={state.reviewFile}
           onShowAll={() => update(s => s.reviewFile === state.reviewFile ? { ...s, reviewFile: undefined } : s)}
           expanded={state.workspaceDock.expanded && reviewDockActive}
-          onExpandedChange={setReviewExpanded}
+          onExpandedChange={state.panelReturn ? undefined : setReviewExpanded}
           onCountChange={handleReviewCountChange}
           onCommentsChange={handleReviewCommentsChange}
           onReviewRead={handleReviewRead}
           reviewWatch={reviewWatch}
           reviewWatchUnavailable={reviewWatchUnavailable}
           onQuote={handleAddQuote}
-          onClose={() => state.reviewFile ? returnToFiles(state.reviewFile) : closeReview(true, true)}
+          onClose={() => state.reviewFile ? returnToFiles(state.reviewFile) :
+            state.panelReturn ? exitFullPanel() : closeReview(true, true)}
         />
 
         <BrowserPanel
@@ -29833,7 +30081,7 @@ export function App() {
           keymap={currentKeymap}
           quoteScope={panelScope}
           onQuote={quoteCommentLocked(state, workerParent) ? undefined : handleBrowserQuote}
-          onClose={onCloseBrowserStable}
+          onClose={state.panelReturn ? exitFullPanel : onCloseBrowserStable}
         />
 
       </WorkspaceDock>
@@ -30376,7 +30624,7 @@ export function App() {
             anchor={state.worktreeMenuAnchor}
             target={state.worktreeMenuTarget}
             cycle={draftBlocked ? undefined : {
-              label: draftShortcut('cycleDraftWorkspace'),
+              label: actionShortcut('cycleDraftWorkspace'),
               aria: shortcutAriaMap.cycleDraftWorkspace,
               matches: event => currentWorktreePicker() && !draftWorktreeBlocked(ref.current) &&
                 resolveKeymapAction(event, keymapFor(ref.current), IS_MAC_PLATFORM) === 'cycleDraftWorkspace',

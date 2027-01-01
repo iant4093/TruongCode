@@ -69,6 +69,7 @@ beforeEach(() => {
   bridge.invoke = async (name, args) => {
     requests.push(name);
     switch (name) {
+      case 'get_session_archives': return {};
       case 'bootstrap': return displayed(main.id);
       case 'open_session_anywhere': return bridge.open((args as { sessionId: string }).sessionId);
       case 'get_home_overview': return {

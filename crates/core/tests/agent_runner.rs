@@ -6822,6 +6822,77 @@ impl Tool for CommitTool {
 }
 
 #[tokio::test]
+async fn cancellation_during_path_resolution_cannot_start_a_mutation() {
+    #[derive(Default)]
+    struct LateStop {
+        token: std::sync::OnceLock<CancellationToken>,
+        entered: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Tool for LateStop {
+        fn name(&self) -> &str {
+            "late_stop"
+        }
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition::new(
+                self.name(),
+                "check synchronous admission",
+                json!({"type":"object"}),
+            )
+        }
+        fn permission_action(&self) -> Option<PermissionAction> {
+            None
+        }
+        fn is_read_only(&self) -> bool {
+            false
+        }
+        fn affected_paths(&self, args: &Value) -> Vec<PathBuf> {
+            // Model a stop from another window while resolving paths. An
+            // uncontended lock can succeed on this very poll.
+            self.token.get().unwrap().cancel();
+            args.get("path")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .into_iter()
+                .collect()
+        }
+        async fn execute(&self, _: Value, _: &ToolContext) -> Result<ToolOutput, ToolError> {
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolOutput::text("must not run"))
+        }
+    }
+
+    for args in ["{}", r#"{"path":"late.txt"}"#] {
+        let probe = Arc::new(LateStop::default());
+        let mut h = harness(
+            Options::new(vec![Script::ok(vec![
+                call_start("first", "late_stop"),
+                call_args("first", args),
+                call_start("second", "late_stop"),
+                call_args("second", args),
+                done(),
+            ])])
+            .with_tools(vec![probe.clone()]),
+        );
+        probe.token.set(h.cancel.clone()).unwrap();
+        let outcome = h.run("cancel before execution").await.unwrap();
+        assert_eq!(outcome.reason, TurnStopReason::Cancelled);
+        assert!(h.cancel.is_cancelled());
+        assert_eq!(probe.entered.load(Ordering::SeqCst), 0, "{args}");
+        assert_eq!(h.requests().len(), 1);
+        let messages = h.messages();
+        assert_tool_calls_paired(&messages);
+        let results = tool_completed(h.events());
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|row| row.cancelled && row.is_error));
+        assert!(!serde_json::to_string(&messages)
+            .unwrap()
+            .contains("must not run"));
+    }
+}
+
+#[tokio::test]
 async fn typed_cancellation_interrupts_only_pending_siblings_and_leaves_the_runner_usable() {
     // Exercise both join_all strategies. A late cancellation must not wait
     // for the first unfinished call to publish a result in request order.

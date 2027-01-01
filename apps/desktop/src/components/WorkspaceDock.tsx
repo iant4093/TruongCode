@@ -18,7 +18,7 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react';
-import { FileDiff, FolderTree, Globe2, Rows2, Wrench, X } from 'lucide-react';
+import { FileDiff, FolderTree, Globe2, Minimize2, Rows2, Wrench, X } from 'lucide-react';
 import {
   DEFAULT_WORKSPACE_DOCK_WIDTH,
   MIN_WORKSPACE_DOCK_WIDTH,
@@ -55,6 +55,7 @@ export interface WorkspaceDockProps {
   tab: WorkspaceDockTab | null;
   /** T61: Review fills the whole workbench body. */
   expanded?: boolean;
+  fullPanel?: { onExit: () => void; shortcut: string; aria?: string; busy: boolean };
   /** A recalled panel must not take focus from the destination chat. */
   chatScope?: string;
   /** Changed-file count shown as a quiet badge on the Review tab. */
@@ -79,7 +80,8 @@ export interface WorkspaceDockProps {
   onSplitChange?: (open: boolean) => void;
   /** Per-tab tooltip bodies (App appends the effective shortcut hints). */
   tabTitles?: Partial<Record<WorkspaceDockTab, string>>;
-  onTabChange: (tab: WorkspaceDockTab) => void;
+  /** Only a direct button activation (including Enter or Space) can park a note. */
+  onTabChange: (tab: WorkspaceDockTab, gesture?: 'activate') => void;
   onClose: () => void;
   children: ReactNode;
 }
@@ -113,6 +115,7 @@ export function WorkspaceDock({
   open,
   tab,
   expanded = false,
+  fullPanel,
   chatScope,
   reviewCount = null,
   reviewHasFocusTarget = false,
@@ -151,7 +154,7 @@ export function WorkspaceDock({
   const below = canShowSplit && split && !sourceBelow;
   const lower = source || below;
   const roomyFiles = open && tab === 'files' && !expanded && !split &&
-    viewport > WORKSPACE_DOCK_OVERLAY_BREAKPOINT && effectiveWidth >= MIN_TREE_PREVIEW_WIDTH;
+    viewport > WORKSPACE_DOCK_OVERLAY_BREAKPOINT && (fullPanel ? room : effectiveWidth) >= MIN_TREE_PREVIEW_WIDTH;
   const lowerSelector = source
     ? '[data-source-snapshot], [data-dock-split-head]'
     : '[data-dock-panel="inspector"], [data-dock-split-head]';
@@ -186,28 +189,37 @@ export function WorkspaceDock({
   // A shortcut can remove a focused tree row before the next layout.
   // Only that keystroke may reclaim focus from the document body.
   const panelKey = useRef<KeyboardEvent | null>(null);
-  const priorSelection = useRef({ open, tab, chatScope, splitOwner });
+  // Compact CSS hides the width controls. Browsers may blur the current
+  // control to BODY before the resize observer runs.
+  const widthControl = useRef<HTMLElement | null>(null);
+  const compact = viewport <= WORKSPACE_DOCK_OVERLAY_BREAKPOINT;
+  const priorSelection = useRef({ open, tab, chatScope, splitOwner, compact });
   const targeted = (tab === 'files' && filesHasFocusTarget) || (tab === 'review' && reviewHasFocusTarget) ||
     (tab === 'inspector' && inspectorHasFocusTarget);
   useLayoutEffect(() => {
     const previous = priorSelection.current;
-    priorSelection.current = { open, tab, chatScope, splitOwner };
+    priorSelection.current = { open, tab, chatScope, splitOwner, compact };
+    const control = widthControl.current;
+    widthControl.current = null;
     const key = panelKey.current;
     panelKey.current = null;
-    if (!open || !previous.open || !tab || !previous.tab || tab === previous.tab ||
+    if (!open || !previous.open || !tab || !previous.tab ||
         previous.chatScope !== chatScope || previous.splitOwner !== splitOwner || targeted) return;
     const active = document.activeElement;
     const origin = key?.target;
     const hidden = key?.defaultPrevented && origin instanceof HTMLElement &&
       (active === origin || active === document.body) &&
       (!origin.isConnected || origin.closest('[hidden], [inert]'));
-    if (active !== tabRefs.current.get(previous.tab) && !hidden) return;
+    if (tab === previous.tab) {
+      if (!compact || previous.compact || !control || !rootRef.current?.contains(control) ||
+          (active !== control && active !== document.body)) return;
+    } else if (active !== tabRefs.current.get(previous.tab) && !hidden) return;
     const target = tabRefs.current.get(tab);
     if (target?.isConnected && !target.closest('[hidden], [inert]') && !document.hidden && !getContextMenuRequest() &&
         !document.querySelector('[aria-modal="true"], dialog[open], [role="menu"]')) {
       target.focus({ preventScroll: true });
     }
-  }, [open, tab, chatScope, splitOwner, targeted]);
+  }, [open, tab, chatScope, splitOwner, targeted, compact]);
 
   // Opening the dock from outside (top-right trigger / shortcut / palette /
   // dock toggle) moves keyboard focus onto the active tab: ←/→ then switch
@@ -353,12 +365,20 @@ export function WorkspaceDock({
         panelKey.current = key;
         window.setTimeout(() => { if (panelKey.current === key) panelKey.current = null; }, 0);
       }}
+      onBlurCapture={event => {
+        if (event.target === widthControl.current && (event.relatedTarget || window.innerWidth > WORKSPACE_DOCK_OVERLAY_BREAKPOINT)) {
+          widthControl.current = null;
+        }
+      }}
       onFocusCapture={event => {
+        widthControl.current = event.target.matches('.review-expand-action, [data-dock-resizer]') ? event.target : null;
         splitFocus.current = event.target.matches('.dock-split-toggle') ||
           (lower && !!event.target.closest(lowerSelector));
       }}
       onKeyDown={(event) => {
         if (event.key !== 'Escape' || event.defaultPrevented || !open) return;
+        if (fullPanel && (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey ||
+            event.nativeEvent.isComposing || event.keyCode === 229 || getContextMenuRequest())) return;
         const target = event.target instanceof HTMLElement ? event.target : null;
         if (
           target &&
@@ -369,9 +389,9 @@ export function WorkspaceDock({
         ) {
           return;
         }
-        // The first plain Esc on the strip restores Review to its original width.
-        // Let App handle it just as it does outside the dock.
-        if (expanded && tab === 'review' && target?.closest('.workspace-dock-tabs') &&
+        // App restores a wide Review first. A compact overlay has only one
+        // width, so Escape closes it directly.
+        if (!compact && expanded && tab === 'review' && target?.closest('.workspace-dock-tabs') &&
             !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) return;
         event.preventDefault();
         event.stopPropagation();
@@ -381,7 +401,8 @@ export function WorkspaceDock({
           else onSplitChange?.(false);
           return;
         }
-        onClose();
+        if (fullPanel) fullPanel.onExit();
+        else onClose();
       }}
     >
       <div
@@ -433,7 +454,7 @@ export function WorkspaceDock({
                   title={title}
                   data-dock-tab-button={tabId}
                   onClick={() => {
-                    if (!active) onTabChange(tabId);
+                    if (!active) onTabChange(tabId, 'activate');
                   }}
                   onKeyDown={(event) => onTabKeyDown(event, tabId)}
                 >
@@ -450,6 +471,16 @@ export function WorkspaceDock({
             })}
           </div>
           <div className="workspace-dock-head-actions">
+            {fullPanel && <>
+              {fullPanel.busy && <span className="muted" role="status">Working</span>}
+              <button type="button" className="button button-quiet dock-exit-full"
+                aria-label="Exit full panel" aria-keyshortcuts={fullPanel.aria}
+                title={fullPanel.shortcut ? 'Exit full panel (' + fullPanel.shortcut + ')' : 'Exit full panel (Esc)'}
+                onClick={fullPanel.onExit}>
+                <Minimize2 size={14} aria-hidden="true" />
+                Exit full panel
+              </button>
+            </>}
             {primary && space && !sourceBelow && <button key={splitOwner} ref={splitToggle} type="button"
               className="icon-button dock-split-toggle" disabled={!below && splitDisabled}
               aria-label="Show Inspector below" aria-pressed={below} aria-controls="dock-panel-inspector"
@@ -467,7 +498,7 @@ export function WorkspaceDock({
               type="button"
               className="icon-button dock-close"
               aria-label="Close dock"
-              title="Close workspace dock (Esc)"
+              title={fullPanel ? "Close workspace dock" : "Close workspace dock (Esc)"}
               data-dock-close
               onClick={onClose}
             >

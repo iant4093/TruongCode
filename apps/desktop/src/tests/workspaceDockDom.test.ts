@@ -1032,6 +1032,145 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
     expect(listWorkspaceTree).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['browser', 'Open browser', 'ArrowRight', 'cancel-composer'],
+    ['inspector', 'Show inspector', 'End', 'save-comment'],
+  ] as const)('keeps a live Review note on %s navigation until the author finishes', async (tab, action, key, finish) => {
+    await mount(false);
+    await activate('[aria-label="Open Review tab"]');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flushTimer();
+    await activate('[data-review-comment-button]');
+    const note = element('[data-review-comment-input]') as HTMLTextAreaElement;
+    await typeDraft(note, 'Keep editing this review');
+    note.setSelectionRange(2, 11, 'backward');
+    const retained = () => {
+      expect(state().slice(0, 2)).toEqual(['open', 'review']);
+      expect(element('[data-review-comment-input]')).toBe(note);
+      expect([note.value, note.selectionStart, note.selectionEnd, note.selectionDirection])
+        .toEqual(['Keep editing this review', 2, 11, 'backward']);
+      expect(element('.review-parked')).toBeNull();
+    };
+    tabButton('review').focus();
+    press(tabButton('review'), key);
+    await settle();
+    retained();
+    expect(document.activeElement).toBe(tabButton('review'));
+    expect(container.textContent).toContain('Save or cancel the comment first');
+    tabButton('files').focus();
+    click(tabButton('files'));
+    await settle();
+    retained();
+    expect(document.activeElement).toBe(tabButton('review'));
+    await activate('[data-dock-trigger="' + tab + '"]');
+    retained();
+    note.focus();
+    if (tab === 'browser') {
+      press(note, 'b', { ctrlKey: true, altKey: true, code: 'KeyB' });
+      await settle();
+      retained();
+    }
+    if (tab === 'inspector') {
+      await promptCommand('Show working plan');
+      await widthFrame();
+      retained();
+      expect(document.activeElement).toBe(note);
+    }
+    await promptCommand(action);
+    await widthFrame();
+    retained();
+    expect(document.activeElement).toBe(note);
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+    await activate('[data-review-comment-action="' + finish + '"]');
+    await settle();
+    expect(element('[data-review-comment-input]')).toBeNull();
+    if (finish === 'save-comment') {
+      await activate('[data-review-comment-action="delete"]');
+      const confirmation = element('[data-review-comment-confirm]');
+      expect(confirmation).not.toBeNull();
+      await activate('[data-dock-close]');
+      click(tabButton(tab));
+      await settle();
+      expect(element('[data-review-comment-confirm]')).toBe(confirmation);
+      expect(container.textContent).toContain('Confirm or cancel the deletion first');
+      await activate('[data-review-comment-action="cancel-delete"]');
+    }
+    click(tabButton(tab));
+    await settle();
+    expect(state().slice(0, 2)).toEqual(['open', tab]);
+    expect(native.invoke.mock.calls.some(([name]) => name === 'send_prompt')).toBe(false);
+  });
+
+  it.each(['inspector', 'browser'] as const)('parks a note only on deliberate %s activation and resumes in its own chat', async tab => {
+    await mount(false);
+    const digest = vi.spyOn(crypto.subtle, 'digest');
+    try {
+      const review = async () => {
+        if (state()[0] !== 'open') await activate('[aria-label="Open Review tab"]');
+        else if (state()[1] !== 'review') await activate('#dock-tab-review');
+        await act(async () => { await vi.dynamicImportSettled(); });
+        await flushTimer();
+        await act(async () => { await Promise.all(digest.mock.results.map(result => result.value)); });
+      };
+      await review();
+      await activate('[data-review-comment-button]');
+      const note = element('[data-review-comment-input]') as HTMLTextAreaElement;
+      const body = '  Keep editing this review\nwith context  ';
+      await typeDraft(note, body);
+      note.setSelectionRange(2, 11, 'backward');
+      tabButton(tab).focus();
+      click(tabButton(tab));
+      await settle();
+      expect(state().slice(0, 2)).toEqual(['open', tab]);
+      expect(element('[data-review-comment-input]')).toBeNull();
+      expect(element('.review-parked')).toBeNull();
+      expect(container.textContent).toContain('Draft kept in Review');
+      expect(container.textContent).not.toContain(body);
+      expect(JSON.stringify(localStorage)).not.toContain('Keep editing this review');
+      await choose(SESSION_ID_2);
+      expect(activeChat()).toBe(SESSION_ID_2);
+      await review();
+      expect(element('.review-parked')).toBeNull();
+      expect(element('[aria-label="Resume unfinished comment"]')).toBeNull();
+      expect(element('[data-review-comment-input]')).toBeNull();
+      await choose(SESSION_ID);
+      expect(activeChat()).toBe(SESSION_ID);
+      await review();
+      expect(element('[data-review-comment-input]')).toBeNull();
+      await activate('[aria-label="Resume unfinished comment"]');
+      await flushTimer();
+      const resumed = element('[data-review-comment-input]') as HTMLTextAreaElement;
+      expect([resumed.value, resumed.selectionStart, resumed.selectionEnd, resumed.selectionDirection])
+        .toEqual([body, 2, 11, 'backward']);
+      expect(document.activeElement).toBe(resumed);
+      expect(native.invoke.mock.calls.some(([name]) => name === 'send_prompt')).toBe(false);
+    } finally {
+      digest.mockRestore();
+    }
+  });
+
+  it('lets the author close the lower Inspector without leaving their Review note', async () => {
+    await splitFiles();
+    click(tabButton('review'));
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flushTimer();
+    await activate('[data-review-comment-button]');
+    const note = element('[data-review-comment-input]') as HTMLTextAreaElement;
+    await typeDraft(note, 'Leave the lower pane');
+    expect(panel('inspector').hidden).toBe(false);
+    const field = element('.composer-input') as HTMLTextAreaElement;
+    await typeDraft(field, '/todos');
+    press(field, 'Enter');
+    await flushTimer();
+    expect(document.activeElement).toBe(element('.inspector-plan'));
+    expect(element('[data-review-comment-input]')).toBe(note);
+    await activate('[data-dock-trigger="inspector"]');
+    expect(panel('inspector').hidden).toBe(true);
+    expect(element('[data-review-comment-input]')).toBe(note);
+    expect(note.value).toBe('Leave the lower pane');
+    expect(container.textContent).not.toContain('Save or cancel the comment first');
+  });
+
   async function promptShortcut(options: KeyboardEventInit = {}) {
     await act(async () => {
       document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', {
@@ -1624,6 +1763,74 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
     expect(element('.review-turn-body')).toBeNull();
   });
 
+  it.each(['expand', 'restore', 'resizer', 'palette'])(
+    'returns the hidden %s control to the current dock tab on compact resize', async mode => {
+      const resize = responsiveDock();
+      await resize(1440);
+      await mount(false);
+      await activate('[aria-label="Open Review tab"]');
+      await act(async () => { await vi.dynamicImportSettled(); });
+      await flushTimer();
+      const control = mode === 'resizer' ? separator() : element('[data-testid="review-expand-action"]');
+      if (mode === 'restore' || mode === 'palette') click(control);
+      control.focus();
+      if (mode === 'palette') {
+        await shortcut('k', 'KeyK');
+        const search = element('.palette-search-input');
+        await resize(940);
+        expect(document.activeElement).toBe(search);
+        press(search, 'Escape');
+        await widthFrame();
+      } else {
+        // Hiding the control can cause a native blur before the resize event.
+        window.innerWidth = 940;
+        if (mode !== 'expand') control.blur();
+        await resize(940);
+      }
+      const tab = tabButton('review');
+      expect(document.activeElement).toBe(tab);
+      press(tab, 'Escape');
+      await settle();
+      expect(state()[0]).toBe('closed');
+    },
+  );
+
+  it('leaves a newer focus choice and a live Review comment alone on compact resize', async () => {
+    const resize = responsiveDock();
+    await resize(1440);
+    await mount(false);
+    await activate('[aria-label="Open Review tab"]');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flushTimer();
+    const control = element('[data-testid="review-expand-action"]');
+    control.focus();
+    const outside = document.createElement('button');
+    document.body.append(outside);
+    try {
+      outside.focus();
+      await resize(940);
+      expect(document.activeElement).toBe(outside);
+      await resize(1440);
+      control.focus();
+      outside.focus();
+      outside.blur();
+      await resize(940);
+      expect(document.activeElement).toBe(document.body);
+    } finally {
+      outside.remove();
+    }
+    await resize(1440);
+    control.focus();
+    await activate('[data-review-comment-button]');
+    const note = element('[data-review-comment-input]') as HTMLTextAreaElement;
+    await typeDraft(note, 'Keep my note');
+    note.setSelectionRange(2, 8, 'backward');
+    await resize(940);
+    expect(document.activeElement).toBe(note);
+    expect([note.value, note.selectionStart, note.selectionEnd, note.selectionDirection])
+      .toEqual(['Keep my note', 2, 8, 'backward']);
+  });
+
   it('omits Review width actions in compact layouts and rechecks a resize before selection', async () => {
     const resize = responsiveDock();
     await resize(1101);
@@ -1658,6 +1865,264 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
     await resize(1450);
     await promptCommand('Restore Review');
     expect(state()).toEqual(['open', 'review', 'false']);
+  });
+
+  const chatLayout = '[role="option"][aria-label="Chat only"]';
+  const splitLayout = '[role="option"][aria-label="Split panel"]';
+  const layoutKeys = { panelChatOnly: ['F8'], panelSplit: ['F2'] };
+
+  const fullKeys = { ...layoutKeys, panelFull: ['F3'] };
+  const exitFull = '[aria-label="Exit full panel"].dock-exit-full';
+  const fullChoice = '[role="option"][aria-label="Full panel"]';
+
+  it('returns from Full panel to the unsent draft and retains the newly selected tab', async () => {
+    await responsiveDock()(1440);
+    await mount(false, SESSION_ID, workspace, fullKeys);
+    const field = element('.composer-input') as HTMLTextAreaElement;
+    await typeDraft(field, 'Keep my unsubmitted draft');
+    field.setSelectionRange(2, 11, 'backward');
+    const before = localStorage.getItem(PREFS_STORAGE_KEY);
+    await shortcut('k', 'KeyK');
+    expect(element(fullChoice).textContent).toContain('F3');
+    await activate(fullChoice);
+    await flushTimer();
+    expect(state()).toEqual(['open', 'files', 'false']);
+    expect(document.activeElement).toBe(tabButton('files'));
+    expect(element(exitFull).getAttribute('aria-keyshortcuts')).toBe('F3');
+    expect(element('.workspace-body.has-full-panel')).not.toBeNull();
+    expect(element('.workbench-viewport').hasAttribute('inert')).toBe(false);
+    expect(element('.composer-input')).toBe(field);
+    await activate('#dock-tab-browser');
+    element(exitFull).focus();
+    await activate(exitFull);
+    await flushTimer();
+    expect(state()).toEqual(['closed', 'browser', 'false']);
+    expect(element('.is-panel-focused')).toBeNull();
+    expect(document.activeElement).toBe(field);
+    expect([field.value, field.selectionStart, field.selectionEnd, field.selectionDirection])
+      .toEqual(['Keep my unsubmitted draft', 2, 11, 'backward']);
+    expect(localStorage.getItem(PREFS_STORAGE_KEY)).toBe(before);
+    press(field, 'F3');
+    await flushTimer();
+    expect(state()).toEqual(['open', 'browser', 'false']);
+    press(tabButton('browser'), 'Escape');
+    await flushTimer();
+    expect(state()[0]).toBe('closed');
+    expect(document.activeElement).toBe(field);
+    expect(native.invoke.mock.calls.some(([name]) => ['stop_turn', 'send_prompt'].includes(name))).toBe(false);
+  });
+
+  it.each(['split', 'expanded', 'closed'])('leaves Full panel with the same live Review editor from %s', async mode => {
+    await responsiveDock()(1440);
+    await mount(false, SESSION_ID, workspace, fullKeys);
+    if (mode === 'closed') {
+      await promptCommand('Full panel');
+      await flushTimer();
+      await activate('#dock-tab-review');
+    } else {
+      await activate('[aria-label="Open Review tab"]');
+    }
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flushTimer();
+    if (mode === 'expanded') await activate('[data-testid="review-expand-action"]');
+    await activate('[data-review-comment-button]');
+    const note = element('[data-review-comment-input]') as HTMLTextAreaElement;
+    await typeDraft(note, 'Keep my unfinished comment');
+    note.setSelectionRange(2, 11, 'backward');
+    if (mode !== 'closed') {
+      press(note, 'F3');
+      expect(element(exitFull)).toBeNull();
+      await promptCommand('Full panel');
+      await widthFrame();
+    }
+    expect(document.activeElement).toBe(note);
+    expect(state()).toEqual(['open', 'review', 'false']);
+    expect(element(exitFull)).not.toBeNull();
+    await promptCommand('Exit full panel');
+    await widthFrame();
+    expect(element(exitFull)).toBeNull();
+    expect(state()).toEqual(['open', 'review', String(mode === 'expanded')]);
+    expect(element('[data-review-comment-input]')).toBe(note);
+    expect(document.activeElement).toBe(note);
+    expect([note.value, note.selectionStart, note.selectionEnd, note.selectionDirection])
+      .toEqual(['Keep my unfinished comment', 2, 11, 'backward']);
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+  });
+
+  it('reveals the transcript for Find without hiding a live Full panel Review note', async () => {
+    await responsiveDock()(1440);
+    await mount(false, SESSION_ID, workspace, fullKeys);
+    await promptCommand('Full panel');
+    await flushTimer();
+    await activate('#dock-tab-review');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flushTimer();
+    await activate('[data-review-comment-button]');
+    const note = element('[data-review-comment-input]') as HTMLTextAreaElement;
+    await typeDraft(note, 'Keep writing through Find');
+    note.setSelectionRange(2, 11, 'backward');
+    element('.composer-input').focus();
+    await shortcut('f', 'KeyF');
+    await widthFrame();
+    expect(element(exitFull)).toBeNull();
+    expect(element('.session-find-bar')).not.toBeNull();
+    expect(state()).toEqual(['open', 'review', 'false']);
+    expect(element('[data-review-comment-input]')).toBe(note);
+    expect([note.value, note.selectionStart, note.selectionEnd, note.selectionDirection])
+      .toEqual(['Keep writing through Find', 2, 11, 'backward']);
+  });
+
+  it('keeps Full panel temporary across chat changes and observes a deliberate Split panel choice', async () => {
+    await responsiveDock()(1440);
+    await mount(true, SESSION_ID, workspace, fullKeys);
+    await promptCommand('Full panel');
+    await flushTimer();
+    expect(element(exitFull)).not.toBeNull();
+    await choose(SESSION_ID_2);
+    expect(element(exitFull)).toBeNull();
+    expect(state()[0]).toBe('closed');
+    await choose(SESSION_ID);
+    expect(state()[0]).toBe('closed');
+    await promptCommand('Full panel');
+    await flushTimer();
+    await activate('#dock-tab-review');
+    await promptCommand('Split panel');
+    await widthFrame();
+    expect(element(exitFull)).toBeNull();
+    expect(state()).toEqual(['open', 'review', 'false']);
+    await choose(SESSION_ID_2);
+    await choose(SESSION_ID);
+    expect(state()).toEqual(['open', 'review', 'false']);
+  });
+
+  it('lets Esc leave Full panel before a split dock and retires the extra layout on narrow windows', async () => {
+    const resize = responsiveDock();
+    await resize(1440);
+    await mount(false, SESSION_ID, workspace, fullKeys);
+    await activate('[aria-label="Open Inspector tab"]');
+    const tab = tabButton('inspector');
+    tab.focus();
+    for (const init of [{ repeat: true }, { isComposing: true }, { keyCode: 229 }]) press(tab, 'F3', init);
+    expect(element(exitFull)).toBeNull();
+    press(tab, 'F3');
+    expect(element(exitFull)).not.toBeNull();
+    press(tab, 'Escape', { repeat: true });
+    expect(element(exitFull)).not.toBeNull();
+    press(tab, 'Escape');
+    await widthFrame();
+    expect(element(exitFull)).toBeNull();
+    expect(state()).toEqual(['open', 'inspector', 'false']);
+    expect(document.activeElement).toBe(tab);
+    press(tab, 'F3');
+    expect(element(exitFull)).not.toBeNull();
+    element(exitFull).focus();
+    await resize(940);
+    await widthFrame();
+    expect(element(exitFull)).toBeNull();
+    expect(state()).toEqual(['open', 'inspector', 'false']);
+    expect(document.activeElement).toBe(tab);
+    await shortcut('k', 'KeyK');
+    expect(element(fullChoice)).toBeNull();
+  });
+
+  it('sets explicit chat and split layouts without toggling twice or resetting the remembered panel', async () => {
+    const resize = responsiveDock();
+    await resize(1440);
+    await mount(false, SESSION_ID, workspace, layoutKeys);
+    const field = element('.composer-input') as HTMLTextAreaElement;
+    await typeDraft(field, 'Keep this unsent draft');
+    field.setSelectionRange(2, 10, 'backward');
+    await shortcut('k', 'KeyK');
+    expect(element(chatLayout).textContent).toContain('F8');
+    expect(element(splitLayout).textContent).toContain('F2');
+    await activate(splitLayout);
+    await flushTimer();
+    expect(state()).toEqual(['open', 'files', 'false']);
+    await activate('[data-dock-tab-button="inspector"]');
+    const tab = tabButton('inspector');
+    tab.focus();
+    press(tab, 'F2');
+    await settle();
+    expect(state()).toEqual(['open', 'inspector', 'false']);
+    expect(document.activeElement).toBe(tab);
+    await promptCommand('Chat only');
+    await flushTimer();
+    expect(state()[0]).toBe('closed');
+    expect(document.activeElement).toBe(field);
+    expect([field.value, field.selectionStart, field.selectionEnd, field.selectionDirection])
+      .toEqual(['Keep this unsent draft', 2, 10, 'backward']);
+    press(field, 'F8');
+    expect(state()[0]).toBe('closed');
+    await promptCommand('Split panel');
+    await flushTimer();
+    expect(state()).toEqual(['open', 'inspector', 'false']);
+    expect(document.activeElement).toBe(tab);
+    press(tab, 'F8');
+    await settle();
+    expect(state()[0]).toBe('closed');
+    expect(native.invoke.mock.calls.some(([name]) => name === 'send_prompt')).toBe(false);
+  });
+
+  it('restores a wide Review through Split panel without replacing a pending note', async () => {
+    const resize = responsiveDock();
+    await resize(1440);
+    await mount(false, SESSION_ID, workspace, layoutKeys);
+    await activate('[aria-label="Open Review tab"]');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flushTimer();
+    await activate('[data-testid="review-expand-action"]');
+    await activate('[data-review-comment-button]');
+    const note = element('[data-review-comment-input]') as HTMLTextAreaElement;
+    await typeDraft(note, 'An unfinished review');
+    note.setSelectionRange(2, 9, 'backward');
+    press(note, 'F2');
+    press(note, 'F8');
+    expect(state()).toEqual(['open', 'review', 'true']);
+    await shortcut('k', 'KeyK');
+    expect(element(chatLayout).getAttribute('aria-description')).toBe('Save or cancel the comment first');
+    expect(element(splitLayout).getAttribute('aria-disabled')).not.toBe('true');
+    await activate(splitLayout);
+    await widthFrame();
+    expect(state()).toEqual(['open', 'review', 'false']);
+    expect(document.activeElement).toBe(note);
+    expect([note.value, note.selectionStart, note.selectionEnd, note.selectionDirection])
+      .toEqual(['An unfinished review', 2, 9, 'backward']);
+    tabButton('review').focus();
+    press(tabButton('review'), 'F8');
+    expect(state()[0]).toBe('open');
+    expect(element('[data-review-comment-input]')).toBe(note);
+    expect(reviewChanges).toHaveBeenCalledTimes(1);
+  });
+
+  it('rechecks panel layout width and keyboard ownership before accepting a command', async () => {
+    const resize = responsiveDock();
+    await resize(1440);
+    await mount(false, SESSION_ID, workspace, layoutKeys);
+    const field = element('.composer-input') as HTMLTextAreaElement;
+    field.focus();
+    for (const init of [{ repeat: true }, { isComposing: true }, { keyCode: 229 }]) press(field, 'F2', init);
+    expect(state()[0]).toBe('closed');
+    await shortcut('k', 'KeyK');
+    const search = element('.palette-search-input');
+    press(search, 'F2');
+    expect(state()[0]).toBe('closed');
+    const choice = element(splitLayout);
+    expect(choice).not.toBeNull();
+    window.innerWidth = 1100;
+    click(choice);
+    expect(state()[0]).toBe('closed');
+    await resize(1100);
+    expect(element(chatLayout)).toBeNull();
+    expect(element(splitLayout)).toBeNull();
+    press(search, 'Escape');
+    await widthFrame();
+    field.focus();
+    press(field, 'F2');
+    expect(state()[0]).toBe('closed');
+    await resize(1440);
+    press(field, 'F2');
+    await flushTimer();
+    expect(state()).toEqual(['open', 'files', 'false']);
   });
 
   const dockChoice = '[role="option"][aria-label="Toggle workspace dock"]';

@@ -53,7 +53,8 @@ import { composerKey } from '../lib/composerKeys';
 const ACTION_IDS = KEYMAP_ACTIONS.map((action) => action.id);
 const optional = (id: KeymapActionId) =>
   id === 'composerQueueFirst' || id === 'composerInPlace' || id === 'terminalLeader' ||
-  id === 'attachReference' || id === 'toggleDock' || id === 'expandReview';
+  id === 'attachReference' || id === 'toggleDock' || id === 'expandReview' ||
+  id === 'panelChatOnly' || id === 'panelSplit' || id === 'panelFull';
 
 const CODE_BY_KEY: Readonly<Record<string, string>> = {
   '`': 'Backquote',
@@ -149,6 +150,9 @@ const MAC_KEYS: Record<KeymapActionId, string[]> = {
   quickOpen: ['⌘P'],
   toggleFiles: ['⌘\\'],
   toggleDock: [],
+  panelChatOnly: [],
+  panelSplit: [],
+  panelFull: [],
   expandReview: [],
   toggleReview: ['⌥⌘B', '⇧⌘R'],
   toggleBrowser: ['⌃⌘B'],
@@ -222,6 +226,9 @@ const OTHER_KEYS: Record<KeymapActionId, string[]> = {
   quickOpen: ['Ctrl+P'],
   toggleFiles: ['Ctrl+\\'],
   toggleDock: [],
+  panelChatOnly: [],
+  panelSplit: [],
+  panelFull: [],
   expandReview: [],
   toggleReview: ['Ctrl+Shift+R'],
   toggleBrowser: ['Ctrl+Alt+B'],
@@ -272,6 +279,19 @@ const OTHER_KEYS: Record<KeymapActionId, string[]> = {
 };
 
 describe('action registry', () => {
+  it.each([true, false])('lets users bind panel layouts without changing the dock toggle (Mac %s)', isMac => {
+    const initial = effectiveKeymap({}, isMac);
+    expect(initial.bindings.panelChatOnly).toEqual([]);
+    expect(initial.bindings.panelSplit).toEqual([]);
+    expect(initial.bindings.panelFull).toEqual([]);
+    const edited = effectiveKeymap({ panelChatOnly: ['F8'], panelSplit: ['F2', 'F7 F9'], panelFull: ['F3'] }, isMac);
+    expect(resolveKeymapAction(eventFor('F3', isMac), edited)).toBe('panelFull');
+    expect(resolveKeymapAction(eventFor('F8', isMac), edited)).toBe('panelChatOnly');
+    expect(resolveKeymapAction(eventFor('F2', isMac), edited)).toBe('panelSplit');
+    expect(edited.bindings.panelSplit).toEqual(['F2', 'F7 F9']);
+    expect(edited.bindings.toggleDock).toEqual(initial.bindings.toggleDock);
+    expect(edited.bindings.toggleReview).toEqual(initial.bindings.toggleReview);
+  });
   it.each([true, false])('keeps Review expansion optional and distinct from opening Review (Mac %s)', isMac => {
     const initial = effectiveKeymap({}, isMac);
     expect(initial.bindings.expandReview).toEqual([]);
@@ -332,6 +352,8 @@ describe('action registry', () => {
       'quickOpen',
       'toggleFiles',
       'toggleDock',
+      'panelChatOnly',
+      'panelSplit',
       'toggleReview',
       'expandReview',
       'toggleTerminal',
@@ -370,7 +392,7 @@ describe('action registry', () => {
     // T285: nine independently rebindable model presets.
     // T516 adds two worker navigation shortcuts.
     // The reference chooser can be bound without changing the file shortcut.
-    expect(ACTION_IDS).toHaveLength(70);
+    expect(ACTION_IDS).toHaveLength(73);
     expect(KEYMAP_GROUPS.map((group) => group.title)).toEqual([
       'General',
       'Tabs',
@@ -1555,7 +1577,7 @@ describe('Settings → Shortcuts model', () => {
       'Models',
       'Terminal',
     ]);
-    expect(shortcutRowCounts(mac)).toEqual({ editable: 70, fixed: 12 });
+    expect(shortcutRowCounts(mac)).toEqual({ editable: 73, fixed: 12 });
     for (const group of mac) {
       for (const row of group.rows) {
         if (row.kind === 'action') {
@@ -1570,7 +1592,7 @@ describe('Settings → Shortcuts model', () => {
       }
     }
     const other = shortcutGroups(false);
-    expect(shortcutRowCounts(other)).toEqual({ editable: 70, fixed: 15 });
+    expect(shortcutRowCounts(other)).toEqual({ editable: 73, fixed: 15 });
     expect(other.flatMap((group) => group.rows).find((row) =>
       row.kind === 'fixed' && row.id === 'searchClosedTabs')?.keys).toEqual(['Ctrl+H']);
     for (const group of other) {

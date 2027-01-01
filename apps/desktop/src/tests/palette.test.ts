@@ -164,6 +164,38 @@ it('finds the workspace dock by side without displacing the sidebar or changing 
   }
 });
 
+it('finds the two explicit panel layouts independently of toggle and Review', () => {
+  const panelLayouts = { chatOnly: 'F8', split: 'F2' };
+  const commands = (options: Partial<PaletteCommandInput> = {}) => paletteCommands(commandInput(options));
+  for (const [query, id, label, shortcut] of [
+    ['panel.chatOnly', 'panel-chat-only', 'Chat only', 'F8'],
+    ['panel.split', 'panel-split', 'Split panel', 'F2'],
+  ] as const) {
+    expect(commands().some(row => row.id === id)).toBe(false);
+    expect(filterPaletteCommands(commands({ panelLayouts }), query)[0])
+      .toMatchObject({ id, label, shortcut, disabled: false });
+    expect(commands({ panelLayouts, settingsLocked: true }).find(row => row.id === id)?.disabled).toBe(true);
+  }
+  const pending = commands({ panelLayouts, dockBlocked: 'Finish a note' });
+  expect(pending.find(row => row.id === 'panel-chat-only')?.disabledReason).toBe('Finish a note');
+  expect(pending.find(row => row.id === 'panel-split')?.disabled).toBe(false);
+});
+
+it('distinguishes Full panel from the existing Review expansion and provides a named exit', () => {
+  const commands = (options: Partial<PaletteCommandInput> = {}) => paletteCommands(commandInput(options));
+  expect(commands().some(row => row.id === 'panel-full')).toBe(false);
+  for (const active of [false, true]) {
+    const panelLayouts = { chatOnly: '', split: '', full: { active, shortcut: 'F3' } };
+    const rows = commands({ panelLayouts, reviewExpansion: { expanded: false, shortcut: 'F8' } });
+    const label = active ? 'Exit full panel' : 'Full panel';
+    for (const query of [label, 'panel.focus', 'panel.full']) {
+      expect(filterPaletteCommands(rows, query)[0]).toMatchObject({ id: 'panel-full', label, shortcut: 'F3', disabled: false });
+    }
+    expect(filterPaletteCommands(rows, 'Expand Review')[0]?.id).toBe('expand-review');
+    expect(commands({ panelLayouts, settingsLocked: true }).find(row => row.id === 'panel-full')?.disabled).toBe(true);
+  }
+});
+
 it('offers only the current Review width action with its own shortcut and panel.focus alias', () => {
   const commands = (options: Partial<PaletteCommandInput> = {}) => paletteCommands(commandInput(options));
   expect(commands().some(row => row.id === 'expand-review')).toBe(false);

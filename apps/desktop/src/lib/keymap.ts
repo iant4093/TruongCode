@@ -86,6 +86,9 @@ export type KeymapActionId =
   | 'addFileSelection'
   | 'toggleFiles'
   | 'toggleDock'
+  | 'panelChatOnly'
+  | 'panelSplit'
+  | 'panelFull'
   | 'toggleReview'
   | 'expandReview'
   | 'toggleBrowser'
@@ -247,6 +250,27 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = [
     group: 'general',
     label: 'Toggle workspace dock',
     description: 'Hide the side panel or restore the last open panel',
+    defaults: { mac: [], other: [] },
+  },
+  {
+    id: 'panelChatOnly',
+    group: 'general',
+    label: 'Chat only',
+    description: 'Hide the workspace panel in a wide chat',
+    defaults: { mac: [], other: [] },
+  },
+  {
+    id: 'panelSplit',
+    group: 'general',
+    label: 'Split panel',
+    description: 'Show the last workspace panel beside the chat',
+    defaults: { mac: [], other: [] },
+  },
+  {
+    id: 'panelFull',
+    group: 'general',
+    label: 'Full panel',
+    description: 'Focus the workspace panel above the prompt or return to the previous layout',
     defaults: { mac: [], other: [] },
   },
   {
@@ -1010,6 +1034,7 @@ export const MAX_SEQUENCE_STROKES = 4;
 const NAVIGATION_ACTIONS = new Set<KeymapActionId>([
   'commandPalette', 'searchCommands', 'searchSessions', 'openProject', 'selectProject',
   'toggleHome', 'toggleSidebar', 'openSettings', 'quickOpen', 'toggleFiles', 'toggleDock', 'toggleReview', 'expandReview',
+  'panelChatOnly', 'panelSplit', 'panelFull',
   'findInSession', 'jumpMessage', 'previousMessage', 'nextMessage', 'focusComposer', 'pickModel',
   'goBack', 'goForward', 'nextTab', 'prevTab', 'previousSession', 'nextSession', 'previousUnseen', 'nextUnseen',
   'workerSessions', 'parentSession',

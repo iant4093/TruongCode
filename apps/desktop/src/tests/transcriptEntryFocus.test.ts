@@ -55,6 +55,7 @@ async function mount(screenReader: ScreenReaderPref, system: boolean | Promise<b
   }));
   invoke.mockReset().mockImplementation(async (cmd: string) => {
     switch (cmd) {
+      case 'get_session_archives': return {};
       case 'bootstrap': return page(primary);
       case 'screen_reader_active': return system;
       case 'load_session': return new Promise((resolve) => { finish = () => resolve(page(second)); });

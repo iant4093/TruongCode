@@ -537,6 +537,276 @@ async fn foreground_timeout_partial_output_is_redacted() {
     );
 }
 
+#[derive(Debug)]
+struct CancelDuringPreparation(CancellationToken);
+
+impl EnvSecretProvider for CancelDuringPreparation {
+    fn resolve(&self) -> Result<BTreeMap<String, String>, String> {
+        Ok(BTreeMap::new())
+    }
+
+    fn redaction_values(&self) -> Result<Vec<String>, String> {
+        // Deterministic stop after permission, just before command setup.
+        self.0.cancel();
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn a_directory_changed_during_command_setup_is_not_used_for_launch() {
+    use opencode_tools::bash::with_checked_foreground_launch;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for mut args in [
+        json!({"command":"echo ran > marker.txt","background":true}),
+        json!({"command":"echo ran > marker.txt","yield_ms":100}),
+        json!({"command":"echo ran > marker.txt"}),
+        json!({"command":r#"echo "quoted" > marker.txt"#}),
+    ] {
+        let harness = ShellHarness::new();
+        let ctx = harness.ctx();
+        let path = harness.workspace().join("reviewed");
+        std::fs::create_dir(&path).unwrap();
+        args["workdir"] = json!("reviewed");
+        let checks = AtomicUsize::new(0);
+        let tool = bash(None, Some(harness.log_root()));
+        let result = with_checked_foreground_launch(
+            tool.execute(args.clone(), &ctx),
+            move || {
+                if checks.fetch_add(1, Ordering::Relaxed) == 1 {
+                    std::fs::remove_dir(&path).unwrap();
+                }
+                true
+            },
+            || panic!("started a command after the approved directory was removed"),
+        )
+        .await;
+        assert!(
+            matches!(&result,Err(ToolError::InvalidInput(msg)) if msg.contains("working directory changed")),
+            "{args}: {result:?}"
+        );
+        assert!(BackgroundShells::global().is_empty(ctx.session_id));
+        assert!(!harness.log_root().exists());
+    }
+}
+
+#[test]
+fn retiring_a_log_preserves_a_replacement_file_and_cannot_reopen_after_close() {
+    use opencode_core::background_shells::ShellEntry;
+    use std::fs::OpenOptions;
+
+    let h = ShellHarness::new();
+    let job = ShellEntry::new(h.session, h.workspace(), "test", None);
+    let writer = job.create_log(&h.log_root(), OpenOptions::new()).unwrap();
+    let path = job.log_path().unwrap();
+    let moved = path.with_extension("saved");
+    std::fs::rename(path, &moved).unwrap();
+    std::fs::write(path, "new owner").unwrap();
+    job.discard_log();
+    drop(writer);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "new owner");
+    assert!(moved.is_file());
+    assert!(job.create_log(&h.log_root(), OpenOptions::new()).is_err());
+    let late = ShellEntry::new(h.session, h.workspace(), "late", None);
+    late.discard_log();
+    assert!(late.create_log(&h.log_root(), OpenOptions::new()).is_err());
+    assert!(late.log_path().is_none());
+}
+
+#[test]
+fn a_display_path_never_authorizes_removing_an_unrelated_log() {
+    use opencode_core::background_shells::{shell_log_path, ShellEntry};
+
+    let h = ShellHarness::new();
+    let recorded = ShellEntry::new(h.session, h.workspace(), "display", None);
+    let path = shell_log_path(&h.log_root(), h.session, recorded.id()).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    recorded.set_log_path(path.clone());
+    std::fs::write(&path, "later file").unwrap();
+    recorded.discard_log();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "later file");
+    let other = ShellEntry::new(h.session, h.workspace(), "other", None);
+    other.set_log_path(path.clone());
+    other.discard_log();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "later file");
+}
+
+#[test]
+fn concurrent_log_creation_and_last_file_cleanup_preserve_the_new_writer() {
+    use opencode_core::background_shells::{session_log_dir, ShellEntry};
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    let h = ShellHarness::new();
+    let root = h.log_root();
+    let dir = session_log_dir(&root, h.session);
+    for _ in 0..12 {
+        let old = ShellEntry::new(h.session, h.workspace(), "before", None);
+        let next = ShellEntry::new(h.session, h.workspace(), "after", None);
+        drop(old.create_log(&root, OpenOptions::new()).unwrap());
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                old.discard_log();
+            });
+            start.wait();
+            let mut file = next.create_log(&root, OpenOptions::new()).unwrap();
+            file.write_all(b"new log").unwrap();
+        });
+        assert!(!old.log_path().unwrap().exists());
+        assert_eq!(
+            std::fs::read_to_string(next.log_path().unwrap()).unwrap(),
+            "new log"
+        );
+        next.discard_log();
+        assert!(!dir.exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn retired_output_never_follows_a_replaced_private_directory() {
+    use opencode_core::background_shells::{session_log_dir, ShellEntry};
+    use std::fs::OpenOptions;
+    let h = ShellHarness::new();
+    let root = h.log_root();
+    let dir = session_log_dir(&root, h.session);
+    let job = ShellEntry::new(h.session, h.workspace(), "original", None);
+    drop(job.create_log(&root, OpenOptions::new()).unwrap());
+    let path = job.log_path().unwrap();
+    let moved = h.workspace().join("retained");
+    std::fs::rename(&dir, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &dir).unwrap();
+    job.discard_log();
+    assert!(moved.join(path.file_name().unwrap()).is_file());
+    let new = ShellEntry::new(h.session, h.workspace(), "new", None);
+    assert!(new.create_log(&root, OpenOptions::new()).is_err());
+    assert_eq!(std::fs::read_dir(&moved).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn failed_start_keeps_the_oldest_notice_and_its_full_log() {
+    use opencode_core::background_shells::{
+        shell_log_path, ShellCompletion, ShellEntry, ShellStatus, MAX_SHELLS_PER_SESSION,
+    };
+    let harness = ShellHarness::new();
+    let ctx = harness.ctx();
+    let registry = BackgroundShells::global();
+    let finish = |entry: &ShellEntry| {
+        entry.finish(ShellCompletion {
+            status: ShellStatus::Exited,
+            exit_code: Some(0),
+            signal: None,
+            completed_at: entry.started_at() + 1,
+        })
+    };
+    let entry = || {
+        Arc::new(ShellEntry::new(
+            ctx.session_id,
+            harness.workspace(),
+            "test",
+            None,
+        ))
+    };
+    let old = entry();
+    let path = shell_log_path(&harness.log_root(), ctx.session_id, old.id()).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "previous output").unwrap();
+    old.set_log_path(path.clone());
+    registry.register(old.clone()).unwrap();
+    finish(&old);
+    for _ in 1..MAX_SHELLS_PER_SESSION {
+        registry.register(entry()).unwrap();
+    }
+    let tool = bash(
+        Some(Arc::new(CancelDuringPreparation(ctx.cancel.clone()))),
+        Some(harness.log_root()),
+    );
+    let result = tool
+        .execute(json!({"command":"echo ignored","background":true}), &ctx)
+        .await;
+    assert!(matches!(result, Err(ToolError::Cancelled)));
+    assert_eq!(registry.len(ctx.session_id), MAX_SHELLS_PER_SESSION);
+    assert!(Arc::ptr_eq(&registry.list(ctx.session_id)[0], &old));
+    assert_eq!(registry.pending_notice_count(ctx.session_id), 1);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous output");
+    registry
+        .reserve_start(ctx.session_id, harness.workspace())
+        .unwrap()
+        .register(entry())
+        .unwrap();
+    assert!(!path.exists());
+    for job in registry.list(ctx.session_id) {
+        finish(&job);
+    }
+    registry.remove_finished(ctx.session_id);
+}
+
+#[tokio::test]
+async fn shutting_down_a_workspace_during_preparation_withdraws_only_that_launch() {
+    #[derive(Debug)]
+    struct Shutdown(PathBuf);
+    impl EnvSecretProvider for Shutdown {
+        fn resolve(&self) -> Result<BTreeMap<String, String>, String> {
+            BackgroundShells::global().request_kill_workspace(&self.0);
+            Ok(BTreeMap::new())
+        }
+    }
+    for args in [
+        json!({"command":"echo ran > marker","background":true}),
+        json!({"command":"echo ran > marker","yield_ms":100}),
+    ] {
+        let harness = ShellHarness::new();
+        let ctx = harness.ctx();
+        let tool = bash(
+            Some(Arc::new(Shutdown(ctx.workspace_root.clone()))),
+            Some(harness.log_root()),
+        );
+        let result = tool.execute(args, &ctx).await;
+        assert!(matches!(result, Err(ToolError::Cancelled)), "{result:?}");
+        assert!(!ctx.cancel.is_cancelled());
+        assert!(!harness.log_root().exists());
+        assert!(!harness.workspace().join("marker").exists());
+        assert!(BackgroundShells::global().is_empty(ctx.session_id));
+    }
+}
+
+#[tokio::test]
+async fn stopping_during_command_preparation_never_spawns_or_reserves_a_shell() {
+    for args in [
+        json!({"command":"echo ran > marker.txt","background":true}),
+        json!({"command":"echo ran > marker.txt","yield_ms":100}),
+        json!({"command":"echo ran > marker.txt"}),
+        json!({"command":r#"echo "quoted" > marker.txt"#}),
+    ] {
+        let harness = ShellHarness::new();
+        let ctx = harness.ctx();
+        let tool = bash(
+            Some(Arc::new(CancelDuringPreparation(ctx.cancel.clone()))),
+            Some(harness.log_root()),
+        );
+        let registry = BackgroundShells::global();
+        let result = tool.execute(args.clone(), &ctx).await;
+        let registered = !registry.is_empty(ctx.session_id);
+        if registered {
+            registry
+                .shutdown_session(ctx.session_id, Duration::from_secs(3))
+                .await;
+        }
+        assert!(ctx.cancel.is_cancelled());
+        assert!(
+            matches!(result, Err(ToolError::Cancelled)),
+            "{args}: {result:?}"
+        );
+        assert!(!registered, "{args}");
+        assert!(!harness.workspace().join("marker.txt").exists(), "{args}");
+        assert!(!harness.log_root().exists(), "{args}");
+        assert!(registry
+            .reserve_worktree_removal(harness.workspace())
+            .is_some());
+    }
+}
+
 #[tokio::test]
 async fn a_corrupt_secrets_provider_fails_the_shell_cleanly_without_spawning() {
     let harness = ShellHarness::new();

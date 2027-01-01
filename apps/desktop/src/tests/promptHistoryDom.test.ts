@@ -630,6 +630,7 @@ describe('plain Up and Down sent-prompt recall', () => {
     const fallback = host.invoke.getMockImplementation()!;
     let finish!: () => void;
     host.invoke.mockImplementation(async (cmd: string, args: { sessionId: string }) => {
+      if (cmd === 'get_session_archives') return {};
       if (cmd === 'bootstrap') return board(shown);
       if (cmd === 'load_session') {
         if (args.sessionId === shown.id) return board(shown);

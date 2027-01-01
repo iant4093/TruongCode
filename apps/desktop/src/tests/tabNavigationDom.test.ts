@@ -47,6 +47,7 @@ beforeEach(() => {
   queue.length = 0;
   host.invoke.mockReset().mockImplementation(async (name: string, args?: { sessionId: string }) => {
     switch (name) {
+      case 'get_session_archives': return {};
       case 'bootstrap': return display(alpha);
       case 'load_session': {
         const target = sessions.find((s) => s.id === args?.sessionId);
@@ -109,6 +110,36 @@ async function finish(expected: typeof alpha, result?: Reply | 'fail') {
   });
 }
 
+describe('saved tabs on a live host', () => {
+  it.each(['rejected', 'malformed', 'array', 'invalid id'])(
+    'requires a fresh selection after retrying a %s archive read', async reason => {
+      let release!: (rows: Record<string, boolean>) => void;
+      const retry = new Promise<Record<string, boolean>>(done => { release = done; });
+      const archives = vi.fn(async () => {
+        if (archives.mock.calls.length > 1) return retry;
+        if (reason === 'rejected') throw new Error('Unavailable');
+        if (reason === 'array') return [];
+        return reason === 'malformed' ? { [beta.id]: 'false' } : { unknown: false };
+      });
+      const initial = host.invoke.getMockImplementation()!;
+      host.invoke.mockImplementation((name, args) => name === 'get_session_archives' ? archives() : initial(name, args));
+      await mount();
+      await next();
+      await act(async () => tab('Beta2').click());
+      expect(archives).toHaveBeenCalledTimes(2);
+      expect(active()).toBe('Alpha');
+      expect(composer().value).toBe('A draft');
+      expect(loads()).toEqual([]);
+      await act(async () => release({ [beta.id]: false }));
+      expect(loads()).toEqual([]);
+      await act(async () => tab('Beta2').click());
+      await finish(beta);
+      expect(active()).toBe('Beta2');
+      expect(composer().value).toBe('B draft');
+    },
+  );
+});
+
 describe('resume the previous primary chat', () => {
   const previousKey = 'truongcode.previous-tab.v1';
   const duplicate = 'tab:' + alpha.id + '~2';
@@ -152,6 +183,35 @@ describe('resume the previous primary chat', () => {
       await launch();
     };
   }
+
+  it.each(['top', 'side'])('checks saved views before restoring a tab by click or keyboard in %s', async layout => {
+    let release!: (rows: Record<string, boolean>) => void;
+    const read = new Promise<Record<string, boolean>>(done => { release = done; });
+    const initial = host.invoke.getMockImplementation()!;
+    let checking = false;
+    host.invoke.mockImplementation((name, args) =>
+      name === 'get_session_archives' && checking ? read : initial(name, args));
+    const restart = await saveView(layout);
+    checking = true;
+    await restart();
+    const saved = loadPreferences().openTabs;
+    await act(async () => tab(duplicate).click());
+    await previous();
+    await digit(1);
+    expect(loads()).toEqual([]);
+    expect(loadPreferences().openTabs).toEqual(saved);
+    expect(loadPreferences().activeTabId).toBeNull();
+    expect(resume()).toBeUndefined();
+    await act(async () => release({ [alpha.id]: true }));
+    expect(tab(duplicate)).toBeNull();
+    expect(tab('tab:' + alpha.id)).toBeNull();
+    expect(loads()).toEqual([]);
+    expect(loadDrafts()[draftStorageKey(alpha.id)]).toBe('Retained Alpha draft');
+    expect(composer().value).toBe('');
+    await digit(1);
+    await finish(beta);
+    expect(loads()).toEqual([beta.id]);
+  });
 
   it.each(['top', 'side', 'inbox'])('resumes the exact duplicate once in %s after a deliberate click', async layout => {
     const restart = await saveView(layout);
@@ -303,6 +363,84 @@ describe('resume the previous primary chat', () => {
     root = createRoot(container);
     expect(localStorage.getItem(previousKey)).toBe(receipt);
     expect(loadPreferences().activeTabId).toBe(newer.id);
+    expect(loads()).toEqual([]);
+  });
+});
+
+describe('returning to the current chat after browsing the tab strip', () => {
+  it.each([0, 1])('reveals only the current duplicate without taking focus (click detail %s)', async detail => {
+    await mount();
+    await act(async () => tab('Beta2').click());
+    await finish(beta);
+    expect(active()).toBe('Beta2');
+    const strip = tab('Beta2').parentElement!;
+    Object.defineProperties(strip, {
+      offsetWidth: { value: 200 }, clientWidth: { value: 200 }, scrollWidth: { value: 600 },
+    });
+    strip.getBoundingClientRect = () => new DOMRect(20, 10, 240, 30);
+    for (const [index, row] of Array.from(strip.querySelectorAll<HTMLElement>('[role=tab]')).entries()) {
+      row.getBoundingClientRect = () => new DOMRect(20 + (index * 100 - strip.scrollLeft) * 1.2, 10, 120, 30);
+    }
+    const selected = tab('Beta2');
+    const row = container.querySelector<HTMLButtonElement>('.session-row[data-session-id="' + beta.id + '"]')!;
+    const field = composer();
+    strip.scrollLeft = 0;
+    const original = loadPreferences().openTabs;
+    await act(async () => {
+      field.focus();
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, 'Draft in progress');
+      field.dispatchEvent(new InputEvent('input', { bubbles: true }));
+    });
+    expect(strip.scrollLeft).toBe(0);
+    expect(loadPreferences().openTabs).toEqual(original);
+    expect(selected.getBoundingClientRect().left).toBeGreaterThan(strip.getBoundingClientRect().right);
+    await act(async () => {
+      field.setSelectionRange(2, 5);
+      if (!detail) row.focus();
+      row.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail }));
+    });
+    const bounds = strip.getBoundingClientRect();
+    expect(selected.getBoundingClientRect().left).toBeGreaterThanOrEqual(bounds.left);
+    expect(selected.getBoundingClientRect().right).toBeLessThanOrEqual(bounds.right);
+    const updated = loadPreferences().openTabs;
+    expect(updated.filter(item => item.id !== 'Beta2')).toEqual(original.filter(item => item.id !== 'Beta2'));
+    expect(updated.find(item => item.id === 'Beta2')!.lastUsedAt)
+      .toBeGreaterThan(original.find(item => item.id === 'Beta2')!.lastUsedAt!);
+    expect(active()).toBe('Beta2');
+    expect(document.activeElement).toBe(detail ? field : row);
+    expect([field.selectionStart, field.selectionEnd]).toEqual([2, 5]);
+    expect(composer().value).toBe('Draft in progress');
+    expect(loads()).toEqual([beta.id]);
+  });
+
+  it.each(['workspace', 'created', 'parent'])('leaves an ambiguous current view untouched after a %s change', async change => {
+    const initial = host.invoke.getMockImplementation()!;
+    host.invoke.mockImplementation((name, args) => name === 'get_home_overview' ? Promise.resolve({
+      workspace_path: '/work/demo', projects: [], sessions: [{
+        ...alpha, workspace_path: change === 'workspace' ? '/work/other' : '/work/demo',
+        created_at: alpha.created_at + (change === 'created' ? 1 : 0), parent_id: change === 'parent' ? beta.id : null,
+      }],
+    }) : initial(name, args));
+    await mount();
+    const original = loadPreferences().openTabs;
+    const row = container.querySelector<HTMLButtonElement>('.session-row.is-active')!;
+    await act(async () => row.click());
+    expect(loadPreferences().openTabs).toEqual(original);
+    expect(active()).toBe('Alpha');
+    expect(composer().value).toBe('A draft');
+    expect(loads()).toEqual([]);
+  });
+
+  it('does not treat a multi-selection gesture as returning to the chat', async () => {
+    await mount();
+    const original = loadPreferences().openTabs;
+    const row = container.querySelector<HTMLButtonElement>('.session-row.is-active')!;
+    await act(async () => {
+      row.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true, detail: 1 }));
+    });
+    expect(loadPreferences().openTabs).toEqual(original);
+    expect(active()).toBe('Alpha');
+    expect(composer().value).toBe('A draft');
     expect(loads()).toEqual([]);
   });
 });

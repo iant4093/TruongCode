@@ -96,6 +96,7 @@ beforeEach(() => {
   bridge.agent = null;
   bridge.invoke.mockReset().mockImplementation(async (cmd: string, args: unknown) => {
     switch (cmd) {
+      case 'get_session_archives': return {};
       case 'bootstrap':
       case 'load_session': return board;
       case 'prepare_session_rewind': return prepare(args);
