@@ -296,7 +296,17 @@ fn review_file(mode: &str) {
             &["Read this file?", "draft notes/one.txt"],
             &["permission required", BODY],
         );
+        // Resizing invalidates the painted confirmation. ConPTY can deliver a
+        // following key in that same batch, when the app must ignore it.
+        // Observe a distinct, unreadable frame first so old screen contents
+        // cannot satisfy the wait for the newly painted path and action.
+        term.resize(size(28, 36));
+        term.screen(&["Enlarge this window"], &["permission required", BODY]);
         term.resize(if approve { size(27, 112) } else { size(29, 96) });
+        term.screen(
+            &["Read this file?", "draft notes/one.txt", "Nothing is sent."],
+            &["Enlarge this window", "permission required", BODY],
+        );
         term.send(b"\r");
         term.screen(&["permission required", "one.txt"], &[BODY]);
         assert!(!String::from_utf8_lossy(&term.bytes).contains(BODY));
