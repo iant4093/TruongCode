@@ -294,3 +294,90 @@ async fn paged_directory_filter_requires_an_unobscured_selection_and_never_execu
     assert!(host.state.composer.history().is_empty() && endpoint.turn_requests().is_empty());
     endpoint.shutdown();
 }
+
+#[tokio::test]
+async fn reference_parent_rechecks_each_level_after_preview_or_filter_and_stops_at_the_alias() {
+    let endpoint = MockAnthropic::start().await;
+    let f = fixture(&endpoint, "ask");
+    let mut host = test_host(&f).await;
+    let draft = "/reference manual/pages/Guide one.md#1-2";
+    submit_draft(&mut host, draft).await;
+    finish(&mut host).await;
+    grant(&mut host, "manual/pages/Guide one.md").await;
+    let first = review(&host).ticket.id;
+    let tiny = display(&mut host, 26, 7);
+    assert!(!tiny.contains("ONLY_REFERENCE_BODY"));
+    host_key_plain(&mut host, KeyCode::Left).await;
+    assert_eq!(review(&host).ticket.id, first);
+    let normal = display(&mut host, 110, 25);
+    assert!(
+        normal.contains("Left parent folder") && normal.contains("ONLY_REFERENCE_BODY"),
+        "{normal}"
+    );
+    host_key(&mut host, KeyCode::Left, KeyModifiers::ALT).await;
+    host.handle_terminal_event(Event::Key(KeyEvent::new_with_kind(
+        KeyCode::Left,
+        KeyModifiers::NONE,
+        crossterm::event::KeyEventKind::Repeat,
+    )))
+    .await;
+    assert_eq!(review(&host).ticket.id, first);
+
+    host_key(&mut host, KeyCode::Char('f'), KeyModifiers::CONTROL).await;
+    assert!(display(&mut host, 110, 25).contains("Find in preview"));
+    host_key_plain(&mut host, KeyCode::Left).await;
+    assert_eq!(review(&host).ticket.id, first);
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert!(display(&mut host, 110, 25).contains("Left parent folder"));
+    host_key_plain(&mut host, KeyCode::Left).await;
+    finish(&mut host).await;
+    let second = review(&host).ticket.id;
+    assert_ne!(second, first);
+    assert!(matches!(review(&host).phase, Phase::Confirm));
+    assert_eq!(review(&host).ticket.path, "manual/pages/");
+    assert!(host.state.pending_permission.is_none());
+    host_key_plain(&mut host, KeyCode::Left).await;
+    assert_eq!(review(&host).ticket.id, second);
+    grant(&mut host, "manual/pages/").await;
+    browse(&mut host).await;
+    host_type(&mut host, "one").await;
+    assert!(display(&mut host, 110, 25).contains("Left parent folder"));
+    host_key_plain(&mut host, KeyCode::Left).await;
+    finish(&mut host).await;
+    assert!(matches!(review(&host).phase, Phase::Confirm));
+    assert!(review(&host).buffered.is_empty());
+    let third = review(&host).ticket.id;
+    assert_ne!(third, second);
+    assert_eq!(review(&host).ticket.path, "manual");
+    assert!(!display(&mut host, 110, 25).contains("Left parent folder"));
+    host_key_plain(&mut host, KeyCode::Left).await;
+    assert_eq!(review(&host).ticket.id, third);
+    grant(&mut host, "manual").await;
+    assert!(display(&mut host, 110, 25).contains("pages/"));
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    assert_eq!(host.state.composer.text(), draft);
+    assert!(host.state.composer.history().is_empty() && host.state.transcript.is_empty());
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn reference_parent_cannot_follow_an_alias_replacement_from_a_confirmation() {
+    let endpoint = MockAnthropic::start().await;
+    let f = fixture(&endpoint, "allow");
+    let mut host = test_host(&f).await;
+    submit_draft(&mut host, COMMAND).await;
+    finish(&mut host).await;
+    assert!(display(&mut host, 110, 25).contains("Left parent folder"));
+    // The same spelling now refers to the checkout's own folder.
+    f.write_global_config("[permissions]\nread='allow'\n");
+    host_key_plain(&mut host, KeyCode::Left).await;
+    finish(&mut host).await;
+    assert!(matches!(review(&host).phase, Phase::Failed(_)));
+    let view = display(&mut host, 110, 25);
+    assert!(!view.contains("PROJECT_BODY") && !view.contains("Page.md"));
+    assert!(host.state.pending_permission.is_none());
+    assert_eq!(host.state.composer.text(), COMMAND);
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}

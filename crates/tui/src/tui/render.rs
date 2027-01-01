@@ -4754,7 +4754,7 @@ fn footer_with_hint(
             }
             add_completion_hint(state, &mut spans, "Esc", "close", theme);
             if !ranged && folder.is_none() && !worker {
-                add_key_hint(&mut spans, "#2-8", "choose lines", theme);
+                add_key_hint(&mut spans, "#2-8 or :7", "choose lines", theme);
             }
             if state.view.mouse_capture
                 && (!matches.is_empty() || worker)

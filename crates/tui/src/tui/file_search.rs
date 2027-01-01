@@ -29,6 +29,15 @@ pub(super) fn valid_query(query: &str) -> bool {
         || (query.len() <= MAX_QUERY && valid_relative(query.strip_suffix('/').unwrap_or(query)))
 }
 
+// A colon is never valid in the actual indexed filename. Accept it
+// only as part of a complete, validated source position in the picker.
+fn valid_mention(query: &str) -> bool {
+    valid_query(query)
+        || (query.len() <= MAX_QUERY
+            && query.contains(':')
+            && matches!(parse(query).1, Some(Ok(_))))
+}
+
 /// Search and line review both resolve relative names from the same root.
 /// The chat's current directory may point at a different subtree after /cd.
 pub(super) fn workspace_context(runner: &AgentRunner, call_id: String) -> ToolContext {
@@ -145,7 +154,7 @@ pub(super) fn rank_picker(
     folder: Option<&str>,
     folders_only: bool,
 ) -> Vec<FileMatch> {
-    if !valid_query(query) {
+    if !valid_mention(query) || (folders_only && !valid_query(query)) {
         return Vec::new();
     }
     let (base, ranged) = mention_query(query);
@@ -192,9 +201,10 @@ pub(super) fn rank_picker(
 pub(super) fn mention_query(query: &str) -> (&str, bool) {
     // A hash in a directory name is literal. Only the final segment
     // can carry a request to review file lines.
-    if query
-        .rsplit_once('#')
-        .is_some_and(|(_, suffix)| suffix.contains('/'))
+    if !query.contains(':')
+        && query
+            .rsplit_once('#')
+            .is_some_and(|(_, suffix)| suffix.contains('/'))
     {
         return (query, false);
     }
@@ -492,7 +502,7 @@ impl AppState {
         let directory = self.file_menu.directory;
         if !self.prompt_available()
             || self.worker_parent.is_some()
-            || !directory && !valid_query(query)
+            || !directory && !valid_mention(query)
         {
             return None;
         }

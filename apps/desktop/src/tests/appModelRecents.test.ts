@@ -273,6 +273,119 @@ it('excludes an effort-only preset and includes a preset that explicitly changes
   expect(loadRecentModels()).toEqual([selection]);
 });
 
+describe('Model choices shared between windows', () => {
+  const star = '[data-favourite-for="' + selection.id + '"]';
+  const row = '[data-model-id="' + selection.id + '"]';
+  const use = '[data-preset-slot="1"] .preset-use';
+  const preset = { slot: 1, modelId: selection.id, provider: selection.provider, effort: null };
+  const local = { ...preset, modelId: owner.model_id, provider: models[0].provider };
+  const external = (changes: object) => {
+    const previous = JSON.parse(localStorage.getItem(PREFS_STORAGE_KEY) ?? '{}');
+    const value = JSON.stringify({ ...previous, ...changes });
+    localStorage.setItem(PREFS_STORAGE_KEY, value);
+    return value;
+  };
+  const changed = (newValue: string | null, key: string | null = PREFS_STORAGE_KEY) => act(async () => {
+    window.dispatchEvent(new StorageEvent('storage', { key, newValue }));
+  });
+  const draft = () => host.querySelector<HTMLTextAreaElement>('.composer-input')!;
+
+  it('updates an open picker from the latest saved values without selecting a model or touching the draft', async () => {
+    await mount();
+    await act(async () => {
+      draft().focus();
+      setFieldValue(draft(), 'Keep this draft', 15);
+    });
+    await open();
+    expect(get(star).getAttribute('aria-pressed')).toBe('false');
+    const old = external({ hiddenModels: [selection.id] });
+    const latest = external({ hiddenModels: [], favouriteModels: [selection.id], modelPresets: [preset] });
+    await changed(old);
+    expect(get(star).getAttribute('aria-pressed')).toBe('true');
+    expect(get('.model-picker-row.is-active').dataset.modelId).toBe(owner.model_id);
+    expect(localStorage.getItem(PREFS_STORAGE_KEY)).toBe(latest);
+    await click('.model-picker-action');
+    expect(get(use).title).toBe(selection.id);
+    expect(get(use).disabled).toBe(false);
+    await changed(external({ hiddenModels: [selection.id] }));
+    expect(get(use).disabled).toBe(true);
+    await changed(external({ hiddenModels: [], modelPresets: [local] }));
+    expect(get(use).title).toBe(owner.model_id);
+    localStorage.clear();
+    await changed(null, null);
+    expect(get(use).disabled).toBe(true);
+    expect(get(use).textContent).toContain('Empty');
+    expect(localStorage.getItem(PREFS_STORAGE_KEY)).toBeNull();
+    expect(draft().value).toBe('Keep this draft');
+    expect(native.change).not.toHaveBeenCalled();
+  });
+
+  it('recovers missed hide and unhide events on focus and ignores a broken record', async () => {
+    await mount();
+    await open();
+    expect(get(row)).not.toBeNull();
+    external({ hiddenModels: [selection.id] });
+    await act(async () => { window.dispatchEvent(new FocusEvent('focus')); });
+    expect(get(row)).toBeNull();
+    localStorage.setItem(PREFS_STORAGE_KEY, '{');
+    await changed('{');
+    expect(get(row)).toBeNull();
+    localStorage.removeItem(PREFS_STORAGE_KEY);
+    await changed(null);
+    expect(get(row)).not.toBeNull();
+    expect(native.change).not.toHaveBeenCalled();
+  });
+
+  it('retires the pressed preset row when its ownership changes during a held click', async () => {
+    external({ modelPresets: [preset] });
+    await mount();
+    await open();
+    await click('.model-picker-action');
+    const held = get(use);
+    await act(async () => {
+      held.focus();
+      held.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+    });
+    expect(document.activeElement).toBe(held);
+    await changed(external({ favouriteModels: [selection.id] }));
+    expect(get(use)).toBe(held);
+    expect(document.activeElement).toBe(held);
+    await changed(external({ modelPresets: [local] }));
+    expect(held.isConnected).toBe(false);
+    expect(document.activeElement).toBe(get('[aria-label="Back to models"]'));
+    await act(async () => { held.click(); });
+    expect(native.change).not.toHaveBeenCalled();
+    expect(get(use).title).toBe(owner.model_id);
+  });
+
+  it.each(['Use', 'Replace', 'Clear'])('rejects %s against a replaced profile before its event arrives', async action => {
+    external({ modelPresets: [preset] });
+    await mount();
+    await open();
+    await click('.model-picker-action');
+    expect(get(use).title).toBe(selection.id);
+    const latest = external({ modelPresets: [local] });
+    await click(action === 'Use' ? use : '[aria-label="' + action + ' preset 1"]');
+    expect(get(use).title).toBe(owner.model_id);
+    expect(localStorage.getItem(PREFS_STORAGE_KEY)).toBe(latest);
+    expect(native.change).not.toHaveBeenCalled();
+  });
+
+  it('does not unstar a newly starred route or pick a model hidden just before a click', async () => {
+    await mount();
+    await open();
+    const marked = external({ favouriteModels: [selection.id] });
+    await click(star);
+    expect(localStorage.getItem(PREFS_STORAGE_KEY)).toBe(marked);
+    expect(get(star).getAttribute('aria-pressed')).toBe('true');
+    const hidden = external({ hiddenModels: [selection.id] });
+    await click(row);
+    expect(get(row)).toBeNull();
+    expect(localStorage.getItem(PREFS_STORAGE_KEY)).toBe(hidden);
+    expect(native.change).not.toHaveBeenCalled();
+  });
+});
+
 const inspect = vi.fn();
 const prepare = vi.fn();
 const complete = vi.fn();

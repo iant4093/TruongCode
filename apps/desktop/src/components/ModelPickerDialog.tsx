@@ -318,6 +318,12 @@ export function ModelPickerDialog({
     choice?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   }, [revealEffort]);
 
+  useLayoutEffect(() => {
+    if (showPresets && presetSlot !== null && document.activeElement === document.body) {
+      presetBack.current?.focus({ preventScroll: true });
+    }
+  }, [showPresets, presetSlot, presets?.choices]);
+
   useEffect(() => {
     if (showPresets) presetBack.current?.focus();
     else inputRef.current?.focus();
@@ -651,7 +657,9 @@ export function ModelPickerDialog({
               {slots.map(({ slot, item, reason }) => {
                 const label = item?.label ?? 'Empty';
                 return (
-                  <div className="preset-row" key={slot} data-preset-slot={slot}
+                  // Replace the pressed control if a different window updates
+                  // this slot between pointer down and release.
+                  <div className="preset-row" key={JSON.stringify([slot, item?.preset, reason])} data-preset-slot={slot}
                     data-active={chosen?.slot === slot || undefined}
                     onFocusCapture={() => setPresetSlot(slot)}
                     onMouseMove={(event) => { if (!event.buttons && changedPoint(event) && chosen?.slot !== slot) setPresetSlot(slot); }}>
@@ -966,7 +974,7 @@ export function ModelPickerDialog({
                         ].filter(Boolean).join(' · ');
                         return (
                           <div
-                            key={JSON.stringify([row.provider, row.id])}
+                            key={JSON.stringify([row.provider, row.id, row.favourite])}
                             className={active ? 'model-picker-entry is-active' : 'model-picker-entry'}
                             style={section.position?.(index)}
                             onMouseMove={(event) => hoverRow(event, row, index)}

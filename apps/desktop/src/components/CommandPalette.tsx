@@ -392,7 +392,7 @@ export function CommandPalette({
   onCommand: (id: PaletteCommandId, fileQuery?: string) => void;
   onOpenSession: (sessionId: string) => void;
   /** T69: open a workspace-relative file from the Files section in the read-only viewer. */
-  onOpenFile: (path: string, line?: number, column?: number) => void;
+  onOpenFile: (path: string, line?: number, column?: number, endLine?: number) => void;
   /** T69: workspace file search (injectable for tests); defaults to the Tauri command. */
   searchFiles?: (query: string, limit: number) => Promise<WorkspaceFileMatch[]>;
 } & PaletteScope) {
@@ -979,6 +979,7 @@ export function CommandPalette({
           document.hidden || !optionVisible(entry))) return;
       const position = fileQueryPosition(positionText, fileTarget, entry.file);
       if (!position) onOpenFile(entry.file.path);
+      else if (position.endLine !== undefined) onOpenFile(entry.file.path, position.line, undefined, position.endLine);
       else if (position.column === undefined) onOpenFile(entry.file.path, position.line);
       else onOpenFile(entry.file.path, position.line, position.column);
     } else if (entry.verified) {

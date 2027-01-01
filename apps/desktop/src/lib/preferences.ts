@@ -916,6 +916,20 @@ export function savePreferenceEdit(
   }
 }
 
+/** Sibling windows share the model list and numbered shortcuts. Keep
+ * the previous arrays when unchanged so an unrelated write does not retire
+ * an in-progress provider review or a picker selection. */
+export function refreshModelPreferences(
+  previous: UiPreferences, latest = currentPreferences(),
+): UiPreferences {
+  if (!latest) return previous;
+  let next = previous;
+  for (const key of ['hiddenModels', 'favouriteModels', 'modelPresets'] as const) {
+    if (!sameValue(previous[key], latest[key])) next = { ...next, [key]: latest[key] };
+  }
+  return next;
+}
+
 /** Offer the current values for a deliberate retry after a conflict. Leave
  * navigation, shortcuts and tab receipts under their own ownership checks. */
 export function refreshPreferenceEdit(

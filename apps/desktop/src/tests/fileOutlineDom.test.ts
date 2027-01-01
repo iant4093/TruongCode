@@ -3,6 +3,7 @@ import { act, createElement, type ComponentProps } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { selectedPoint } from '../lib/fileDefinition';
+import { SourceJumpHistory, type SourceStep } from '../lib/sourceJumpHistory';
 import { FileViewer } from '../components/FileViewer';
 import {
   cancelWorkspaceFileSymbols, openWorkspaceDefinition, workspaceFileDefinitions, workspaceFileSymbols, workspaceFileStat, type FileSymbols, type WorkspaceFileContent,
@@ -104,6 +105,41 @@ it('never loads on render, disclosure, Escape, or with missing proof or missing 
   }
   expect(lookup).not.toHaveBeenCalled();
   expect(cancel).not.toHaveBeenCalled();
+});
+
+it('requires a deliberate plain activation before sending the outline to a server', async () => {
+  await draw();
+  await click(toggle);
+  const button = get(load)!;
+  expect(document.activeElement).toBe(button);
+  const modifiers = [{ metaKey: true }, { ctrlKey: true }, { altKey: true }, { shiftKey: true }];
+  for (const input of ['Enter', ' ']) {
+    for (const flags of [...modifiers, { repeat: true }, { isComposing: true }, { keyCode: 229 }]) {
+      expect(await key(input, flags)).toBe(true);
+    }
+    // The browser supplies the native click for unmodified Enter or Space.
+    expect(await key(input)).toBe(false);
+  }
+  const press = (flags: MouseEventInit) => button.dispatchEvent(new MouseEvent('mousedown', {
+    bubbles: true, cancelable: true, detail: 1, ...flags,
+  }));
+  expect(press({})).toBe(true);
+  expect(press({ button: 2 })).toBe(true);
+  button.blur();
+  expect(press({ shiftKey: true })).toBe(true);
+  button.focus();
+  for (const flags of [...modifiers, { detail: 2 }]) expect(press(flags)).toBe(false);
+  for (const flags of [...modifiers, { button: 1 }, { button: 2 }, { detail: 2 }]) {
+    await act(async () => { button.dispatchEvent(new MouseEvent('click', { bubbles: true, ...flags })); });
+  }
+  const cancelled = new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 });
+  cancelled.preventDefault();
+  await act(async () => { button.dispatchEvent(cancelled); });
+  expect(lookup).not.toHaveBeenCalled();
+  expect(document.activeElement).toBe(button);
+  await click(load);
+  expect(lookup).toHaveBeenCalledOnce();
+  expect(document.activeElement).toBe(filter());
 });
 
 it('holds the outline while the normal old-size probe refreshes stale text', async () => {
@@ -274,6 +310,49 @@ it.each(['watch', 'workspace', 'session', 'snapshot', 'suspend', 'owner', 'unmou
   },
 );
 
+it.each(['active', 'other control', 'blur', 'left', 'background', 'modal', 'owner', 'session', 'tabs', 'unrelated render'])(
+  'restores the selected tab only for a watched, focused lookup (%s)', async state => {
+    const focused = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    const overlay = document.createElement('div');
+    let finish!: (result: FileSymbols) => void;
+    lookup.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    try {
+      await draw();
+      await click(toggle);
+      await click(load);
+      const tab = get('.file-tabs [aria-selected=true]')!;
+      const close = get('.file-viewer-close')!;
+      expect(get(panel)?.contains(document.activeElement)).toBe(true);
+      if (state === 'other control') await act(async () => close.focus());
+      if (state === 'blur') await act(async () => { window.dispatchEvent(new Event('blur')); });
+      if (state === 'left') await act(async () => { (document.activeElement as HTMLElement).blur(); });
+      if (state === 'background') focused.mockReturnValue(false);
+      if (state === 'modal') {
+        overlay.setAttribute('aria-modal', 'true');
+        document.body.append(overlay);
+      }
+      if (state === 'owner') current = false;
+      vi.mocked(workspaceFileStat).mockResolvedValue({ path, exists: false, size: 0, mtime_ms: 0 });
+      if (state === 'unrelated render') await draw({ file: { ...file } });
+      else await draw({
+        watchEvent: { seq: 2, kind: 'removed' },
+        outlineSession: state === 'session' ? 'elsewhere' : 'owner',
+        tabs: state === 'tabs' ? { ...tabs, tabs: { ...tabs.tabs } } : tabs,
+      });
+      expect(get(panel)).toBeNull();
+      expect(document.activeElement).toBe(state === 'active' ? tab : state === 'other control' ? close : document.body);
+      await act(async () => close.focus());
+      await act(async () => finish(reply));
+      expect(document.activeElement).toBe(close);
+      expect(lookup).toHaveBeenCalledOnce();
+      expect(cancel).toHaveBeenCalledExactlyOnceWith(lookup.mock.calls[0]![3]);
+    } finally {
+      focused.mockRestore();
+      overlay.remove();
+    }
+  },
+);
+
 it('drops a canceled answer after retry and does not expose host error strings or resend', async () => {
   let finish!: (result: FileSymbols) => void;
   lookup.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }))
@@ -375,6 +454,85 @@ describe('Go to definition', () => {
     expect(await key('Escape')).toBe(true);
     expect(document.activeElement).toBe(get(show));
     expect(find).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it('reaches Find from the approved position and leaves both outer Tab stops to the viewer', async () => {
+    await draw(all);
+    await click(show);
+    await type('2:4');
+    const field = input();
+    const button = get(action)!;
+    const layout = vi.spyOn(HTMLElement.prototype, 'offsetParent', 'get').mockReturnValue(host);
+    try {
+      field.setSelectionRange(0, 2, 'backward');
+      expect(await key('Tab', { shiftKey: true })).toBe(false);
+      expect(await key('Tab')).toBe(true);
+      expect(document.activeElement).toBe(button);
+      expect(await key('Tab')).toBe(false);
+      expect(await key('Tab', { shiftKey: true })).toBe(true);
+      expect(document.activeElement).toBe(field);
+      expect([field.selectionStart, field.selectionEnd, field.selectionDirection]).toEqual([0, 2, 'backward']);
+      expect(await key('Tab')).toBe(true);
+      expect(document.activeElement).toBe(button);
+      expect(await key('Enter', { repeat: true })).toBe(true);
+      expect(await key(' ', { isComposing: true })).toBe(true);
+      expect(find).not.toHaveBeenCalled();
+      expect(locate).not.toHaveBeenCalled();
+      expect(open).not.toHaveBeenCalled();
+      await key('Escape');
+      expect(document.activeElement).toBe(get(show));
+    } finally {
+      layout.mockRestore();
+    }
+  });
+
+  it.each(['invalid', 'hidden', 'inert', 'stale', 'blur', 'wrong target', 'modified', 'IME'])(
+    'keeps an unavailable Find control out of the Tab route (%s)', async mode => {
+      await draw(props);
+      await click(show);
+      await type(mode === 'invalid' ? '2:3' : '2:4');
+      const field = input();
+      const button = get(action)!;
+      if (mode === 'hidden') button.hidden = true;
+      if (mode === 'inert') button.setAttribute('inert', '');
+      if (mode === 'stale') current = false;
+      const focused = mode === 'blur' ? vi.spyOn(document, 'hasFocus').mockReturnValue(false) : null;
+      const layout = vi.spyOn(HTMLElement.prototype, 'offsetParent', 'get').mockReturnValue(host);
+      try {
+        const target = mode === 'wrong target' ? get(show)! : field;
+        for (const flags of mode === 'modified' ? [{ altKey: true }, { metaKey: true }] :
+          mode === 'IME' ? [{ isComposing: true }, { keyCode: 229 }] : [{}]) {
+          const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: 'Tab', ...flags });
+          await act(async () => { target.dispatchEvent(event); });
+          expect(event.defaultPrevented).toBe(false);
+          expect(document.activeElement).toBe(field);
+        }
+        expect(find).not.toHaveBeenCalled();
+        expect(open).not.toHaveBeenCalled();
+      } finally {
+        focused?.mockRestore();
+        layout.mockRestore();
+      }
+    },
+  );
+
+  it('retains a focused approval button on rejected modified presses only', async () => {
+    await draw(props);
+    await click(show);
+    await type('2:4');
+    const button = get(action)!;
+    const press = (flags: MouseEventInit) => button.dispatchEvent(new MouseEvent('mousedown', {
+      bubbles: true, cancelable: true, detail: 1, ...flags,
+    }));
+    expect(press({ altKey: true })).toBe(true);
+    button.focus();
+    expect(press({ altKey: true })).toBe(false);
+    expect(press({ detail: 2 })).toBe(false);
+    expect(press({})).toBe(true);
+    expect(press({ button: 2 })).toBe(true);
+    expect(find).not.toHaveBeenCalled();
+    expect(locate).not.toHaveBeenCalled();
     expect(open).not.toHaveBeenCalled();
   });
 
@@ -570,6 +728,38 @@ describe('Go to definition', () => {
     expect(get('.file-definition')).toBeNull();
     expect(open).not.toHaveBeenCalled();
     expect(enter).not.toHaveBeenCalled();
+  });
+
+  it('keeps distinct confirmed UTF-16 columns on the same line without a second lookup', async () => {
+    const sourceHistory = new SourceJumpHistory(workspace, tabs.tabs.root);
+    const visit = vi.fn(async (_step: SourceStep) => {});
+    const digest = vi.spyOn(crypto.subtle, 'digest');
+    try {
+      await draw({ ...props, sourceHistory, onVisitSource: visit });
+      await act(async () => { await Promise.all(digest.mock.results.map(result => result.value)); });
+      await click(show);
+      await type('2:2');
+      await click(action);
+      expect(get('.file-viewer-locations')).toBeNull();
+      open.mockResolvedValueOnce({ file, line: 2, column: 4 });
+      await click(selected);
+      expect(sourceHistory.current).toMatchObject({ path, line: 2, column: 4 });
+      const previous = '[aria-label="Previous source location"]';
+      const button = get(previous)!;
+      expect((get('[aria-label="Next source location"]') as HTMLButtonElement).disabled).toBe(true);
+      button.focus();
+      expect(await key('Enter', { repeat: true })).toBe(true);
+      expect(await key(' ', { isComposing: true })).toBe(true);
+      await act(async () => { button.dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true })); });
+      expect(visit).not.toHaveBeenCalled();
+      await click(previous);
+      expect(visit).toHaveBeenCalledOnce();
+      expect(visit.mock.calls[0][0].to).toMatchObject({ path, line: 2, column: 2 });
+      expect(find).toHaveBeenCalledOnce();
+      expect(open).toHaveBeenCalledOnce();
+    } finally {
+      digest.mockRestore();
+    }
   });
 
   it('opens only the verified choice, never following a row path as a link', async () => {

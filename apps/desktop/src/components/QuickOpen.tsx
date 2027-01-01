@@ -88,7 +88,7 @@ export function QuickOpen({
    */
   watchTick?: number;
   onDismiss: () => void;
-  onChoose: (match: WorkspaceFileMatch, line?: number, scope?: TabScope, column?: number) => void;
+  onChoose: (match: WorkspaceFileMatch, line?: number, scope?: TabScope, column?: number, endLine?: number) => void;
   tabs?: FileTabs;
   canCopyPath?: () => boolean;
   onInsertPath?: (path: string) => void;
@@ -163,8 +163,10 @@ export function QuickOpen({
 
   function choose(match: WorkspaceFileMatch) {
     if (!ready || !canAct() || !results.includes(match)) return;
-    const { line, column } = fileQueryPosition(positionText, target, match) ?? {};
-    if (column !== undefined) onChoose(match, line, scope === 'workspace' ? undefined : scope, column);
+    const { line, column, endLine } = fileQueryPosition(positionText, target, match) ?? {};
+    const tab = scope === 'workspace' ? undefined : scope;
+    if (endLine !== undefined) onChoose(match, line, tab, undefined, endLine);
+    else if (column !== undefined) onChoose(match, line, tab, column);
     else if (scope !== 'workspace') onChoose(match, line, scope);
     else if (line === undefined) onChoose(match);
     else onChoose(match, line);

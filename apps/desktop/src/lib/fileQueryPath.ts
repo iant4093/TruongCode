@@ -20,7 +20,7 @@ export function fullFileQuery(workspace: string | undefined, raw: string): FullF
   if (!workspace || text !== raw || text.length > 8192 || /^[\\/]{2}[?.][\\/]/.test(text)) return null;
   const target = fileQueryTarget(text);
   // Do not trim whitespace or controls off a name to find another file.
-  if (target.line !== undefined && !/^(?::\d+(?::\d+)?|#L\d+(?:C\d+)?)$/.test(text.slice(target.query.length))) {
+  if (target.line !== undefined && !/^(?::\d+(?::\d+)?|#L\d+(?:C\d+|-L\d+)?)$/.test(text.slice(target.query.length))) {
     return null;
   }
   const query = diagnosticFile(workspace, target.query);

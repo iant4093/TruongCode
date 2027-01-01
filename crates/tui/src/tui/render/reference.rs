@@ -70,7 +70,15 @@ pub(super) fn page(area: Rect, menu: &Chooser) -> usize {
     window(menu, usize::from(rect.width - 2), space).1
 }
 
-pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Chooser, theme: &Theme) {
+pub(super) fn navigation_title(title: &str, rect: Rect, parent: bool) -> String {
+    if parent && rect.width >= 48 {
+        format!("{title} · Left parent folder")
+    } else {
+        title.to_owned()
+    }
+}
+
+pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Chooser, theme: &Theme, parent: bool) {
     let (rect, query, space) = layout(area, menu);
     let directory = menu.parent().is_some();
     let title = if directory {
@@ -78,7 +86,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, menu: &Chooser, theme: &Theme)
     } else {
         "Choose reference"
     };
-    let block = modal_block(title.into(), theme.accent, theme);
+    let block = modal_block(navigation_title(title, rect, parent), theme.accent, theme);
     let inner = block.inner(rect);
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);

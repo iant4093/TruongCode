@@ -440,3 +440,99 @@ async fn reference_management_requires_removable_names_to_have_been_shown_withou
     app.shutdown().await;
     provider.shutdown().await;
 }
+
+#[test]
+fn reference_management_uses_the_shared_writer_lock_and_rechecks_a_staged_name() {
+    use crate::settings::references::{Prepared, FAILED};
+    use opencode_core::agent::AllowAllPermissionRequester;
+    use opencode_tui::reference::{ReferenceDocument, ReferenceFolder};
+    let fixture = WorkspaceFixture::new("http://127.0.0.1:12345/");
+    let paths = &fixture.paths;
+    let (_dir, source) = selected();
+    let live = Arc::new(AllowAllPermissionRequester);
+    let path = &paths.global_config;
+    fs::create_dir_all(&paths.global_config_dir).unwrap();
+    fs::write(path, "# before\n").unwrap();
+    let prepare = || {
+        Prepared::new(
+            paths,
+            live.clone(),
+            ReferenceDocument::load(paths).unwrap().version(),
+            "docs".into(),
+            Some(ReferenceFolder::capture(&source).unwrap()),
+        )
+        .unwrap()
+    };
+
+    let ready = prepare();
+    let lock = paths.global_config_dir.join(".tui-default-model.lock");
+    let mut options = fs::File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let pin = options
+        .create_new(true)
+        .write(true)
+        .read(true)
+        .open(&lock)
+        .unwrap();
+    pin.try_lock().unwrap();
+    assert_eq!(ready.commit(paths, live.clone()).err(), Some(FAILED));
+    assert_eq!(fs::read_to_string(path).unwrap(), "# before\n");
+    pin.unlock().unwrap();
+    drop(pin);
+
+    let first = prepare();
+    let stale = prepare();
+    let doc = first.commit(paths, live.clone()).unwrap();
+    assert!(doc.catalog().can_remove("docs"));
+    let after = fs::read(path).unwrap();
+    assert_eq!(stale.commit(paths, live.clone()).err(), Some(CHANGED));
+    assert_eq!(fs::read(path).unwrap(), after);
+    let removal = Prepared::new(paths, live.clone(), doc.version(), "docs".into(), None).unwrap();
+    let replaced = paths.global_config_dir.join("other");
+    fs::write(&replaced, &after).unwrap();
+    fs::rename(&replaced, path).unwrap();
+    assert_eq!(removal.commit(paths, live).err(), Some(CHANGED));
+    assert_eq!(fs::read(path).unwrap(), after);
+}
+
+#[cfg(unix)]
+#[test]
+fn reference_management_drops_a_staged_edit_without_cleaning_a_substituted_parent() {
+    use crate::settings::references::Prepared;
+    use opencode_core::agent::AllowAllPermissionRequester;
+    use opencode_tui::reference::{ReferenceDocument, ReferenceFolder};
+    let fixture = WorkspaceFixture::new("http://127.0.0.1:12345/");
+    let paths = &fixture.paths;
+    let (_dir, source) = selected();
+    let live = Arc::new(AllowAllPermissionRequester);
+    let root = &paths.global_config_dir;
+    fs::create_dir_all(root).unwrap();
+    let version = ReferenceDocument::load(paths).unwrap().version();
+    let files = || {
+        fs::read_dir(root)
+            .unwrap()
+            .map(|x| x.unwrap().file_name())
+            .collect::<Vec<_>>()
+    };
+    let initial = files();
+    let ready = Prepared::new(
+        paths,
+        live.clone(),
+        version,
+        "docs".into(),
+        Some(ReferenceFolder::capture(&source).unwrap()),
+    )
+    .unwrap();
+    let staged = files().into_iter().find(|f| !initial.contains(f)).unwrap();
+    fs::rename(root, root.with_file_name("moved")).unwrap();
+    fs::create_dir(root).unwrap();
+    let other = root.join(staged);
+    fs::write(&other, "unrelated").unwrap();
+    assert_eq!(ready.commit(paths, live).err(), Some(CHANGED));
+    assert_eq!(fs::read_to_string(other).unwrap(), "unrelated");
+    assert!(!paths.global_config.exists());
+}

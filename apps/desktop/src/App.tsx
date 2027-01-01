@@ -429,6 +429,7 @@ import {
   type FilePosition, type FileTabAction, type FileTabs,
 } from './lib/fileTabs';
 import { FileFindMemory, verifiedFindOwner } from './lib/fileFindMemory';
+import { SourceJumpHistory, sourceLocator, type SourceStep } from './lib/sourceJumpHistory';
 import {
   canPreviewSource, matchesSnapshotSelection, sourceFromRead,
   type DockRead, type DockTreePosition, type FileSnapshot, type SnapshotSelection,
@@ -856,6 +857,7 @@ import {
   PREFS_STORAGE_KEY,
   saveArchiveTabs,
   saveBackgroundTabs,
+  refreshModelPreferences,
   refreshPreferenceEdit,
   savePreferenceEdit,
   saveShortcutEdit,
@@ -1070,7 +1072,9 @@ import {
   type SessionPreference,
   type SessionUiState,
 } from './lib/sessionState';
-import { MOVE_BUSY_HINT, moveRecoveryBlock, moveSuccessToast } from './lib/moveSession';
+import {
+  MOVE_BUSY_HINT, hasMoveCheckout, moveCheckout, moveLoss, moveRecoveryBlock, moveSuccessToast, type MoveCheckout, type MoveLoss,
+} from './lib/moveSession';
 import {
   DELETE_UNDO_LABEL,
   SESSION_DELETED_TOAST,
@@ -1101,7 +1105,7 @@ import { imageBudget } from './lib/markdownImage';
 import { replyMediaSlot } from './lib/replyMedia';
 import { ChatImageContext, type ChatImageScope } from './lib/chatImage';
 import { ChatRecordingContext, type ChatRecordingScope } from './lib/chatRecording';
-import { referenceQuery } from './lib/referenceSearch';
+import { referenceQuery, selectedFileQuery } from './lib/referenceSearch';
 import { currentToolChange, matchesTimelineFile, type ToolChangeRequest } from './lib/toolChange';
 import type { FilesReviewRequest } from './lib/reviewFile';
 import type { ReviewFileMemory } from './lib/reviewFileMemory';
@@ -1685,7 +1689,12 @@ interface AppState {
   rewinding: boolean;
   rewindError: string | null;
   /** T89: session whose Move to workspace… dialog is open (null when closed). */
-  moveTarget: { sessionId: string; title: string; proposal?: ProposedMove; returnToPrompt?: () => void } | null;
+  moveTarget: {
+    sessionId: string; title: string; proposal?: ProposedMove; returnToPrompt?: () => void;
+    /** Bound only when the user opened Move for the displayed primary chat. */
+    creationOwner?: string;
+    parkedOwner?: { workspace: string; created: number };
+  } | null;
   /** T89: move_session IPC in flight. */
   moving: boolean;
   /** T89: last move host failure, shown inline in the dialog. */
@@ -1754,7 +1763,7 @@ interface AppState {
   quickOpenOpen: boolean;
   quickOpenScope: QuickOpenScope;
   quickOpenQuery?: string;
-  fileViewerSearch?: string;
+  fileViewerSearch?: { query: string; confirmed: boolean };
   /** T17 read-only workspace file viewer (opened from Quick Open). */
   fileViewerOpen: boolean;
   /** Either one displayed source or a path-only request. Neither is saved. */
@@ -2346,6 +2355,26 @@ function reduceTranscriptMotion(setting: UiPreferences['reduceMotion']) {
 function workspacePanelOwner(s: AppState, view = s.view) {
   return JSON.stringify([s.composerOwner, s.preferences.activeTabId, s.board.workspacePath,
     s.board.activeSessionId, s.board.activeSession?.created_at, s.pendingSessionId, view]);
+}
+
+function ownsMoveCreation(s: AppState): boolean {
+  const target = s.moveTarget;
+  const chat = s.board.activeSession;
+  return !!target?.creationOwner && !target.proposal && target.creationOwner === workspacePanelOwner(s) &&
+    s.view === 'workbench' && !!chat && chat.id === target.sessionId && chat.parent_id === null &&
+    Number.isSafeInteger(chat.created_at) && s.board.activeSessionId === chat.id && workerParentId(s.board) === null &&
+    !s.board.sessions.some(row => row.id === chat.id && (row.created_at !== chat.created_at || row.parent_id !== null));
+}
+
+function moveSourceChanged(s: AppState) {
+  const target = s.moveTarget;
+  if (!target) return false;
+  if (target.creationOwner) return !ownsMoveCreation(s);
+  const parked = target.parkedOwner;
+  if (!parked) return false;
+  const rows = s.board.sessions.filter(row => row.id === target.sessionId);
+  return s.board.workspacePath !== parked.workspace || rows.length !== 1 ||
+    rows[0].parent_id !== null || rows[0].created_at !== parked.created;
 }
 
 function visibleChangeButton(anchor: HTMLElement, viewport: HTMLElement | null) {
@@ -8529,6 +8558,7 @@ export function App() {
   }
 
   function applyVisibility(ids: readonly string[], visible: boolean): boolean {
+    if (!modelPreferencesCurrent('hiddenModels')) return false;
     const hidden = ref.current.preferences.hiddenModels;
     const current = new Set(hidden);
     if (!ids.some((id) => current.has(id) === visible)) return false;
@@ -8551,6 +8581,7 @@ export function App() {
 
   /** Star/unstar a model in the searchable picker (persisted UI preference). */
   function handleToggleFavouriteModel(modelId: string) {
+    if (!ref.current.modelPickerOpen || !modelPreferencesCurrent('favouriteModels', 'hiddenModels')) return;
     updatePreferences({
       favouriteModels: toggleFavouriteModel(
         ref.current.preferences.favouriteModels,
@@ -9852,6 +9883,9 @@ export function App() {
       if (cur.fileViewerOpen && matchWorkspaceChange(event, cur.fileViewerPath)) {
         changedRead.current = fileViewerRequestRef.current;
         if (cur.fileViewerFile) changedSources.current.add(cur.fileViewerFile);
+        const search = cur.fileViewerSearch;
+        if (search?.confirmed) update(s => s.fileViewerSearch === search
+          ? { ...s, fileViewerSearch: { ...search, confirmed: false } } : s);
       }
       const displayed = cur.sourceSnapshot?.file.path ?? cur.sourceRead?.path;
       if (displayed && matchWorkspaceChange(event, displayed)) {
@@ -9975,6 +10009,7 @@ export function App() {
   }
 
   function handleWindowFocus() {
+    syncModelPreferences();
     const cur = ref.current;
     const modalOpenNow =
       !!cur.rewindTarget ||
@@ -12379,7 +12414,29 @@ export function App() {
     return incompatiblePreset(profile, cur.board.models, cur.preferences.hiddenModels) ? null : profile;
   }
 
+  function syncModelPreferences() {
+    const before = ref.current.preferences;
+    const preferences = refreshModelPreferences(before);
+    if (preferences !== before) update(s => ({ ...s, preferences }));
+    return preferences;
+  }
+
+  // The click or shortcut can arrive before a queued storage event, or
+  // between that event and React rendering the replacement choice.
+  function modelPreferencesCurrent(...keys: ('hiddenModels' | 'favouriteModels' | 'modelPresets')[]) {
+    const latest = syncModelPreferences();
+    if (keys.every(key => state.preferences[key] === latest[key])) return true;
+    pushToast('info', 'Model preferences changed in another window. Review the updated choices and try again.');
+    return false;
+  }
+
+  function removeModelPreset(slot: ModelSlot) {
+    if (!ref.current.modelPickerOpen || !modelPreferencesCurrent('modelPresets')) return;
+    updatePreferences({ modelPresets: changePreset(ref.current.preferences.modelPresets, slot, null) });
+  }
+
   function saveModelPreset(slot: ModelSlot) {
+    if (!modelPreferencesCurrent('hiddenModels', 'modelPresets', 'favouriteModels')) return;
     const cur = ref.current;
     const profile = currentPreset(cur);
     if (!profile || workerParentId(cur.board) !== null || !cur.modelPickerOpen) return;
@@ -12393,6 +12450,7 @@ export function App() {
   }
 
   function applyModelPreset(slot: ModelSlot) {
+    if (!modelPreferencesCurrent('hiddenModels', 'modelPresets')) return;
     const cur = ref.current;
     if (state.selectionRevision !== cur.selectionRevision) return;
     const preset = cur.preferences.modelPresets.find((row) => row.slot === slot);
@@ -12723,7 +12781,7 @@ export function App() {
   async function enterNewThread(): Promise<void> {
     flushPendingDeltas();
     const cur = ref.current;
-    if (chatSwitchBlocked(cur)) return;
+    if (chatSwitchBlocked(cur) || sourceCommentBlocksVisit(cur)) return;
     if (cur.board.activeSessionId === null) {
       // Already on the single ephemeral draft: surface/focus it, keep its text.
       update((s) => ({
@@ -12790,7 +12848,7 @@ export function App() {
   async function handleNewSession() {
     flushPendingDeltas();
     const cur = ref.current;
-    if (chatSwitchBlocked(cur)) return;
+    if (chatSwitchBlocked(cur) || sourceCommentBlocksVisit(cur)) return;
     const choices = checkoutChoices();
     if (!choices.length || (cur.worktrees && !choices.some((row) => row.repo_root === cur.worktrees?.repo_root))) {
       await enterNewThread();
@@ -12836,6 +12894,7 @@ export function App() {
     if (cur.phase !== 'ready' || cur.setupReconfigure || isUpdateInFlight(cur.update.phase)) {
       return;
     }
+    if (sourceCommentBlocksVisit(cur)) return;
     if (cur.board.activeSessionId === null) {
       update((s) => ({
         ...s,
@@ -12877,7 +12936,7 @@ export function App() {
     // a newer project overview still identifies its target elsewhere.
     if (fork && (forkNavigationBlocked(cur) ||
         !canOpenFork(forkLinks(cur.board, cur.pendingDelete?.hiddenIds), fork, sessionId))) return;
-    if (chatSwitchBlocked(cur)) return;
+    if (chatSwitchBlocked(cur) || sourceCommentBlocksVisit(cur)) return;
     if (cur.pendingDelete !== null && cur.pendingDelete.hiddenIds.includes(sessionId)) {
       pushToast('info', 'Session deleted.');
       return;
@@ -13406,14 +13465,24 @@ export function App() {
       pushToast('info', MOVE_BUSY_HINT);
       return;
     }
+    if (sessionId === cur.board.activeSessionId && commentBlocksMove(cur)) {
+      if (proposal) void discardSessionMove(proposal.request_id).catch(() => undefined);
+      return;
+    }
     if (blockedByUnsentMove(cur, sessionId)) {
       if (proposal) void discardSessionMove(proposal.request_id).catch(() => undefined);
       return;
     }
     const returnToPrompt = proposal ? undefined : sessionActionReturn(anchor, sessionId);
+    const parked = cur.parkedAttachments.find(row => row.session === sessionId);
     update((s) => ({
       ...s,
-      moveTarget: { sessionId, title, proposal, returnToPrompt },
+      moveTarget: {
+        sessionId, title, proposal, returnToPrompt,
+        creationOwner: !proposal && sessionId === cur.board.activeSessionId && cur.view === 'workbench' &&
+          cur.board.activeSession?.parent_id === null ? workspacePanelOwner(cur) : undefined,
+        parkedOwner: parked && { workspace: parked.workspace, created: parked.created },
+      },
       moving: false,
       moveError: null,
       sessionMenu: null,
@@ -13445,7 +13514,8 @@ export function App() {
   /** Close the Move session dialog unless a move is already in flight. */
   function closeMoveDialog(reason?: 'backdrop') {
     const target = ref.current.moveTarget;
-    if (!target || target !== state.moveTarget || ref.current.moving) return;
+    if (!target || target !== state.moveTarget || ref.current.moving ||
+        (ownsMoveCreation(ref.current) && ref.current.worktreeBusy === 'create')) return;
     const proposal = target.proposal;
     if (proposal) void discardSessionMove(proposal.request_id).catch(() => undefined);
     update((s) => ({ ...s, moveTarget: null, moving: false, moveError: null }));
@@ -13513,10 +13583,21 @@ export function App() {
    * the session leaves the active workspace's list. On failure the dialog
    * stays open with the host's clean inline error.
    */
-  async function confirmMoveSession(targetPath: string, reviewId: string) {
+  async function confirmMoveSession(
+    targetPath: string, reviewId: string, checkout?: MoveCheckout, consent?: MoveLoss,
+  ) {
     flushPendingDeltas();
     const cur = ref.current;
     const target = cur.moveTarget;
+    if (checkout && (!windowVisible() || !target || state.moveTarget !== target || !ownsMoveCreation(cur) ||
+        worktreeSwitchBlocked() || cur.moving || targetPath !== checkout.path || cur.worktreesLoading ||
+        cur.worktreesError || !hasMoveCheckout(cur.worktrees, checkout))) {
+      void discardSessionMove(reviewId).catch(() => undefined);
+      if (target && state.moveTarget === target) {
+        update(s => ({ ...s, moveError: 'The chat or checkout changed. Review the move again.' }));
+      }
+      return;
+    }
     if (
       target === null ||
       cur.moving ||
@@ -13531,6 +13612,24 @@ export function App() {
       cur.stoppingSessionIds.includes(target.sessionId)
     ) {
       update((s) => ({ ...s, moveError: MOVE_BUSY_HINT }));
+      return;
+    }
+    // An edit can render alongside the dialog. The modal has marked
+    // this review submitted, so release it here and resume the same editor.
+    if (target.sessionId === cur.board.activeSessionId && commentBlocksMove(cur, () => {
+      void discardSessionMove(reviewId).catch(() => undefined);
+      flushSync(() => closeMoveDialog('backdrop'));
+    })) return;
+    // Check again against the synchronous store. A replacement with the
+    // same counts is a new decision, even before React has repainted.
+    if (target !== state.moveTarget || moveSourceChanged(cur) || consent !== moveItems || (consent && !windowVisible()) ||
+        cur.parkedAttachments !== state.parkedAttachments ||
+        (target.sessionId === cur.board.activeSessionId &&
+          (cur.attachmentRead || cur.composerRevision !== state.composerRevision))) {
+      void discardSessionMove(reviewId).catch(() => undefined);
+      if (cur.moveTarget === state.moveTarget) {
+        update(s => ({ ...s, moveError: 'The chat or unsent items changed. Review the move again.' }));
+      }
       return;
     }
     // Recovery may have arrived while the destination was being reviewed.
@@ -15518,17 +15617,24 @@ export function App() {
   async function handleCreateWorktree(
     name: string,
     base: string,
-    surface: 'menu' | 'settings',
+    surface: 'menu' | 'settings' | { created: (checkout: MoveCheckout) => void },
     offerDraft = false,
   ): Promise<boolean> {
     const cur = ref.current;
+    const move = typeof surface === 'object' ? surface : undefined;
+    const modals = document.querySelectorAll('[aria-modal="true"]');
     if (
       worktreeSwitchBlocked() ||
       cur.board.busy ||
-      !windowVisible() || document.querySelector('[aria-modal="true"]') ||
+      !windowVisible() ||
+      (move ? modals.length !== 1 || !modals[0].matches('.move-session-dialog[data-move-create]') :
+        modals.length !== 0) ||
       cur.composerOwner !== state.composerOwner ||
-      (surface === 'menu' ? !currentWorktreePicker() :
-        cur.view !== 'settings' || cur.settingsTab !== 'worktrees') ||
+      (move ? !cur.moveTarget || !ownsMoveCreation(cur) || cur.moveTarget !== state.moveTarget || cur.moving ||
+        cur.stoppingSessionIds.includes(cur.moveTarget.sessionId) ||
+        runningSessionIdsOf(cur.board).includes(cur.moveTarget.sessionId) :
+        surface === 'menu' ? !currentWorktreePicker() :
+          cur.view !== 'settings' || cur.settingsTab !== 'worktrees') ||
       cur.board.workspacePath !== state.board.workspacePath ||
       cur.worktrees !== state.worktrees || cur.worktreeSettings !== state.worktreeSettings ||
       cur.worktreesLoading || cur.worktreesError || !cur.worktrees ||
@@ -15559,20 +15665,26 @@ export function App() {
     }
     update((s) => ({ ...s, worktreeBusy: 'create', worktreeCreateError: null }));
     let created: WorktreeCreateResult;
+    let checkout: MoveCheckout | undefined;
     try {
       created = await createWorktree(cur.board.workspacePath, name.trim(), base || null, review.id, review.commit);
+      if (move) {
+        checkout = moveCheckout(cur.board.workspacePath, cur.worktrees, name.trim(), review, created);
+        if (!checkout) throw new Error('Could not verify the new worktree.');
+      }
     } catch (reason) {
       // A failed IPC can still consume the receipt. Keep the chosen name
       // and base, refresh their preview, and never retry the creation.
       const latest = ref.current;
       const current = latest.board.workspacePath === cur.board.workspacePath &&
         latest.composerOwner === cur.composerOwner &&
-        (surface === 'menu' ? latest.worktreeMenuAnchor === cur.worktreeMenuAnchor :
-          latest.view === 'settings' && latest.settingsTab === 'worktrees');
+        (move ? latest.moveTarget === cur.moveTarget && ownsMoveCreation(latest) :
+          surface === 'menu' ? latest.worktreeMenuAnchor === cur.worktreeMenuAnchor :
+            latest.view === 'settings' && latest.settingsTab === 'worktrees');
       update((s) => ({
         ...s,
         worktreeBusy: null,
-        worktreeCreateError: current ? describeError(reason) : null,
+        worktreeCreateError: current && !move ? describeError(reason) : null,
       }));
       if (current && windowVisible()) await refreshWorktrees(false);
       return false;
@@ -15586,9 +15698,10 @@ export function App() {
         ? null
         : { worktree: info.name, path: info.path, repoRoot: '', result: startup };
     if (ref.current.board.workspacePath === cur.board.workspacePath) await refreshWorktrees(false);
-    if (ref.current.board.workspacePath !== cur.board.workspacePath) {
+    if (ref.current.board.workspacePath !== cur.board.workspacePath ||
+        (move && (ref.current.moveTarget !== cur.moveTarget || !ownsMoveCreation(ref.current)))) {
       update((s) => ({ ...s, worktreeBusy: null }));
-      pushToast(toast.kind, toast.text);
+      pushToast(toast.kind, move ? 'Worktree created. Check Worktrees in the original project.' : toast.text);
       return false;
     }
     // The report is scoped to the repository that ran the script (the base
@@ -15599,6 +15712,13 @@ export function App() {
       ...s,
       worktreeStartupReport: report === null ? null : { ...report, repoRoot },
     }));
+    if (move && checkout) {
+      // Stay in the original chat. Even a successful creation must never
+      // switch workspaces, carry a draft or approve a move.
+      update(s => ({ ...s, worktreeBusy: null, worktreeCreateError: null, moveError: null }));
+      move.created(checkout);
+      return true;
+    }
     const toastExtras: { action?: ToastAction } = startupFailed
       ? {
           action: {
@@ -16037,7 +16157,7 @@ export function App() {
     let cur = openingState;
     const originOwner = cur.composerOwner;
     const origin = cur.board;
-    if (chatSwitchBlocked(cur) || cur.workspaceBusy) return;
+    if (chatSwitchBlocked(cur) || cur.workspaceBusy || sourceCommentBlocksVisit(cur)) return;
     const ownsOpening = () => replyMount.current === mount && ref.current.openingChat === openingChat &&
       ref.current.pendingSessionId === sessionId;
     const sameOrigin = (s: AppState) => s.composerOwner === originOwner &&
@@ -16115,7 +16235,7 @@ export function App() {
     if (cur.pendingDelete !== null) {
       await flushPendingDelete();
       cur = ref.current;
-      if (chatSwitchBlocked(cur) || cur.workspaceBusy) return;
+      if (chatSwitchBlocked(cur) || cur.workspaceBusy || sourceCommentBlocksVisit(cur)) return;
     }
     const background = options.backgroundTab;
     const quick = options.homeResult;
@@ -16592,6 +16712,7 @@ export function App() {
     if (cur.phase !== 'ready' || cur.setupReconfigure || isUpdateInFlight(cur.update.phase)) {
       return;
     }
+    if (sourceCommentBlocksVisit(cur)) return;
     update((s) => ({
       ...s,
       view: 'home',
@@ -16607,6 +16728,7 @@ export function App() {
     if (cur.phase !== 'ready' || cur.setupReconfigure || isUpdateInFlight(cur.update.phase)) {
       return;
     }
+    if (sourceCommentBlocksVisit(cur)) return;
     update((s) => ({
       ...s,
       view: 'search',
@@ -19435,6 +19557,29 @@ export function App() {
     return true;
   }
 
+  // The sidebar stays interactive beside the file viewer. Changing its
+  // owner or leaving the workbench would unmount the local comment editor.
+  function sourceCommentBlocksVisit(cur: AppState, beforeFocus?: () => void) {
+    if (!cur.fileViewerOpen || !editingSourceComment()) return false;
+    beforeFocus?.();
+    const note = document.querySelector<HTMLTextAreaElement>('.file-viewer-panel [data-source-editor] textarea');
+    if (note && !note.closest('[inert], [hidden]') && windowFocusedRef.current && windowVisible()) {
+      note.focus({ preventScroll: true });
+    }
+    return true;
+  }
+
+  function commentBlocksMove(cur: AppState, beforeFocus?: () => void) {
+    if (!editingQuoteComment(cur.quotes)) return sourceCommentBlocksVisit(cur, beforeFocus);
+    beforeFocus?.();
+    pushToast('info', 'Save or cancel the quote comment first');
+    const editor = document.querySelector<HTMLTextAreaElement>('.quote-comment-editor textarea');
+    if (editor && !editor.closest('[inert], [hidden]') && windowFocusedRef.current && windowVisible()) {
+      editor.focus({ preventScroll: true });
+    }
+    return true;
+  }
+
   /** Open the Quick Open modal (⌘P / palette). */
   function openQuickOpen(scope: QuickOpenScope = 'workspace', anchor?: HTMLElement, query?: string) {
     const cur = ref.current;
@@ -19582,17 +19727,19 @@ export function App() {
       }));
     } catch (reason) {
       if (!current()) return;
+      // Retry can start before the metadata check finishes. Keep its
+      // eligibility with this exact error and expose only confirmed misses.
+      const offer = search && !diagnosticWorkspace ? { query: search, confirmed: false } : undefined;
       update((s) => ({
         ...s,
         fileViewerLoading: false,
         fileViewerFile: null,
+        fileViewerSearch: offer,
         fileViewerError: diagnosticWorkspace ? 'Could not open that source file in this project.' : describeError(reason),
       }));
-      // Only metadata for a deliberate click. A separate user action is
-      // required before the existing, project-scoped picker can list files.
-      if (search && !diagnosticWorkspace && current() && await missingFileReference(path, cur.board.workspacePath) &&
-          current() && ref.current.fileViewerError) {
-        update((s) => ({ ...s, fileViewerSearch: search }));
+      const sameError = () => current() && changedRead.current !== token && ref.current.fileViewerSearch === offer;
+      if (offer && sameError() && await missingFileReference(path, cur.board.workspacePath) && sameError()) {
+        update((s) => ({ ...s, fileViewerSearch: { ...offer, confirmed: true } }));
       }
     }
   }
@@ -19669,7 +19816,9 @@ export function App() {
     if (before === after || (after.active !== before.active && editingSourceComment())) return;
     fileFindMemory?.retain(after);
     if (after.active !== null && after.active !== cur.fileViewerPath) {
-      void loadFileViewer(after.active, undefined, after);
+      const search = action.type === 'open' || action.type === 'step'
+        ? selectedFileQuery(after.active, after.workspace) : undefined;
+      void loadFileViewer(after.active, undefined, after, { search });
       return;
     }
     if (action.type === 'move') fileOrderOrigin.current.set(after, fileOrderOrigin.current.get(before) ?? before);
@@ -19731,7 +19880,7 @@ export function App() {
   }
 
   /** A nested picker returns to the viewer. The viewer retains its original shell anchor. */
-  function handleQuickOpenChoose(match: Pick<WorkspaceFileMatch, 'path'>, line?: number, scope?: TabScope, column?: number) {
+  function handleQuickOpenChoose(match: Pick<WorkspaceFileMatch, 'path'>, line?: number, scope?: TabScope, column?: number, endLine?: number) {
     if (!quickOpenCurrent()) return;
     if (scope && !(scope === 'open' ? openFiles.paths : openFiles.closed).includes(match.path)) return;
     if (ref.current.fileViewerOpen && match.path === ref.current.fileViewerPath &&
@@ -19743,7 +19892,9 @@ export function App() {
     quickOpenReturnFocusRef.current = null;
     if (!ref.current.fileViewerOpen) fileViewerReturnFocusRef.current = prior;
     update((s) => ({ ...s, quickOpenOpen: false }));
-    void loadFileViewer(match.path, line, undefined, { column });
+    void loadFileViewer(match.path, line, undefined, {
+      column, endLine, search: selectedFileQuery(match.path, ref.current.board.workspacePath),
+    });
   }
 
   /**
@@ -19751,14 +19902,16 @@ export function App() {
    * forward (the palette is app-wide, the viewer lives in the main panel) and
    * open the same read-only FileViewer Quick Open uses.
    */
-  function handlePaletteOpenFile(path: string, line?: number, column?: number) {
+  function handlePaletteOpenFile(path: string, line?: number, column?: number, endLine?: number) {
     if (!ref.current.paletteOpen || !sameFileOwner(state, ref.current)) return;
     const anchor = paletteReturnFocusRef.current;
     paletteReturnFocusRef.current = null;
     fileViewerReturnFocusRef.current = anchor;
     closePalette(false);
     update((s) => ({ ...s, view: 'workbench', setupReconfigure: false }));
-    void loadFileViewer(path, line, undefined, { column });
+    void loadFileViewer(path, line, undefined, {
+      column, endLine, search: selectedFileQuery(path, ref.current.board.workspacePath),
+    });
   }
 
   const openTerminalWebLink = useCallback(async (raw: string, link: TerminalWebLink) => {
@@ -19871,6 +20024,7 @@ export function App() {
     // since the original link, terminal location or diagnostic was shown.
     void loadFileViewer(cur.fileViewerPath, undefined, undefined, {
       diagnosticWorkspace: cur.fileViewerDiagnosticWorkspace,
+      search: cur.fileViewerSearch && selectedFileQuery(cur.fileViewerPath, cur.board.workspacePath),
     });
   }
 
@@ -20015,7 +20169,7 @@ export function App() {
     const cur = ref.current;
     if (!cur.modelPickerOpen || state.selectionRevision !== cur.selectionRevision || pickerBlocked(cur)) return;
     const shown = state.board.models.find((entry) => entry.id === modelId);
-    if (!shown || cur.preferences.hiddenModels.includes(modelId) ||
+    if (!shown || !modelPreferencesCurrent('hiddenModels') || cur.preferences.hiddenModels.includes(modelId) ||
         cur.board.models.find((entry) => entry.id === modelId)?.provider !== shown.provider) return;
     if (choice && (!samePickerDraft(state, cur) || workerParentId(cur.board) !== null ||
         choice.modelId !== modelId || choice.provider !== shown.provider ||
@@ -24994,14 +25148,16 @@ export function App() {
       update(s => ({ ...s, reviewFile: file, reviewChange: undefined,
         workspaceDock: openWorkspaceDockTab(s.workspaceDock, 'review') }));
     },
-    onOpenFile(path: string) {
+    onOpenFile(path: string, savedTab = false) {
       fileViewerReturnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       // A normal activation from the retained tree opens the modal with
       // that same tree as its return target, cancelling any pending read.
       if (ref.current.treePosition?.beside) {
         update(s => ({ ...s, sourceRead: undefined, sourceSnapshot: undefined, treePosition: undefined }));
       }
-      void loadFileViewer(path);
+      void loadFileViewer(path, undefined, undefined, {
+        search: savedTab ? selectedFileQuery(path, ref.current.board.workspacePath) : undefined,
+      });
     },
     onOpenInEditor: (path: string | null, editorId: string | null) => void handleOpenInEditor(path, editorId),
     onReveal: (path: string | null) => void handleRevealInFiles(path),
@@ -25513,10 +25669,11 @@ export function App() {
         JSON.stringify(before.snoozedTabs) !== JSON.stringify(latest.snoozedTabs));
       const rememberTranscriptPosition = latest?.rememberTranscriptPosition === true;
       if (before.rememberTranscriptPosition && !rememberTranscriptPosition) transcriptPlaces.disable();
-      if (!changed && before.autoAcceptPermissions === autoAcceptPermissions &&
+      const models = refreshModelPreferences(before, latest);
+      if (!changed && models === before && before.autoAcceptPermissions === autoAcceptPermissions &&
           before.rememberTranscriptPosition === rememberTranscriptPosition) return;
       update((s) => ({ ...s, snoozeDialog: changed ? null : s.snoozeDialog, preferences: {
-        ...s.preferences, autoAcceptPermissions, rememberTranscriptPosition,
+        ...models, autoAcceptPermissions, rememberTranscriptPosition,
         ...(changed && { snoozeTabs: latest.snoozeTabs, snoozedTabs: latest.snoozedTabs }),
       } }));
     };
@@ -25778,6 +25935,19 @@ export function App() {
     (state.fileViewerDiagnosticWorkspace === undefined || state.fileViewerDiagnosticWorkspace === board.workspacePath) &&
     !state.fileViewerError &&
     (!state.fileViewerFile || !changedSources.current.has(state.fileViewerFile));
+  // Source navigation belongs to this open viewer and root session, not
+  // the persisted tab strip or the workbench Back and Forward commands.
+  const sourceTravel = useRef(0);
+  const ownsHistory = isTauri() && sourceChat && openFiles.root === board.activeSessionId &&
+    validAccessWorkspace(openFiles.workspace) && !!openFiles.root &&
+    !state.sessionUi.archived.includes(openFiles.root) && !state.sessionUi.hidden.includes(openFiles.root);
+  const sourceHistory = useMemo(() => ownsHistory && openFiles.root
+    ? new SourceJumpHistory(openFiles.workspace, openFiles.root) : undefined, [
+    ownsHistory, treeNavigation, openFiles.workspace, openFiles.root, board.mode, board.modelId,
+    state.accessModes, state.workspaceAccess, state.preferences.autoAcceptPermissions, state.fileViewerWatch.seq,
+  ]);
+  useLayoutEffect(() => { sourceHistory?.retain(openFiles); }, [sourceHistory, openFiles]);
+  useLayoutEffect(() => () => { sourceHistory?.clear(); }, [sourceHistory]);
   const fileFindMemory = useMemo(() => rememberSearch && openFiles.root
     ? new FileFindMemory(openFiles.workspace, openFiles.root) : undefined, [
     rememberSearch, treeNavigation, openFiles.workspace, openFiles.root, board.mode, board.modelId,
@@ -25808,6 +25978,45 @@ export function App() {
   function currentFileLink() {
     const cur = ref.current;
     return sameViewerRead(cur) && filesForBoard(cur.fileTabs, cur.board) === openFiles;
+  }
+
+  async function visitSource(step: SourceStep, current: () => boolean) {
+    const history = sourceHistory;
+    const source = state.fileViewerFile;
+    const workspace = openFiles.workspace;
+    if (!history || !source || step.from.path !== source.path || step.to.workspace !== workspace ||
+        state.fileViewerDiagnosticWorkspace !== (step.from.diagnostic ? workspace : undefined)) return;
+    const token = fileViewerRequestRef.current;
+    const live = () => token === fileViewerRequestRef.current && history.current === step.from &&
+      currentFileLink() && fileTabsCurrent(ref.current) && ref.current.phase === 'ready' &&
+      snapshotAllowed(ref.current) && !changedSources.current.has(source) && !getContextMenuRequest() &&
+      !document.querySelector('[data-source-editor]') && current();
+    if (!live()) return;
+    const { path, line, column, endLine, diagnostic } = step.to;
+    const diagnosticWorkspace = diagnostic ? workspace : undefined;
+    const pending = { workspace, path, changed: false };
+    pendingSource.current = pending;
+    try {
+      // The original ticket and symbol result are never replayed. A
+      // diagnostic return must still use the more limited diagnostic read.
+      const preview = path === source.path && diagnostic === step.from.diagnostic ? source :
+        await readViewerFile(path, workspace, diagnosticWorkspace);
+      if (!live() || pendingSource.current !== pending) return;
+      const read = await sourceLocator(workspace, preview, diagnostic);
+      if (!live() || pendingSource.current !== pending) return;
+      if (pending.changed || !read || !history.accept(openFiles, step, read)) {
+        pushToast('warning', 'That source location has changed. Reopen the file to choose a new location.');
+        return;
+      }
+      // Even a return to this reader's initial line is a deliberate reveal.
+      sourceTravel.current++;
+      const next = changeFileTabs(openFiles, { type: 'open', path });
+      void loadFileViewer(path, line, next, { preview, column, endLine, diagnosticWorkspace });
+    } catch {
+      if (live() && pendingSource.current === pending) pushToast('warning', 'Could not reopen that source location.');
+    } finally {
+      if (pendingSource.current === pending) pendingSource.current = null;
+    }
   }
 
   // Reconcile a displayed range only. Commands and delayed callbacks
@@ -26126,7 +26335,7 @@ export function App() {
         // The compact dock covers chat. It and known media use the regular
         // viewer only when the user explicitly opens a saved tab there.
         if (coveredWorkbench || !canPreviewSource(workspace, path)) {
-          if (openFiles.paths.includes(path)) filePanelActions.onOpenFile(path);
+          if (openFiles.paths.includes(path)) filePanelActions.onOpenFile(path, true);
           return;
         }
         const request: DockRead = { path, phase: 'loading' };
@@ -26219,15 +26428,36 @@ export function App() {
       !(cur.board.activeSessionId && cur.pendingDelete?.hiddenIds.includes(cur.board.activeSessionId));
   }
 
+  function sourceCommentOwnerCurrent() {
+    const cur = ref.current;
+    if (!sameFileOwner(state, cur)) return false;
+    const id = sourceOwner.session;
+    if (id === null) return true;
+    // A held composer draft can keep an older list visible after an
+    // incompatible owner was observed. Wait for the same verification.
+    if (cur.unverifiedDraft?.sessionId === id) return false;
+    // A refresh can retain the displayed record for recovery after a move
+    // or deletion. Only the full workspace list can still confirm its owner.
+    const { activeSession, sessions } = cur.board;
+    const listed = sessions.filter(row => row.id === id);
+    return activeSession?.id === id && activeSession.parent_id === null && listed.length === 1 &&
+      listed[0]!.parent_id === null && listed[0]!.created_at === activeSession.created_at;
+  }
+
   function changeFileComments(items: readonly SourceComment[], id: string, ready: () => boolean) {
-    const current = () => currentFileContext() && sameFileOwner(state, ref.current) &&
+    const unavailable = 'This chat is unavailable here. Copy your comment before leaving.';
+    const current = () => currentFileContext() && sourceCommentOwnerCurrent() &&
       ref.current.sourceComments === state.sourceComments && ready();
     if (!current()) {
-      return 'The file or chat changed. Review the selection again.';
+      return sourceCommentOwnerCurrent() ? 'The file or chat changed. Review the selection again.' : unavailable;
     }
     const sourceComments = replaceSourceComments(state.sourceComments, sourceOwner, items);
     if (typeof sourceComments === 'string') return sourceComments;
-    if (sourceOwner.session !== null) return sourceStore.save(sourceComments, current, id);
+    if (sourceOwner.session !== null) {
+      // The chat can leave this workspace while waiting for the writer.
+      return sourceStore.save(sourceComments, current, id)
+        .then(problem => problem && !sourceCommentOwnerCurrent() ? unavailable : problem);
+    }
     update((s) => ({ ...s, sourceComments }));
     return null;
   }
@@ -27610,6 +27840,18 @@ export function App() {
     state.moveTarget !== null &&
     (runningSessionIds.includes(state.moveTarget.sessionId) ||
       stoppingSessionIds.includes(state.moveTarget.sessionId));
+  // The modal gets only counts. The summary object's identity changes
+  // with each edit or tray replacement and binds consent to that revision.
+  const moveItems = useMemo(() => {
+    const id = state.moveTarget?.sessionId;
+    if (!id) return;
+    const current = id === board.activeSessionId
+      ? { quotes: state.quotes.length, attachments: state.pendingAttachments.length } : undefined;
+    return moveLoss(id, current, state.parkedAttachments.map(row => ({
+      session: row.session, quotes: row.quotes?.cards.length ?? 0, attachments: row.files.length,
+    })));
+  }, [state.moveTarget, board.activeSessionId, state.composerRevision, state.parkedAttachments,
+    state.quotes.length, state.pendingAttachments.length]);
   const moveSessionWorkspacePath =
     state.moveTarget === null
       ? ''
@@ -31290,7 +31532,7 @@ export function App() {
           {state.fileViewerOpen && (
             <FileViewer
               expectedWorkspace={state.board.workspacePath}
-              key={[filePositionKey, state.fileViewerLine, state.fileViewerColumn, state.fileViewerEndLine].join(':')}
+              key={[filePositionKey, state.fileViewerLine, state.fileViewerColumn, state.fileViewerEndLine, sourceTravel.current].join(':')}
               suspended={modalOpen || activeSecretRequest !== null}
               initialLine={state.fileViewerLine}
               initialColumn={state.fileViewerColumn}
@@ -31314,6 +31556,8 @@ export function App() {
                 ? { ...s, fileViewerHeading: undefined } : s)}
               position={filePositions.current.get(filePositionKey)}
               findMemory={fileFindMemory}
+              sourceHistory={sourceHistory}
+              onVisitSource={visitSource}
               findCaptureOnly={state.fileViewerDiagnosticWorkspace !== undefined}
               onRemember={(position) => rememberFilePosition(filePositions.current, filePositionKey, position)}
               tabs={{
@@ -31350,13 +31594,14 @@ export function App() {
               revealLabel={REVEAL_LABEL}
               onClose={() => closeFileViewer()}
               onRetry={retryFileViewer}
-              onSearchReference={state.fileViewerSearch ? (anchor) => {
+              onSearchReference={state.fileViewerSearch?.confirmed ? (anchor) => {
                 const cur = ref.current;
                 if (!anchor.isConnected || anchor.closest('[inert],[hidden]') || !fileLinkAvailable(cur) ||
-                    !cur.fileViewerError || !cur.fileViewerSearch || cur.fileViewerSearch !== state.fileViewerSearch ||
+                    !cur.fileViewerError || !cur.fileViewerSearch?.confirmed || cur.fileViewerSearch !== state.fileViewerSearch ||
+                    changedRead.current === fileViewerRequestRef.current ||
                     cur.fileViewerPath !== state.fileViewerPath || cur.navigating || cur.questions.pending.length ||
                     cur.secretRequests.pending.length || !sameFileOwner(cur, state)) return;
-                openQuickOpen('workspace', anchor, cur.fileViewerSearch);
+                openQuickOpen('workspace', anchor, cur.fileViewerSearch.query);
               } : undefined}
               onRefresh={refreshFileViewer}
               watchEvent={state.fileViewerWatch}
@@ -31382,7 +31627,7 @@ export function App() {
                     draft: sourceOwner.session === null,
                     save: changeFileComments,
                     repair: sourceOwner.session && sourceStore.repair
-                      ? sourceStore.repair.bind(null, currentFileContext) : undefined,
+                      ? sourceStore.repair.bind(null, () => currentFileContext() && sourceCommentOwnerCurrent()) : undefined,
                   },
                   onAdd: (draft, note) => {
                     if (!currentFileContext()) return;
@@ -31658,6 +31903,28 @@ export function App() {
           key={state.moveTarget.sessionId}
           sessionTitle={state.moveTarget.title}
           proposal={state.moveTarget.proposal}
+          loss={moveItems}
+          reading={state.moveTarget.sessionId === board.activeSessionId && !!state.attachmentRead}
+          sourceChanged={moveSourceChanged(state)}
+          creation={ownsMoveCreation(state) ? {
+            list: !state.worktreesError && worktreesForWorkspace(state.worktrees, state.board.workspacePath)
+              ? state.worktrees : null,
+            settings: state.worktreeSettingsError ? null : state.worktreeSettings,
+            loading: state.worktreesLoading || state.worktreeSettingsLoading,
+            pending: state.worktreeBusy === 'create',
+            blocked: worktreeSwitchBlocked() || moveTargetRunning || state.moving,
+            refresh: async () => {
+              const cur = ref.current;
+              if (cur.moveTarget === state.moveTarget && ownsMoveCreation(cur) && !worktreeSwitchBlocked()) {
+                await refreshWorktrees(false);
+              }
+            },
+            create: async (name, base) => {
+              let checkout: MoveCheckout | undefined;
+              await handleCreateWorktree(name, base, { created: result => { checkout = result; } });
+              return checkout;
+            },
+          } : undefined}
           workspacePath={moveSessionWorkspacePath}
           running={moveTargetRunning}
           busy={state.moving}
@@ -32029,9 +32296,7 @@ export function App() {
             canSave: currentProfile !== null && !navigationLocked(state),
             shortcut: presetShortcut,
             save: saveModelPreset,
-            remove: (slot) => updatePreferences({
-              modelPresets: changePreset(ref.current.preferences.modelPresets, slot, null),
-            }),
+            remove: removeModelPreset,
             apply: applyModelPreset,
           } : undefined}
           currentModelId={board.modelId}

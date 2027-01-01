@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   currentPreferences, defaultPreferences, LEGACY_PREFS_STORAGE_KEY, loadPreferences,
-  parsePreferences, PREFS_STORAGE_KEY, savePreferenceEdit,
+  parsePreferences, PREFS_STORAGE_KEY, refreshModelPreferences, savePreferenceEdit,
   savePreferences, saveShortcutEdit, type PreferenceStorage,
 } from '../lib/preferences';
 
@@ -15,6 +15,28 @@ function store(record?: unknown) {
 }
 
 describe('Concurrent local preference edits', () => {
+  it('shares only changed model preferences and preserves local access, tabs and object identity', () => {
+    const before = parsePreferences({
+      hiddenModels: ['local'], favouriteModels: ['p/m'], zoom: 110,
+      openTabs: [{ id: 'a', sessionId: 'a' }],
+      modelPresets: [{ slot: 1, modelId: 'p/m', provider: 'p', effort: 'high' }],
+    });
+    const other = parsePreferences({
+      ...before, autoAcceptPermissions: true, openTabs: [], zoom: 130, activeTabId: null,
+    });
+    expect(refreshModelPreferences(before, other)).toBe(before);
+    expect(refreshModelPreferences(before, null)).toBe(before);
+    const saved = { ...other, favouriteModels: ['q/n'], modelPresets: [] };
+    const next = refreshModelPreferences(before, saved);
+    expect(next).toEqual({ ...before, favouriteModels: ['q/n'], modelPresets: [] });
+    expect(next.hiddenModels).toBe(before.hiddenModels);
+    expect(next.openTabs).toBe(before.openTabs);
+    expect(refreshModelPreferences(next, defaultPreferences())).toEqual({
+      ...before, hiddenModels: [], favouriteModels: [], modelPresets: [],
+    });
+    expect(refreshModelPreferences(next, saved)).toBe(next);
+  });
+
   it('writes the Inbox preference alone and rejects a stale acknowledgement', () => {
     const before = parsePreferences({ interfaceLayout: 'inbox' });
     const latest = { interfaceLayout: 'inbox', openTabs: [{ id: 'a', sessionId: 'other' }], future: 3 };

@@ -22,7 +22,7 @@ interface Entry<T> {
 }
 
 interface Query { query: string; occurrence: number }
-export interface LinkedLines { line: number; endLine?: number; layout?: SourceLayout }
+export interface LinkedLines { line: number; endLine?: number; column?: number; layout?: SourceLayout }
 
 export type SourceFind = {
   restore: () => Promise<Query | null>;
@@ -30,19 +30,26 @@ export type SourceFind = {
   forget: () => void;
   reference: {
     restore: () => Promise<LinkedLines | null>;
-    remember: (line: number, endLine?: number) => void;
+    remember: (line: number, endLine?: number, column?: number) => void;
     capture?: (measure: (line: number) => SourceLayout | undefined) => void;
     forget: () => void;
   };
 };
 
 /** Owned by a single open viewer, never by the persistent file tab list.
- * A short query and a link's line numbers expire independently. Neither
+ * A short query and a link's position expire independently. Neither
  * retains the document, a native ticket, hits, selections or a DOM range. */
 export class FileFindMemory {
   private readonly searches = new Map<string, Entry<Query>>();
   private readonly references = new Map<string, Entry<LinkedLines>>();
   private readonly verified = new WeakMap<WorkspaceFileContent, Entry<LinkedLines>>();
+  private readonly definitionTargets = new WeakSet<WorkspaceFileContent>();
+
+  // A definition result is a one-time reveal even if a host provides
+  // a copy ticket. A later visit to the same path owns a different read.
+  markDefinitionTarget(file: WorkspaceFileContent) {
+    this.definitionTargets.add(file);
+  }
 
   constructor(private readonly workspace: string, private readonly root: string) {}
 
@@ -148,22 +155,24 @@ export class FileFindMemory {
         },
         capture: measure => {
           if (!owned || this.references.get(path) !== owned) return;
-          const { line, endLine } = owned.value;
+          const { line, endLine, column } = owned.value;
           const layout = measure(line);
-          owned.value = { line, endLine };
+          owned.value = { line, endLine, column };
           if (!layout) return;
           const { width, height, scale, wrap } = layout;
           if ([width, height, scale].every(v => Number.isFinite(v) && v > 0) && typeof wrap === 'boolean') {
             owned.value.layout = { width, height, scale, wrap };
           }
         },
-        remember: (line, endLine) => {
+        remember: (line, endLine, column) => {
           if (!Number.isSafeInteger(line) || line < 1 || line > file.size ||
+              (column !== undefined && (this.definitionTargets.has(file) || endLine !== undefined ||
+                !Number.isSafeInteger(column) || column < 1 || column > file.size)) ||
               (endLine !== undefined && (!Number.isSafeInteger(endLine) || endLine < line || endLine > 0xffff_ffff))) {
             reference.forget();
             return;
           }
-          reference.remember({ line, endLine });
+          reference.remember({ line, endLine, column });
           owned = this.references.get(path);
           if (owned) this.verified.set(file, owned);
         },

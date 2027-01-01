@@ -269,6 +269,7 @@ fn validate_review(cli: &Cli) -> Result<(), FlagError> {
             }
             let attachments = !args.files.is_empty()
                 || !args.context_files.is_empty()
+                || !args.excerpts.is_empty()
                 || !args.references.is_empty();
             args.validate_prompt(
                 attachments,

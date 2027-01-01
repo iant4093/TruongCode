@@ -5,6 +5,11 @@ import { describe, expect, it } from 'vitest';
 import type { MoveTargets } from '../contract';
 import {
   MOVE_BUSY_HINT,
+  hasMoveCheckout,
+  moveCheckout,
+  moveCheckoutTarget,
+  moveLoss,
+  moveLossLabel,
   MOVE_HISTORY_NOTE,
   MOVE_NO_TARGETS_MESSAGE,
   hasSelectableMoveTargets,
@@ -185,6 +190,10 @@ describe('copy helpers', () => {
 
   it('states the snapshot/history limits honestly in the dialog note', () => {
     expect(MOVE_HISTORY_NOTE).toContain('Messages, title, model, agent and drafts stay');
+    expect(MOVE_HISTORY_NOTE).toContain('Drafts lose unsent quotes and attachments');
+    expect(MOVE_HISTORY_NOTE).toContain('Files and comments stay in the original workspace');
+    expect(MOVE_HISTORY_NOTE).toContain('Move back for file comments');
+    expect(MOVE_HISTORY_NOTE).toContain('Review comments appear on matching lines');
     expect(MOVE_HISTORY_NOTE).toContain('Snapshot history resets');
     expect(MOVE_HISTORY_NOTE).toContain('never restored into the new workspace');
     expect(MOVE_HISTORY_NOTE).toMatch(/undo, redo and rewind/i);
@@ -203,6 +212,84 @@ describe('copy helpers', () => {
     const many = moveWarningsCopy(['first problem', 'second problem']);
     expect(many).toContain("2 projects' worktrees could not be listed");
     expect(many).toContain('first problem');
+  });
+});
+
+describe('binding a new worktree to a separate move review', () => {
+  const commit = 'a'.repeat(40);
+  const source = {
+    name: 'aurora', path: A, head: commit, branch: 'main', is_main: true, is_current: true,
+    prunable: false, detached: false, locked: false,
+  };
+  const row = { ...source, name: 'fix', path: '/managed/fix', branch: 'truongcode/fix',
+    is_main: false, is_current: false };
+  const list = { repo_root: A, repo_name: 'aurora', worktrees_dir: '/managed', branches: ['main'], worktrees: [source] };
+  const result = { worktree: row, startup: {
+    status: 'failed' as const, exit_code: 1, duration_ms: 12, output: 'private output', truncated: false,
+  } };
+  const review = { id: 'unused', commit, startup: 'reviewed script' };
+  const checkout = moveCheckout(A, list, 'fix', review, result)!;
+
+  it('keeps completion and failure visible without retaining script output in the move', () => {
+    expect(checkout).toMatchObject({ repo: A, workspace: A, name: 'fix', path: row.path,
+      branch: row.branch, commit, failed: true, startup: 'Startup script failed (exit 1).' });
+    expect(JSON.stringify(checkout)).not.toContain(result.startup.output);
+    expect(moveCheckout(A, list, 'fix', { ...review, startup: '' }, result)).toBeUndefined();
+    expect(moveCheckout(B, list, 'fix', review, result)).toBeUndefined();
+  });
+
+  it('requires one exact new row at the approved commit before and after refresh', () => {
+    const inventory = { ...list, worktrees: [source, row] };
+    expect(hasMoveCheckout(inventory, checkout)).toBe(true);
+    expect(hasMoveCheckout(list, checkout)).toBe(false);
+    expect(moveCheckout(A, inventory, 'fix', review, result)).toBeUndefined();
+    expect(hasMoveCheckout({ ...list, worktrees: [source, row, row] }, checkout)).toBe(false);
+    for (const patch of [{ name: 'other' }, { path: B }, { branch: 'other' }, { head: '0'.repeat(40) },
+      { is_main: true }, { is_current: true }, { locked: true }, { prunable: true }, { detached: true }]) {
+      const other = { ...row, ...patch };
+      expect(moveCheckout(A, list, 'fix', review, { ...result, worktree: other })).toBeUndefined();
+      expect(hasMoveCheckout({ ...list, worktrees: [source, other] }, checkout)).toBe(false);
+    }
+  });
+
+  it('never falls back to another available target on missing, duplicate or changed catalog entries', () => {
+    const target = { name: row.name, path: row.path, branch: row.branch,
+      kind: 'worktree' as const, is_current: false, is_active: false };
+    const group = { ...TARGETS.groups[0], locations: [...TARGETS.groups[0].locations, target] };
+    const catalog = { ...TARGETS, groups: [group, TARGETS.groups[1]] };
+    const select = (value: MoveTargets) => moveCheckoutTarget(value, TARGETS.session_id, checkout);
+    expect(select(catalog)?.groups).toEqual([{ ...group, locations: [target] }]);
+    for (const value of [TARGETS, { ...catalog, workspace_path: B }, { ...catalog, session_id: 'another' },
+      { ...catalog, groups: [group, group] }, { ...catalog, groups: [{ ...group, project_path: B }] }]) {
+      expect(select(value)).toBeUndefined();
+    }
+    for (const patch of [{ name: 'other' }, { branch: 'other' }, { kind: 'root' as const },
+      { is_active: true }, { is_current: true }]) {
+      expect(select({ ...catalog, groups: [{ ...group, locations: [{ ...target, ...patch }] }] })).toBeUndefined();
+    }
+  });
+});
+
+describe('local material retired by a move', () => {
+  const active = { quotes: 1, attachments: 0 };
+  const parked = [
+    { session: 'a', quotes: 0, attachments: 1 },
+    { session: 'b', quotes: 2, attachments: 3 },
+  ];
+
+  it('counts the active quote and parked files together, keeping other chats separate', () => {
+    const loss = moveLoss('a', active, parked)!;
+    expect(loss).toEqual({ chat: { quotes: 1, attachments: 1 }, other: { quotes: 2, attachments: 3 } });
+    expect(moveLossLabel(loss)).toContain('1 unsent quote and 1 attachment from this chat');
+    expect(moveLossLabel(loss)).toContain('2 unsent quotes and 3 attachments parked in other chats');
+    expect(moveLoss('a', active, parked)).not.toBe(loss);
+  });
+
+  it('counts only the affected background chat and skips empty confirmations', () => {
+    expect(moveLossLabel(moveLoss('a', undefined, parked)!))
+      .toBe('Clear 1 attachment from this chat when the move succeeds.');
+    expect(moveLoss('c', undefined, parked)).toBeUndefined();
+    expect(moveLoss('c', { quotes: 0, attachments: 0 }, [])).toBeUndefined();
   });
 });
 

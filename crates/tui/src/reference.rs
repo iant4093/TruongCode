@@ -4,9 +4,12 @@
 //!
 //! Only an explicit user action may call this API. Catalog loading and reads
 //! are blocking, so use a worker outside a UI event loop.
+pub mod change;
 mod children;
 pub(crate) mod lines;
+mod workspace;
 use children::{Child, Chosen};
+pub(crate) use workspace::read_excerpt;
 
 use std::{
     path::{Path, PathBuf},
@@ -95,6 +98,83 @@ fn valid_component(s: &str) -> bool {
         && !protected_component(s)
 }
 
+impl Selection {
+    /// Both a named reference and an explicitly selected workspace excerpt
+    /// require the same unlinked ancestry and precise file identity.
+    fn inspect(
+        base: &Path,
+        relative: &Path,
+        directory: bool,
+        policy: &Policy<'_>,
+    ) -> Result<Self, &'static str> {
+        let logical = if relative.as_os_str().is_empty() {
+            base.to_owned()
+        } else {
+            base.join(relative)
+        };
+        validate_user_path(&logical).map_err(|_| UNSUPPORTED)?;
+        // Reject links in the configured directory too, including ancestors.
+        // OS aliases such as /var on macOS have a known physical spelling.
+        let configured = physical_spelling(base);
+        let requested = physical_spelling(&logical);
+        if !requested.starts_with(&configured) || policy.blocked(&logical, &requested) {
+            return Err(DENIED);
+        }
+        let root = registered_root(&configured)?;
+        let path = if requested == configured {
+            root.clone()
+        } else {
+            root.join(
+                requested
+                    .strip_prefix(&configured)
+                    .map_err(|_| UNSUPPORTED)?,
+            )
+        };
+        if !path.starts_with(&root) || policy.blocked(&logical, &path) {
+            return Err(DENIED);
+        }
+        let mut root_stamp = None;
+        let mut last = None;
+        let ancestors: Vec<_> = path
+            .ancestors()
+            .filter(|part| part.file_name().is_some())
+            .collect();
+        for part in ancestors.into_iter().rev() {
+            let name = part
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or(UNSUPPORTED)?;
+            if (part == root && !valid_component(name))
+                || (part.starts_with(&root) && !visible(part))
+                || matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    ".ssh" | ".gnupg" | ".git" | ".aws" | ".azure" | ".kube" | ".docker"
+                )
+            {
+                return Err(UNSUPPORTED);
+            }
+            let identity = stamp(part, part != path || directory).map_err(|_| UNSUPPORTED)?;
+            if part == root {
+                root_stamp = Some(identity);
+            }
+            last = Some(identity);
+        }
+        let root = root_stamp.ok_or(UNSUPPORTED)?;
+        let target = last.ok_or(UNSUPPORTED)?;
+        let canonical = logical.canonicalize().map_err(|_| UNSUPPORTED)?;
+        if !root.directory || strip_verbatim_prefix(canonical.clone()) != path {
+            return Err(UNSUPPORTED);
+        }
+        if policy.blocked(&logical, &canonical) {
+            return Err(DENIED);
+        }
+        if !target.directory && target.length > MAX_CONTEXT_BYTES as u64 {
+            return Err(TOO_LARGE);
+        }
+        Ok(Selection { root, path, target })
+    }
+}
+
 impl ReferenceRequest {
     pub fn parse(paths: &ConfigPaths, spec: &str) -> Result<Self, &'static str> {
         let catalog = load_references(paths).map_err(|_| CONFIG)?;
@@ -132,6 +212,22 @@ impl ReferenceRequest {
     pub fn spec(&self) -> &str {
         &self.spec
     }
+    /// Only the logical name and the original alias cross a parent jump.
+    /// Drop any range, child identity, preview and permission decision.
+    pub(crate) fn parent_spec(&self) -> Option<(String, Box<LocalReference>)> {
+        let (folder, _) = self.spec.trim_end_matches('/').rsplit_once('/')?;
+        let spec = if folder == self.name() {
+            folder.to_owned()
+        } else {
+            format!("{folder}/")
+        };
+        Some((spec, Box::new(self.entry.clone())))
+    }
+
+    pub(crate) fn has_parent(&self) -> bool {
+        !self.relative.as_os_str().is_empty()
+    }
+
     pub(crate) fn ranged(&self) -> bool {
         self.range.is_some()
     }
@@ -229,71 +325,7 @@ impl ReferenceRequest {
         if self.scope() == ConfigScope::Project && !base.starts_with(&paths.workspace_root) {
             return Err(UNSUPPORTED);
         }
-        let logical = if self.relative.as_os_str().is_empty() {
-            base.to_owned()
-        } else {
-            base.join(&self.relative)
-        };
-        validate_user_path(&logical).map_err(|_| UNSUPPORTED)?;
-        // Reject links in the configured directory too, including ancestors.
-        // OS aliases such as /var on macOS have a known physical spelling.
-        let configured = physical_spelling(base);
-        let requested = physical_spelling(&logical);
-        if !requested.starts_with(&configured) || policy.blocked(&logical, &requested) {
-            return Err(DENIED);
-        }
-        let root = registered_root(&configured)?;
-        let path = if requested == configured {
-            root.clone()
-        } else {
-            root.join(
-                requested
-                    .strip_prefix(&configured)
-                    .map_err(|_| UNSUPPORTED)?,
-            )
-        };
-        if !path.starts_with(&root) || policy.blocked(&logical, &path) {
-            return Err(DENIED);
-        }
-        let mut root_stamp = None;
-        let mut last = None;
-        let ancestors: Vec<_> = path
-            .ancestors()
-            .filter(|part| part.file_name().is_some())
-            .collect();
-        for part in ancestors.into_iter().rev() {
-            let name = part
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or(UNSUPPORTED)?;
-            if (part == root && !valid_component(name))
-                || (part.starts_with(&root) && !visible(part))
-                || matches!(
-                    name.to_ascii_lowercase().as_str(),
-                    ".ssh" | ".gnupg" | ".git" | ".aws" | ".azure" | ".kube" | ".docker"
-                )
-            {
-                return Err(UNSUPPORTED);
-            }
-            let identity = stamp(part, part != path || self.directory).map_err(|_| UNSUPPORTED)?;
-            if part == root {
-                root_stamp = Some(identity);
-            }
-            last = Some(identity);
-        }
-        let root = root_stamp.ok_or(UNSUPPORTED)?;
-        let target = last.ok_or(UNSUPPORTED)?;
-        let canonical = logical.canonicalize().map_err(|_| UNSUPPORTED)?;
-        if !root.directory || strip_verbatim_prefix(canonical.clone()) != path {
-            return Err(UNSUPPORTED);
-        }
-        if policy.blocked(&logical, &canonical) {
-            return Err(DENIED);
-        }
-        if !target.directory && target.length > MAX_CONTEXT_BYTES as u64 {
-            return Err(TOO_LARGE);
-        }
-        Ok(Selection { root, path, target })
+        Selection::inspect(base, &self.relative, self.directory, policy)
     }
 
     fn read(
@@ -352,26 +384,7 @@ impl ReferenceRequest {
         if self.inspect(paths, policy)? != *selected {
             return Err(STALE);
         }
-        let check = crate::runtime::reference_text_check(paths)
-            .ok_or("Could not check for saved credentials.")?;
-        const SECRET: &str = "This reference contains a saved credential and cannot be attached.";
-        if !check(self.spec()) || !check(value.name()) || !check(value.text()) {
-            return Err(SECRET);
-        }
-        let (context, range) = if let Some(lines) = self.range {
-            let (selected, plain) = lines.project(&value)?;
-            let plain = zeroize::Zeroizing::new(plain);
-            if !check(&plain) || !check(selected.name()) || !check(selected.text()) {
-                return Err(SECRET);
-            }
-            let complete = zeroize::Zeroizing::new(value.text().to_owned());
-            (selected, Some(RangeSource { complete, plain }))
-        } else {
-            (value, None)
-        };
-        if context.text().len() > limit {
-            return Err(TOO_LARGE);
-        }
+        let (context, range) = checked_context(paths, self.spec(), self.range, value, limit)?;
         policy.check()?;
         Ok(Snapshot {
             context,
@@ -379,6 +392,36 @@ impl ReferenceRequest {
             entries,
         })
     }
+}
+
+fn checked_context(
+    paths: &ConfigPaths,
+    spec: &str,
+    requested: Option<lines::Lines>,
+    value: LocalContext,
+    limit: usize,
+) -> Result<(LocalContext, Option<RangeSource>), &'static str> {
+    let check = crate::runtime::reference_text_check(paths)
+        .ok_or("Could not check for saved credentials.")?;
+    const SECRET: &str = "This reference contains a saved credential and cannot be attached.";
+    if !check(spec) || !check(value.name()) || !check(value.text()) {
+        return Err(SECRET);
+    }
+    let (context, range) = if let Some(lines) = requested {
+        let (selected, plain) = lines.project(&value)?;
+        let plain = zeroize::Zeroizing::new(plain);
+        if !check(&plain) || !check(selected.name()) || !check(selected.text()) {
+            return Err(SECRET);
+        }
+        let complete = zeroize::Zeroizing::new(value.text().to_owned());
+        (selected, Some(RangeSource { complete, plain }))
+    } else {
+        (value, None)
+    };
+    if context.text().len() > limit {
+        return Err(TOO_LARGE);
+    }
+    Ok((context, range))
 }
 
 // Finder and Explorer can hide otherwise ordinary, non-dot names.

@@ -20,10 +20,20 @@ pub(crate) fn ensure_table(db: &Connection) -> Result<(), StorageError> {
          id TEXT PRIMARY KEY NOT NULL, owner TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
          workspace TEXT NOT NULL, created_at INTEGER NOT NULL, bytes INTEGER NOT NULL, body TEXT NOT NULL);
          CREATE INDEX IF NOT EXISTS idx_tool_output_owner ON tool_output_cache(owner);")?;
-    db.execute(
-        "DELETE FROM tool_output_cache WHERE created_at<=?1",
-        [now_millis() - TTL_MS],
+    // Even a DELETE that matches nothing reserves SQLite's only writer.
+    // Keep opening an up-to-date history read-only when no rows expired.
+    let cutoff = now_millis() - TTL_MS;
+    let expired: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tool_output_cache WHERE created_at<=?1)",
+        [cutoff],
+        |row| row.get(0),
     )?;
+    if expired {
+        db.execute(
+            "DELETE FROM tool_output_cache WHERE created_at<=?1",
+            [cutoff],
+        )?;
+    }
     Ok(())
 }
 

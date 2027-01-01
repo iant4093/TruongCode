@@ -1398,6 +1398,23 @@ it('explains a hidden addition and scopes visibility to one route without changi
   expect(bridge.invoke.mock.calls.map(([name]) => name)).not.toContain('set_model');
 });
 
+it('reflects another window’s model visibility in the filtered settings list and keeps the provider return path', async () => {
+  await addFromFilteredProvider(true);
+  await click(followAdded);
+  expect(node(hiddenChoice).getAttribute('aria-checked')).toBe('false');
+  const external = JSON.stringify({ ...loadPreferences(), hiddenModels: [] });
+  localStorage.setItem(PREFS_STORAGE_KEY, external);
+  await act(async () => {
+    window.dispatchEvent(new StorageEvent('storage', { key: PREFS_STORAGE_KEY, newValue: external }));
+  });
+  expect(field(modelsSearch).value).toBe(candidate.localId);
+  expect(node(hiddenChoice).getAttribute('aria-checked')).toBe('true');
+  expect(localStorage.getItem(PREFS_STORAGE_KEY)).toBe(external);
+  await click(backLink);
+  expect(field(searchProviders).value).toBe('OpenROUTER');
+  expect(bridge.invoke.mock.calls.map(([name]) => name)).not.toContain('set_model');
+});
+
 it('retains the favourite when a user explicitly reveals a hidden model and never applies it automatically', async () => {
   await addFromFilteredProvider(true);
   await click(followAdded);

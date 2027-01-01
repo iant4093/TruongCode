@@ -13,6 +13,11 @@ import type { MoveTargets, ProposedMove, SessionMovePreview } from '../contract'
 import { describeError } from '../lib/format';
 import {
   MOVE_BUSY_HINT,
+  hasMoveCheckout,
+  moveCheckoutTarget,
+  moveLossLabel,
+  type MoveLoss,
+  type MoveCheckout,
   MOVE_HISTORY_NOTE,
   MOVE_NO_TARGETS_MESSAGE,
   hasSelectableMoveTargets,
@@ -26,19 +31,29 @@ import {
   selectableMoveTargets,
 } from '../lib/moveSession';
 import { Spinner } from './ui';
+import { MoveWorktree, type MoveWorktreeAccess } from './MoveWorktree';
 
 // WebKit can reveal only the radio glyph at the bottom of the list. The
 // checkout name, branch and path are part of the choice being reviewed.
 function revealDestination(panel: HTMLElement | null, focusedOnly = false) {
   const radio = panel?.querySelector<HTMLInputElement>('input[type="radio"]:checked:enabled');
   if (radio && (!focusedOnly || document.activeElement === radio)) {
-    radio.closest('.move-target-row')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    const nearest = { block: 'nearest', inline: 'nearest' } as const;
+    radio.closest('.move-target-row')?.scrollIntoView?.(nearest);
+    // A long warning can make the dialog itself scroll. Keep the active
+    // action reachable after revealing the checkout in the inner list.
+    const active = document.activeElement;
+    if (active instanceof HTMLButtonElement && panel?.contains(active)) active.scrollIntoView?.(nearest);
   }
 }
 
 export function MoveSessionModal({
   sessionTitle,
   sessionId,
+  creation,
+  loss,
+  reading,
+  sourceChanged,
   proposal,
   prepare,
   discard,
@@ -53,6 +68,11 @@ export function MoveSessionModal({
   /** Display title of the session being moved. */
   sessionTitle: string;
   sessionId: string;
+  creation?: MoveWorktreeAccess;
+  /** Distinct immutable count summaries identify distinct tray revisions. */
+  loss?: MoveLoss;
+  reading?: boolean;
+  sourceChanged?: boolean;
   proposal?: ProposedMove;
   prepare: (sessionId: string, path: string, proposalId?: string) => Promise<SessionMovePreview>;
   discard: (reviewId: string) => Promise<void>;
@@ -67,13 +87,19 @@ export function MoveSessionModal({
   /** Load `move_session_targets`; called on mount and by every Retry. */
   loadTargets: () => Promise<MoveTargets>;
   onCancel: (reason?: 'backdrop') => void;
-  onConfirm: (targetPath: string, reviewId: string) => void | Promise<void>;
+  onConfirm: (targetPath: string, reviewId: string, checkout?: MoveCheckout, consent?: MoveLoss) => void | Promise<void>;
 }) {
+  const [approved, setApproved] = useState<{ loss: MoveLoss; review: SessionMovePreview }>();
+  const [creating, setCreating] = useState(false);
+  const [created, setCreated] = useState<MoveCheckout>();
+  const pending = busy || (creating && !!creation?.pending);
+  const verified = !created || (!!creation && !creation.loading && hasMoveCheckout(creation.list, created));
+  const staleOwner = !!sourceChanged || (!creation && (creating || !!created));
   const panelRef = useRef<HTMLDivElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
   const retryRef = useRef<HTMLButtonElement>(null);
   const busyRef = useRef(busy);
-  busyRef.current = busy;
+  busyRef.current = pending;
   const loadTargetsRef = useRef(loadTargets);
   loadTargetsRef.current = loadTargets;
 
@@ -91,6 +117,14 @@ export function MoveSessionModal({
   const submitted = useRef<string | null>(null);
 
   useEffect(() => {
+    if (creating || staleOwner) return;
+    if (created && !verified) {
+      setLoading(false);
+      setTargets(null);
+      setSelectedPath(null);
+      setLoadError('Could not verify the new checkout. Check Worktrees or retry.');
+      return;
+    }
     let cancelled = false;
     const sequence = loadSequenceRef.current + 1;
     loadSequenceRef.current = sequence;
@@ -100,6 +134,15 @@ export function MoveSessionModal({
       .current()
       .then((result) => {
         if (cancelled || sequence !== loadSequenceRef.current) return;
+        if (created) {
+          const exact = !proposal && verified && workspacePath === created.workspace &&
+            moveCheckoutTarget(result, sessionId, created);
+          if (!exact) throw new Error('Could not verify the new checkout. Check Worktrees or retry.');
+          setTargets(exact);
+          setSelectedPath(created.path);
+          setLoading(false);
+          return;
+        }
         if (proposal) {
           // Never preselect a neighboring checkout if the proposed one disappeared.
           const groups = result.groups.map((group) => ({
@@ -136,18 +179,45 @@ export function MoveSessionModal({
     return () => {
       cancelled = true;
     };
-  }, [reloadNonce, proposal, sessionId, workspacePath]);
+  }, [reloadNonce, proposal, sessionId, workspacePath, creating, created, verified, staleOwner]);
+
+  function changeStep(form: boolean, checkout?: MoveCheckout) {
+    // Inventory loaded at workspace startup can belong to a different
+    // displayed chat. Ask for this chat's current creation receipt.
+    if (form) void creation?.refresh();
+    // Clear the selected location together with its approval. On Back we
+    // fetch a fresh catalog. A completed creation can only review its own row.
+    setTargets(null);
+    setSelectedPath(null);
+    setPrepared(null);
+    setLoading(true);
+    setLoadError(null);
+    initialFocusRef.current = false;
+    setCreated(checkout);
+    setCreating(form);
+    setApproved(undefined);
+  }
 
   function retry() {
     if (loading) return;
     // The Retry button unmounts while a new catalog is pending.
     cancelRef.current?.focus();
+    if (created && !verified && creation) void creation.refresh();
     setReloadNonce((value) => value + 1);
   }
 
   useLayoutEffect(() => {
-    revealDestination(panelRef.current, true);
-  }, [selectedPath]);
+    // The error and the reviewed title can each shorten the list. Two
+    // layouts in one frame can leave the observer seeing the same size.
+    if (busy) return;
+    const panel = panelRef.current;
+    const failed = !!(error || reviewError);
+    revealDestination(panel, !failed);
+    // WebKit may leave focus on the panel when the action was disabled.
+    if (failed && (document.activeElement === panel || document.activeElement === document.body)) {
+      cancelRef.current?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    }
+  }, [selectedPath, busy, error, reviewError, prepared]);
 
   useLayoutEffect(() => {
     const panel = panelRef.current;
@@ -161,7 +231,10 @@ export function MoveSessionModal({
   function focusable(): HTMLElement[] {
     const panel = panelRef.current;
     if (!panel) return [];
-    return Array.from(panel.querySelectorAll<HTMLElement>('button:enabled, input[type="radio"]:checked:enabled'));
+    return Array.from(panel.querySelectorAll<HTMLElement>(
+      'button:enabled, input:not([type="radio"]):enabled, input[type="radio"]:checked:enabled, ' +
+      'select:enabled, summary, [tabindex="0"]',
+    ));
   }
 
   useEffect(() => {
@@ -170,7 +243,14 @@ export function MoveSessionModal({
       if (!panel?.isConnected || document.hidden || panel.closest('[inert],[hidden],[aria-hidden="true"]') ||
           event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
           event.metaKey || event.ctrlKey || event.altKey || event.getModifierState('AltGraph')) return;
+      // Do not carry a held key from Create into a newly focused action.
+      if (event.repeat && (event.key === 'Enter' || event.key === ' ') &&
+          document.activeElement instanceof HTMLButtonElement && panel.contains(document.activeElement)) {
+        event.preventDefault();
+        return;
+      }
       if (event.key === 'Escape') {
+        if (event.target instanceof HTMLInputElement && event.target.type === 'search' && event.target.value) return;
         if (!event.shiftKey && !busyRef.current) {
           event.preventDefault();
           event.stopPropagation();
@@ -181,7 +261,7 @@ export function MoveSessionModal({
       if (event.key !== 'Tab') return;
       const active = document.activeElement;
       // Leave a manually focused, unchecked radio to its native group.
-      if (active instanceof HTMLInputElement && panel.contains(active) && !active.checked) return;
+      if (active instanceof HTMLInputElement && active.type === 'radio' && panel.contains(active) && !active.checked) return;
       const items = focusable();
       event.preventDefault();
       if (items.length === 0) {
@@ -205,14 +285,14 @@ export function MoveSessionModal({
   // Initial focus: the preselected target radio (keyboard arrows pick another
   // location immediately), the Retry button for a load failure, else Cancel.
   useEffect(() => {
-    if (initialFocusRef.current || loading) return;
+    if (creating || initialFocusRef.current || loading) return;
     initialFocusRef.current = true;
     queueMicrotask(() => {
       if (loadError !== null) {
         retryRef.current?.focus();
         return;
       }
-      if (!running && !proposal) {
+      if (!created && !running && !proposal) {
         const checked = panelRef.current?.querySelector<HTMLInputElement>(
           'input[type="radio"]:checked:not([disabled])',
         );
@@ -224,7 +304,7 @@ export function MoveSessionModal({
       }
       cancelRef.current?.focus();
     });
-  }, [loading, loadError, running, proposal]);
+  }, [loading, loadError, running, proposal, creating, created]);
 
   // If the session starts running while the dialog is open, keep focus on a
   // usable control (Cancel) instead of a newly disabled radio.
@@ -239,12 +319,14 @@ export function MoveSessionModal({
   const options = moveTargetOptions(targets);
   const hasTargets = hasSelectableMoveTargets(targets);
   const selectionError = moveSelectionError(targets, selectedPath);
+  const staleSource = !!loss && !!targets && targets.workspace_path !== workspacePath;
   const branch = options.find((item) => item.location.path === selectedPath)?.location.branch;
   useEffect(() => {
     setPrepared(null);
     setReviewError(null);
-    if (!targets || !selectedPath || selectionError || loadError || loading || busy || running) return;
-    if (targets.session_id !== sessionId) {
+    setApproved(undefined);
+    if (staleOwner || !verified || !targets || !selectedPath || selectionError || loadError || loading || busy || running) return;
+    if (targets.session_id !== sessionId || staleSource) {
       setReviewError('This chat changed. Reopen the move dialog.');
       return;
     }
@@ -276,13 +358,16 @@ export function MoveSessionModal({
       if (token && token !== submitted.current) release(token);
     };
   }, [prepare, discard, targets, sessionId, proposal, selectedPath, branch, selectionError, loadError,
-      loading, busy, running, reviewNonce]);
+      loading, busy, running, reviewNonce, verified, staleOwner, staleSource]);
 
   const review = prepared?.session_id === sessionId && prepared.destination === selectedPath &&
     prepared.source === targets?.workspace_path && prepared.branch === branch ? prepared : null;
   const title = (review?.title ?? sessionTitle).trim() || 'Untitled session';
+  const consent = !!loss && approved?.loss === loss && approved.review === review;
   const confirmDisabled =
+    staleOwner || staleSource || reading || (!!loss && !consent) ||
     review === null || submitted.current === review.review_id ||
+    !verified || (!!created && creation?.blocked) ||
     busy ||
     running ||
     loading ||
@@ -306,31 +391,41 @@ export function MoveSessionModal({
     if (confirmDisabled || selectedPath === null || !review || submitted.current === review.review_id) return;
     submitted.current = review.review_id;
     setPrepared(null);
-    void Promise.resolve(onConfirm(selectedPath, review.review_id)).finally(() => {
+    const result = loss ? onConfirm(selectedPath, review.review_id, created, loss) :
+      created ? onConfirm(selectedPath, review.review_id, created) : onConfirm(selectedPath, review.review_id);
+    void Promise.resolve(result).finally(() => {
       // A failed move still consumes the review. Always request a fresh
       // comparison before offering another attempt.
       setReviewNonce((value) => value + 1);
     });
   }
 
-  return (
-    <div
-      className="modal-backdrop"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !busy) onCancel('backdrop');
-      }}
-    >
-      <div
-        ref={panelRef}
-        className="panel move-session-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="move-session-title"
-        aria-describedby="move-session-desc move-session-note"
-        aria-busy={loading || busy ? 'true' : undefined}
-        tabIndex={-1}
-        data-testid="move-session-dialog"
-      >
+  const canCreate = !created && !proposal && creation && !busy && !running &&
+    !loading && !loadError && targets?.session_id === sessionId && targets.workspace_path === workspacePath &&
+    creation.list !== null;
+  useLayoutEffect(() => {
+    if (staleOwner) cancelRef.current?.focus();
+  }, [staleOwner]);
+
+  const content = staleOwner ? (
+    <>
+      <h3 id="move-session-title">Move session</h3>
+      <p id="move-session-desc" role="alert">The active chat changed. Close this dialog and try again.</p>
+      <p id="move-session-note">{creating || created ?
+        'Check Worktrees in the original project for any new checkout.' : 'Review the current location before moving.'}</p>
+      <div className="confirm-actions move-session-actions">
+        <button type="button" ref={cancelRef} className="button" onClick={() => onCancel()}>Cancel</button>
+      </div>
+    </>
+  ) : creating && creation ? (
+    <MoveWorktree
+      access={creation}
+      onCancel={() => onCancel()}
+      onBack={() => changeStep(false)}
+      onCreated={checkout => changeStep(false, checkout)}
+    />
+  ) : (
+      <>
         <div className="move-session-heading">
           <span className="move-session-icon" aria-hidden="true">
             <FolderInput size={16} />
@@ -349,6 +444,12 @@ export function MoveSessionModal({
           <span>Current location</span>
           <code>{targets?.workspace_path ?? workspacePath}</code>
         </p>
+
+        {created && creation && (
+          <div className="move-worktree-result" role={created.failed ? 'alert' : 'status'}>
+            Created <code>{created.path}</code>. {created.startup} Cancel keeps the checkout.
+          </div>
+        )}
 
         {running && (
           <div className="move-session-running" role="status" data-testid="move-session-running">
@@ -397,7 +498,8 @@ export function MoveSessionModal({
         {!loading && loadError === null && targets !== null && !hasTargets && (
           <div className="move-session-empty" role="status" data-testid="move-session-empty">
             <p>{MOVE_NO_TARGETS_MESSAGE}</p>
-            <p className="muted">Open or add another project to move this session there.</p>
+            <p className="muted">{canCreate ? 'Create a worktree or add another project.' :
+              'Open or add another project to move this session there.'}</p>
           </div>
         )}
 
@@ -523,6 +625,17 @@ export function MoveSessionModal({
             ) : <span>Checking workers and undo history…</span>}
           </div>
         )}
+        {reading && <p className="move-session-impact" role="status">Waiting for attachments to finish loading…</p>}
+        {!reading && loss && review && !loading && !busy && !running && !loadError && !selectionError && (
+          <label className="move-session-loss">
+            <input
+              type="checkbox"
+              checked={consent}
+              onChange={event => setApproved(event.currentTarget.checked ? { loss, review } : undefined)}
+            />
+            <span>{moveLossLabel(loss)}</span>
+          </label>
+        )}
         <p id="move-session-note" className="move-session-note">
           <Info size={13} aria-hidden="true" />
           <span>{MOVE_HISTORY_NOTE}</span>
@@ -536,6 +649,17 @@ export function MoveSessionModal({
         )}
 
         <div className="confirm-actions move-session-actions">
+          {canCreate && (
+            <button
+              type="button"
+              className="button move-worktree-new"
+              data-testid="move-worktree-new"
+              disabled={creation.blocked || creation.loading}
+              onClick={() => changeStep(true)}
+            >
+              <GitBranch size={14} aria-hidden="true" /> New worktree…
+            </button>
+          )}
           <button
             ref={cancelRef}
             type="button"
@@ -564,6 +688,29 @@ export function MoveSessionModal({
             {moveConfirmLabel(busy)}
           </button>
         </div>
+      </>
+  );
+
+  return (
+    <div
+      className="modal-backdrop"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !pending) onCancel('backdrop');
+      }}
+    >
+      <div
+        ref={panelRef}
+        className="panel move-session-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="move-session-title"
+        aria-describedby="move-session-desc move-session-note"
+        aria-busy={!staleOwner && (pending || (!creating && loading)) ? 'true' : undefined}
+        tabIndex={-1}
+        data-move-create={creating || undefined}
+        data-testid="move-session-dialog"
+      >
+        {content}
       </div>
     </div>
   );

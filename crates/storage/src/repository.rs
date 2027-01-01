@@ -372,27 +372,7 @@ impl SqliteRepository {
         configure_connection(&connection)?;
         apply_migrations(&mut connection)?;
         ensure_runtime_indexes(&connection);
-        // T65: additive sidecar table (`CREATE TABLE IF NOT EXISTS`) so the
-        // frozen migration files stay untouched; `from_connection` runs on
-        // every open (including in-memory test databases).
-        crate::session_agents::ensure_table(&connection)?;
-        named_sessions::ensure_table(&connection)?;
-        side_threads::ensure_tables(&connection)?;
-        crate::session_effort::ensure_table(&connection)?;
-        crate::archive::ensure_table(&connection)?;
-        crate::auxiliary::ensure_table(&mut connection)?;
-        crate::native_compaction::ensure_table(&connection)?;
-        crate::closed_windows::ensure_table(&connection)?;
-        crate::fork_origin::ensure_table(&connection)?;
-        crate::output_cache::ensure_table(&connection)?;
-        skill_origins::ensure_table(&connection)?;
-        tool_changes::ensure_table(&connection)?;
-        crate::child_threads::ensure_table(&connection)?;
-        crate::working_directory::ensure_table(&mut connection)?;
-        goals::ensure_table(&connection)?;
-        // Install the prompt-review triggers after every table they observe,
-        // including any one-time migration of the working directory history.
-        chat_window::revision::ensure_table(&connection)?;
+        ensure_runtime_tables(&mut connection)?;
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
             approval_authority: None,
@@ -2329,6 +2309,52 @@ fn ensure_runtime_indexes(connection: &Connection) {
     );
 }
 
+/// Fresh histories need dozens of table, index and trigger definitions.
+/// Commit them together. An established database may already have a writer,
+/// so only take a writer reservation when the last runtime table is absent.
+/// The marker is a batching hint, never a reason to skip a schema check.
+fn ensure_runtime_tables(connection: &mut Connection) -> Result<(), StorageError> {
+    // These two upgrades own their own transactions on legacy histories.
+    crate::auxiliary::ensure_table(connection)?;
+    crate::working_directory::ensure_table(connection)?;
+    let initialize = !connection.is_readonly(rusqlite::MAIN_DB)?
+        && connection.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM main.sqlite_schema
+                 WHERE type='table' AND name='chat_window_reviews')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+    if !initialize {
+        return ensure_shared_tables(connection);
+    }
+    // Another initializer may have finished while we waited for the lock.
+    // All definitions are idempotent, including the review triggers.
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    ensure_shared_tables(&transaction)?;
+    transaction.commit()?;
+    Ok(())
+}
+
+fn ensure_shared_tables(db: &Connection) -> Result<(), StorageError> {
+    crate::session_agents::ensure_table(db)?;
+    named_sessions::ensure_table(db)?;
+    side_threads::ensure_tables(db)?;
+    crate::session_effort::ensure_table(db)?;
+    crate::archive::ensure_table(db)?;
+    crate::native_compaction::ensure_table(db)?;
+    crate::closed_windows::ensure_table(db)?;
+    crate::fork_origin::ensure_table(db)?;
+    crate::output_cache::ensure_table(db)?;
+    skill_origins::ensure_table(db)?;
+    tool_changes::ensure_table(db)?;
+    crate::child_threads::ensure_table(db)?;
+    goals::ensure_table(db)?;
+    // Install review triggers only after every observed table exists.
+    chat_window::revision::ensure_table(db)?;
+    Ok(())
+}
+
 fn read_user_version(connection: &Connection) -> Result<u32, StorageError> {
     let raw: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     u32::try_from(raw).map_err(|_| StorageError::InvalidData {
@@ -2603,6 +2629,9 @@ pub(crate) fn load_snapshots_oldest_first_on(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     rows.into_iter().map(RawSnapshot::into_record).collect()
 }
+
+#[cfg(test)]
+mod initialization_tests;
 
 #[cfg(test)]
 mod tests {

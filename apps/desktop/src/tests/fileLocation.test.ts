@@ -79,3 +79,17 @@ describe('explicit source points', () => {
     expect(fileQueryPosition('notes#L12C5', fileQueryTarget('notes#L12C5'), file('notes#L12C5'))).toBeUndefined();
   });
 });
+
+it('resolves ordered source ranges without converting an invalid end into a start or a column', () => {
+  const raw = 'docs/guide.md#L3-L9';
+  const result = fileQueryTarget(raw);
+  expect(result).toEqual({ query: 'docs/guide.md', line: 3, endLine: 9 });
+  expect(fileQueryPosition(raw, result, { path: 'docs/guide.md', name: 'guide.md', dir: 'docs' }))
+    .toEqual({ line: 3, endLine: 9, label: 'Lines 3–9' });
+  expect(fileQueryPosition(raw, result, { path: raw, name: 'guide.md#L3-L9', dir: 'docs' })).toBeUndefined();
+  expect(fileQueryTarget('a#L4-L4')).toEqual({ query: 'a', line: 4 });
+  for (const query of ['#L4-L6', 'a#L0-L2', 'a#L8-L7', 'a#L2-L0', 'a#L2-L4294967296',
+    'a#L2-L' + '9'.repeat(700), 'a#L3-L', 'a#L5C3-L7', 'a#L3-8']) {
+    expect(fileQueryTarget(query)).toEqual({ query });
+  }
+});

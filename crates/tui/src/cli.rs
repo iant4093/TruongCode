@@ -157,6 +157,7 @@ mod output_schema;
 mod progress;
 pub mod prompt;
 mod references;
+pub use references::ReferenceCommand;
 mod run_title;
 mod session_pager;
 pub use interactive::{InteractiveArgs, MiniArgs};
@@ -281,10 +282,12 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// List visible local references without reading their contents.
+    /// List local references or edit a trusted global name without reading folder contents.
     References {
-        /// Print names, descriptions and scope as JSON.
-        #[arg(long)]
+        #[command(subcommand)]
+        command: Option<ReferenceCommand>,
+        /// Print a listing or change confirmation as JSON.
+        #[arg(long, global = true)]
         json: bool,
     },
     /// Inspect the current Git repository and its worktrees.
@@ -372,8 +375,8 @@ pub enum OnDenial {
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 #[command(group(clap::ArgGroup::new("run_source").args(["continue_session","session"])))]
 pub struct RunArgs {
-    /// Prompt to send to the agent. Optional with --stdin, --context-file, --reference or --file.
-    #[arg(required_unless_present_any = ["files", "stdin", "context_files","references"])]
+    /// Prompt to send to the agent. Optional with --stdin, --context-file, --excerpt, --reference or --file.
+    #[arg(required_unless_present_any = ["files", "stdin", "context_files", "excerpts", "references"])]
     pub prompt: Vec<String>,
     /// Run a fresh chat without saving session history, usage stats or undo.
     ///
@@ -407,6 +410,15 @@ pub struct RunArgs {
     /// unless --ephemeral is set.
     #[arg(long = "context-file", value_name = "PATH")]
     pub context_files: Vec<PathBuf>,
+    /// Send numbered lines from a visible workspace text file, such as src/main.rs#7-12.
+    ///
+    /// Use a relative path with #N or #N-M. Only the basename and selected
+    /// lines go into the prompt and history. Up to 200 lines and 16 KiB per
+    /// selection from a UTF-8 file up to 1 MiB. Repeat for more selections.
+    /// Shares the --context-file limits. Read from the invoking workspace
+    /// even with --worktree. Use --ephemeral to skip session history.
+    #[arg(long = "excerpt", value_name = "PATH#N-M")]
+    pub excerpts: Vec<String>,
     /// Attach a named local reference as text or a shallow folder listing.
     ///
     /// Use NAME or NAME/dir/ to send names only, or NAME/file.txt for text.
@@ -541,6 +553,12 @@ pub struct RunArgs {
     /// The native JSON event stream always includes reasoning.
     #[arg(long)]
     pub thinking: bool,
+    /// Show estimated input tokens by category for each completed parent step.
+    ///
+    /// Native JSON includes context_estimated events. Other formats write
+    /// counts to stderr. These estimates do not affect usage or billing.
+    #[arg(long)]
+    pub context_usage: bool,
     /// Request Fast processing for this one turn on supported native models.
     /// Premium token rates apply (estimated 2x). Does not carry over to workers.
     #[arg(long)]
@@ -1501,7 +1519,7 @@ async fn dispatch(
             }
             result
         }
-        Command::References { json } => references::list(json),
+        Command::References { command, json } => references::run(command, json),
         Command::Sessions(args) => sessions_command(args, SessionInventory::Global).await,
         Command::Session(args) => session::command(args, log_level.is_some()).await,
         Command::Artifact(args) => artifact::command(args),
@@ -1704,6 +1722,7 @@ async fn run_command(
     // is added to the prompt before the separately validated media parts.
     let compatible = args.format == Some(RunFormat::OpenCode);
     let has_context = !args.context_files.is_empty()
+        || !args.excerpts.is_empty()
         || !args.references.is_empty()
         || args
             .files
@@ -1718,14 +1737,8 @@ async fn run_command(
         }
         if has_context {
             *stage = RunStage::Attachments;
-            let (with_context, bytes) = context::append(
-                text,
-                &args.context_files,
-                &args.files,
-                &args.references,
-                args.binary_files,
-                compatible.then_some(&mut *stage),
-            )?;
+            let (with_context, bytes) =
+                context::append(text, &args, compatible.then_some(&mut *stage))?;
             context_bytes = bytes;
             text = Some(with_context);
         }
@@ -2643,7 +2656,8 @@ async fn execute_run(
     runtime.attach_mcp_form_handler(input.clone());
     let mut runner = runtime
         .runner_for_agent(&session, agent.as_deref())
-        .with_one_shot_titles();
+        .with_one_shot_titles()
+        .with_context_estimates(args.context_usage);
     if let Some(limit) = args.max_steps {
         runner = runner.with_parent_step_limit(limit);
     }
@@ -3136,6 +3150,28 @@ impl EventRenderer {
     /// Subagents finish on the shared bus before their parent has emitted
     /// its tool result. Both the live stream and final drain use this boundary.
     fn handle_for_turn(&mut self, event: &AgentEvent, parent: Uuid) -> io::Result<bool> {
+        if let AgentEvent::ContextEstimated {
+            session_id,
+            estimate,
+            ..
+        } = event
+        {
+            if *session_id != parent {
+                return Ok(false);
+            }
+            // Native JSON retains the exact event and message id. Neither
+            // compatibility JSON nor the answer stream may gain extra rows.
+            if !self.json || self.opencode.is_some() {
+                self.waiting = None;
+                self.end_reasoning()?;
+                writeln!(
+                    io::stderr().lock(),
+                    "{}",
+                    crate::context_usage::line(*estimate)
+                )?;
+                return Ok(false);
+            }
+        }
         if let Some(stream) = &mut self.opencode {
             stream.handle(&mut io::stdout().lock(), event)?;
             return Ok(

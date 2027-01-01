@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKey, type MouseEvent as ReactClick, type RefObject } from 'react';
+import { useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { LocateFixed, X } from 'lucide-react';
 import {
   cancelWorkspaceFileSymbols, openWorkspaceDefinition, workspaceFileDefinitions,
@@ -12,6 +12,7 @@ import {
 import { definitionError } from '../lib/fileOutline';
 import { splitFileLines } from '../lib/files';
 import { searchConsumerId } from '../lib/searchConsumer';
+import { guardSymbolActivation, keepSymbolFocus, plainSymbolClick } from '../lib/symbolActivation';
 import { getContextMenuRequest } from './ContextMenu';
 import { intactLookup, type LookupOwner } from './FileOutline';
 
@@ -30,18 +31,6 @@ type Completion = { request: FileSearchRequest } & (
   { error: string } | { result: FileDefinitions } | { opened: OpenedDefinition }
 );
 
-function guardActivation(event: ReactKey<HTMLButtonElement>) {
-  const modified = event.nativeEvent.isComposing || event.keyCode === 229 ||
-    event.metaKey || event.ctrlKey || event.altKey || event.shiftKey;
-  if ((modified || event.repeat) && (event.key === ' ' || event.key === 'Enter')) event.preventDefault();
-  return modified;
-}
-
-function plainClick(event: ReactClick<HTMLButtonElement>) {
-  return !event.defaultPrevented && !event.button && event.detail <= 1 &&
-    !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey;
-}
-
 /** An explicit lookup, never triggered by selecting text or opening a tab.
  * The host rechecks the user's chosen result before sending any file text. */
 export function useFileDefinition({
@@ -52,13 +41,14 @@ export function useFileDefinition({
   current: () => boolean;
   permission?: PermissionRequest | null;
   suspended: boolean;
-  onOpen: (opened: OpenedDefinition) => void;
+  onOpen: (opened: OpenedDefinition, origin: { line: number; column: number }) => void;
   findLocations?: typeof workspaceFileLocations;
 }) {
   const id = useId();
   const trigger = useRef<HTMLButtonElement>(null);
   const region = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
+  const find = useRef<HTMLButtonElement>(null);
   const dismiss = useRef<HTMLButtonElement>(null);
   const consumers = useRef({ find: '', open: '' });
   const sequence = useRef(0);
@@ -104,7 +94,7 @@ export function useFileDefinition({
     setCompletion(null);
     if ('opened' in completion) {
       close(false);
-      if (document.hasFocus()) onOpen(completion.opened);
+      if (point && document.hasFocus()) onOpen(completion.opened, point);
       return;
     }
     setIndex(0);
@@ -202,6 +192,23 @@ export function useFileDefinition({
 
   return {
     handleKey(event: KeyboardEvent) {
+      // WebKit can skip buttons in sequential focus navigation. Bridge
+      // only this pair so the next Tab still leaves the controls normally.
+      if (event.key === 'Tab' && active && point && !panel.busy && !pending.current &&
+          !event.metaKey && !event.ctrlKey && !event.altKey && !event.getModifierState('AltGraph') &&
+          available() && document.hasFocus() && panel.current()) {
+        const from = event.shiftKey ? find.current : input.current;
+        const to = event.shiftKey ? input.current : find.current;
+        if (from && from === event.target && from === document.activeElement && to?.isConnected &&
+            !to.disabled && to.tabIndex >= 0 && !to.closest('[hidden],[inert],[aria-hidden="true"]')) {
+          to.focus();
+          if (document.activeElement === to) {
+            event.preventDefault();
+            event.stopPropagation();
+            return true;
+          }
+        }
+      }
       if (open && event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
@@ -243,7 +250,7 @@ export function useFileDefinition({
                 title={name + ' (' + shortcut + ')'} aria-keyshortcuts={keys}
                 aria-pressed={panel.kind === kind} tabIndex={panel.kind === kind ? 0 : -1}
                 onClick={() => choose(kind)} onKeyDown={event => {
-                  if (guardActivation(event)) return;
+                  if (guardSymbolActivation(event)) return;
                   const n = lookupKinds.length;
                   const next = event.key === 'ArrowRight' ? (position + 1) % n :
                     event.key === 'ArrowLeft' ? (position + n - 1) % n :
@@ -269,8 +276,9 @@ export function useFileDefinition({
               setIndex(0);
               setPanel({ ...panel, value: event.target.value, result: undefined, error: undefined });
             }} />
-          <button type="button" className="button button-primary" disabled={!point || !!panel.busy}
-            onKeyDown={guardActivation} onClick={event => { if (plainClick(event)) void run(); }}>
+          <button type="button" ref={find} className="button button-primary" disabled={!point || !!panel.busy}
+            onKeyDown={guardSymbolActivation} onMouseDown={keepSymbolFocus}
+            onClick={event => { if (plainSymbolClick(event)) void run(); }}>
             Find {names.plural}
           </button>
         </div>
@@ -291,14 +299,14 @@ export function useFileDefinition({
           {rows.map((row, i) => (
             <button role="option" key={row.id} type="button" tabIndex={index === i ? 0 : -1} aria-selected={index === i}
               onFocus={() => setIndex(i)} onKeyDown={event => {
-                if (guardActivation(event)) return;
+                if (guardSymbolActivation(event)) return;
                 const next = event.key === 'ArrowDown' ? (i + 1) % rows.length :
                   event.key === 'ArrowUp' ? (i + rows.length - 1) % rows.length :
                     event.key === 'Home' ? 0 : event.key === 'End' ? rows.length - 1 : undefined;
                 if (next === undefined) return;
                 event.preventDefault();
                 event.currentTarget.parentElement?.querySelectorAll<HTMLElement>('[role=option]')[next]?.focus();
-              }} onClick={event => { if (plainClick(event)) void run(row); }}>
+              }} onClick={event => { if (plainSymbolClick(event)) void run(row); }}>
               <bdi>{row.path}</bdi> <span>Line {row.line}, column {row.column}</span>
             </button>
           ))}

@@ -1,3 +1,6 @@
+#[path = "excerpt_locations.rs"]
+mod locations;
+
 #[path = "excerpt_find.rs"]
 mod find;
 

@@ -266,6 +266,66 @@ fn stale_scope_archive_move_and_tampering_are_fail_closed() {
 }
 
 #[test]
+fn opening_history_reclaims_only_expired_tool_outputs_and_previews() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("history.db");
+    let repo = SqliteRepository::open(&path).unwrap();
+    let old = new_chat(&repo);
+    let current = new_chat(&repo);
+    let (a, _) = save(&repo, &old, DIFF);
+    let (b, _) = save(&repo, &current, DIFF);
+    let expired = repo
+        .cache_output(ROOT, old.id, a.id, "expired")
+        .unwrap()
+        .unwrap();
+    let kept = repo
+        .cache_output(ROOT, current.id, b.id, "current")
+        .unwrap()
+        .unwrap();
+    assert_eq!(size(&repo), 2);
+    {
+        let db = repo.lock().unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE tool_changes SET created_at=0 WHERE owner=?1",
+                [old.id.to_string()]
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.execute(
+                "UPDATE tool_output_cache SET created_at=0 WHERE id=?1",
+                [expired.to_string()]
+            )
+            .unwrap(),
+            1
+        );
+    }
+    let before = repo.load_messages(old.id).unwrap();
+    drop(repo);
+    let reopened = SqliteRepository::open(path).unwrap();
+    assert_eq!(size(&reopened), 1);
+    assert_eq!(displayed(&reopened, current.id).len(), 1);
+    assert_eq!(
+        reopened
+            .cached_output(ROOT, current.id, kept)
+            .unwrap()
+            .as_deref(),
+        Some("current")
+    );
+    let rows: i64 = reopened
+        .lock()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM tool_output_cache", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 1);
+    assert_eq!(reopened.load_messages(old.id).unwrap(), before);
+}
+
+#[test]
 fn old_or_over_budget_patches_expire_without_deleting_chat_content() {
     let repo = SqliteRepository::open_in_memory().unwrap();
     let owner = new_chat(&repo);

@@ -8,7 +8,9 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MoveTargets, SessionMovePreview } from '../contract';
 import { MoveSessionModal } from '../components/MoveSessionModal';
-import { MOVE_HISTORY_NOTE, MOVE_NO_TARGETS_MESSAGE } from '../lib/moveSession';
+import type { MoveWorktreeAccess } from '../components/MoveWorktree';
+import { setFieldValue } from '../lib/fieldEdit';
+import { MOVE_HISTORY_NOTE, MOVE_NO_TARGETS_MESSAGE, type MoveLoss } from '../lib/moveSession';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -95,6 +97,10 @@ interface Harness {
     busy?: boolean;
     error?: string | null;
     workspacePath?: string;
+    creation?: MoveWorktreeAccess;
+    loss?: MoveLoss;
+    reading?: boolean;
+    sourceChanged?: boolean;
   }) => void;
 }
 
@@ -106,6 +112,10 @@ function renderModal(
     busy?: boolean;
     error?: string | null;
     workspacePath?: string;
+    creation?: MoveWorktreeAccess;
+    loss?: MoveLoss;
+    reading?: boolean;
+    sourceChanged?: boolean;
     loadTargets?: () => Promise<MoveTargets>;
     proposal?: { session_id: string; request_id: string; destination: string };
     prepare?: (id: string, path: string, proposalId?: string) => Promise<SessionMovePreview>;
@@ -125,6 +135,10 @@ function renderModal(
     busy: options.busy ?? false,
     error: options.error ?? null,
     workspacePath: options.workspacePath ?? A,
+    creation: options.creation,
+    loss: options.loss,
+    reading: options.reading,
+    sourceChanged: options.sourceChanged,
   };
   const render = (patch: Partial<typeof current> = {}) => {
     current = { ...current, ...patch };
@@ -137,6 +151,10 @@ function renderModal(
           prepare,
           discard,
           workspacePath: current.workspacePath,
+          creation: current.creation,
+          loss: current.loss,
+          reading: current.reading,
+          sourceChanged: current.sourceChanged,
           running: current.running,
           busy: current.busy,
           error: current.error,
@@ -505,6 +523,74 @@ describe('MoveSessionModal — keyboard and focus trap', () => {
     expect(harness.onCancel).not.toHaveBeenCalled();
   });
 
+  it('reveals the selected checkout after a move error without taking focus from the action', async () => {
+    const harness = renderModal();
+    await flush();
+    const selected = radio(A_WT);
+    const reveal = vi.fn();
+    const action = cancelButton();
+    const visible = vi.fn();
+    Object.defineProperty(selected.closest('.move-target-row')!, 'scrollIntoView', { value: reveal });
+    Object.defineProperty(action, 'scrollIntoView', { value: visible });
+    action.focus();
+    const error = 'Could not verify the destination ' + 'worktree/'.repeat(32);
+    harness.rerender({ error });
+    await flush();
+    expect(dialog().querySelector('[role="alert"]')?.textContent).toBe(error);
+    expect(reveal).toHaveBeenCalledWith({ block: 'nearest', inline: 'nearest' });
+    expect(visible).toHaveBeenCalledWith({ block: 'nearest', inline: 'nearest' });
+    expect(document.activeElement).toBe(action);
+    expect(selected.checked).toBe(true);
+    press('Tab');
+    expect(document.activeElement).toBe(confirmButton());
+    expect(harness.onConfirm).not.toHaveBeenCalled();
+  });
+
+  it('keeps the destination and actions visible when the failed move refreshes its title', async () => {
+    const next = deferred<SessionMovePreview>();
+    let reads = 0;
+    const harness = renderModal({ prepare: async (_id, path) => ++reads === 1 ? preview(path) : next.promise });
+    await flush();
+    const reveal = vi.fn();
+    const visible = vi.fn();
+    Object.defineProperty(radio(A_WT).closest('.move-target-row')!, 'scrollIntoView', { value: reveal });
+    Object.defineProperty(cancelButton(), 'scrollIntoView', { value: visible });
+    harness.rerender({ busy: true });
+    dialog().focus();
+    harness.rerender({ busy: false, error: 'Could not move to this checkout' });
+    await flush();
+    expect(confirmButton().disabled).toBe(true);
+    reveal.mockClear();
+    visible.mockClear();
+    next.resolve({ ...preview(A_WT), title: 'M'.repeat(120) });
+    await flush();
+    expect(reveal).toHaveBeenCalled();
+    expect(visible).toHaveBeenCalled();
+    expect(document.activeElement).toBe(dialog());
+    expect(confirmButton().disabled).toBe(false);
+    expect(harness.onConfirm).not.toHaveBeenCalled();
+  });
+
+  it('reveals the focused checkout again after its reviewed title changes the available list height', async () => {
+    const next = deferred<SessionMovePreview>();
+    const harness = renderModal({ prepare: async (_id, path) => path === B_WT ? next.promise : preview(path) });
+    await flush();
+    const last = radio(B_WT);
+    const reveal = vi.fn();
+    Object.defineProperty(last.closest('.move-target-row')!, 'scrollIntoView', { value: reveal });
+    act(() => { last.focus(); last.click(); });
+    await flush();
+    expect(confirmButton().disabled).toBe(true);
+    reveal.mockClear();
+    next.resolve({ ...preview(B_WT), title: 'M'.repeat(120) });
+    await flush();
+    expect(reveal).toHaveBeenCalledWith({ block: 'nearest', inline: 'nearest' });
+    expect(last.checked).toBe(true);
+    expect(document.activeElement).toBe(last);
+    expect(confirmButton().disabled).toBe(false);
+    expect(harness.onConfirm).not.toHaveBeenCalled();
+  });
+
   it('keeps Cancel reachable while a target reload or a fresh review is pending', async () => {
     const reload = deferred<MoveTargets>();
     const next = deferred<SessionMovePreview>();
@@ -599,6 +685,19 @@ describe('MoveSessionModal — keyboard and focus trap', () => {
 describe('Move session review ownership', () => {
   const proposal = { session_id: TARGETS.session_id, request_id: 'proposed', destination: B_WT };
 
+  it.each(['manual', 'proposed'])('describes local notes and unsent quotes before a %s move', async origin => {
+    const harness = renderModal(origin === 'proposed' ? { proposal, workspacePath: A } : {});
+    await flush();
+    const confirm = confirmButton();
+    expect(confirm.disabled).toBe(false);
+    expect(confirm.getAttribute('aria-describedby')?.split(' ')).toEqual(['move-session-impact', 'move-session-note']);
+    const note = dialog().querySelector('#move-session-note')!;
+    expect(note.textContent).toContain('Drafts lose unsent quotes and attachments');
+    expect(note.textContent).toContain('Move back for file comments');
+    expect(note.textContent).toContain('Review comments appear on matching lines');
+    expect(harness.onConfirm).not.toHaveBeenCalled();
+  });
+
   it('limits an agent proposal to the reviewed worktree and starts focus on Cancel', async () => {
     const prepare = vi.fn(async (_: string, path: string) => preview(path));
     const harness = renderModal({ proposal, prepare });
@@ -686,5 +785,147 @@ describe('Move session review ownership', () => {
     await flush();
     act(() => harness.root.unmount());
     expect(discard).toHaveBeenCalledExactlyOnceWith('review-' + A_WT);
+  });
+});
+
+describe('new worktree in the Move dialog', () => {
+  const access: MoveWorktreeAccess = {
+    list: { repo_root: A, repo_name: 'aurora', worktrees_dir: '/managed', branches: [], worktrees: [] },
+    settings: null, loading: false, blocked: false, pending: false,
+    refresh: async () => {}, create: async () => undefined,
+  };
+  const newButton = () => dialog().querySelector<HTMLButtonElement>('[data-testid="move-worktree-new"]');
+
+  it('offers creation without another destination and traps keyboard focus on the creation step', async () => {
+    const h = renderModal({ creation: access, loadTargets: async () => ONLY_CURRENT });
+    await flush();
+    click(newButton()!);
+    expect(dialog().querySelector('#move-worktree-name')).toBe(document.activeElement);
+    expect(dialog().textContent).toContain('Uncommitted edits stay');
+    expect(confirmButton()).toBeNull();
+    press('Tab', { shiftKey: true });
+    expect(document.activeElement?.textContent).toContain('Refresh');
+    press('Tab');
+    expect(dialog().querySelector('#move-worktree-name')).toBe(document.activeElement);
+    press('Escape', { isComposing: true });
+    expect(h.onCancel).not.toHaveBeenCalled();
+    press('Escape');
+    expect(h.onCancel).toHaveBeenCalledOnce();
+  });
+
+  it('retires a pending move review and obtains a new one on Back', async () => {
+    const held = deferred<SessionMovePreview>();
+    const discard = vi.fn(async () => {});
+    const prepare = vi.fn().mockReturnValueOnce(held.promise).mockResolvedValue({ ...preview(A_WT), review_id: 'new' });
+    const h = renderModal({ creation: access, prepare, discard });
+    await flush();
+    click(newButton()!);
+    held.resolve({ ...preview(A_WT), review_id: 'retired' });
+    await flush();
+    expect(discard).toHaveBeenCalledWith('retired');
+    click(Array.from(dialog().querySelectorAll('button')).find(button => button.textContent === 'Back')!);
+    await flush();
+    expect(h.loadTargets).toHaveBeenCalledTimes(2);
+    click(confirmButton());
+    expect(h.onConfirm).toHaveBeenCalledWith(A_WT, 'new');
+  });
+
+  it('never adds checkout creation to an agent proposal', async () => {
+    renderModal({ creation: access, proposal: { session_id: TARGETS.session_id, request_id: 'agent', destination: A_WT } });
+    await flush();
+    expect(newButton()).toBeNull();
+    expect(rows()).toEqual([row(A_WT)]);
+  });
+
+  it('does not expose a late result or load a destination for a replacement owner', async () => {
+    const commit = 'a'.repeat(40);
+    const held = deferred<Awaited<ReturnType<MoveWorktreeAccess['create']>>>();
+    const create = vi.fn(() => held.promise);
+    const h = renderModal({ creation: {
+      ...access, create, settings: { startup: '', config_path: A + '/opencode.toml' },
+      list: {
+        repo_root: A, repo_name: 'aurora', worktrees_dir: '/managed', branches: ['main'],
+        creation: { id: 'aabbbbbb-1111-4111-8111-111111111119', head: commit, startup: '', branches: [['main', commit]] },
+        worktrees: [{ path: A, name: 'aurora', branch: 'main', head: commit,
+          is_current: true, is_main: true, detached: false, locked: false, prunable: false }],
+      },
+    } });
+    await flush();
+    click(newButton()!);
+    const field = dialog().querySelector<HTMLInputElement>('#move-worktree-name')!;
+    act(() => setFieldValue(field, 'ticket', 6));
+    click(dialog().querySelector<HTMLButtonElement>('[data-testid="move-worktree-create"]')!);
+    expect(create).toHaveBeenCalledWith('ticket', '');
+    h.rerender({ workspacePath: B, creation: undefined });
+    held.resolve({ workspace: A, repo: A, path: '/managed/ticket', branch: 'truongcode/ticket',
+      name: 'ticket', commit, startup: 'private result', failed: false });
+    await flush();
+    expect(h.loadTargets).toHaveBeenCalledTimes(1);
+    expect(h.onConfirm).not.toHaveBeenCalled();
+    expect(dialog().textContent).not.toContain('private result');
+    expect(dialog().textContent).not.toContain('/managed/ticket');
+    expect(dialog().querySelector('input, select, [data-testid="move-session-confirm"]')).toBeNull();
+    expect(dialog().querySelector('button')).toBe(document.activeElement);
+  });
+
+  it('locks pending creation and disables access after losing the active owner', async () => {
+    const h = renderModal({ creation: access });
+    await flush();
+    click(newButton()!);
+    h.rerender({ creation: { ...access, pending: true } });
+    press('Escape');
+    expect(h.onCancel).not.toHaveBeenCalled();
+    expect(dialog().querySelector('button:enabled')).toBeNull();
+    h.rerender({ creation: undefined });
+    expect(dialog().textContent).toContain('active chat changed');
+    expect(dialog().querySelectorAll('button:enabled')).toHaveLength(1);
+    expect(dialog().querySelector('button:enabled')?.textContent).toBe('Cancel');
+  });
+});
+
+describe('consent for unsent items', () => {
+  const loss = { chat: { quotes: 1, attachments: 1 }, other: { quotes: 0, attachments: 0 } };
+  const checkbox = () => dialog().querySelector<HTMLInputElement>('.move-session-loss input')!;
+  const toggle = () => act(() => checkbox().click());
+
+  it('requires fresh consent for another destination, a revised tray of the same size and a retry', async () => {
+    const h = renderModal({ loss });
+    await flush();
+    expect(confirmButton().disabled).toBe(true);
+    press('Tab');
+    expect(document.activeElement).toBe(checkbox());
+    toggle();
+    expect(confirmButton().disabled).toBe(false);
+    h.rerender({ loss: { ...loss } });
+    expect(checkbox().checked).toBe(false);
+    expect(confirmButton().disabled).toBe(true);
+    toggle();
+    act(() => radio(B).click());
+    await flush();
+    expect(checkbox().checked).toBe(false);
+    expect(confirmButton().disabled).toBe(true);
+    toggle();
+    click(confirmButton());
+    await flush();
+    expect(h.onConfirm).toHaveBeenCalledWith(B, expect.any(String), undefined, loss);
+    expect(checkbox().checked).toBe(false);
+    expect(confirmButton().disabled).toBe(true);
+  });
+
+  it('holds confirmation during a read, allows Cancel and refuses an unrelated source', async () => {
+    const h = renderModal({ loss, reading: true });
+    await flush();
+    expect(checkbox()).toBeNull();
+    expect(confirmButton().disabled).toBe(true);
+    expect(cancelButton().disabled).toBe(false);
+    h.rerender({ reading: false, workspacePath: B });
+    await flush();
+    expect(checkbox()).toBeNull();
+    expect(confirmButton().disabled).toBe(true);
+    h.rerender({ sourceChanged: true });
+    await flush();
+    expect(dialog().textContent).toContain('active chat changed');
+    expect(confirmButton()).toBeNull();
+    expect(h.onConfirm).not.toHaveBeenCalled();
   });
 });

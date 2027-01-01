@@ -2,12 +2,20 @@
 import type { WorkspaceFileContent, WorkspaceFileMatch } from '../contract';
 import { filePoint } from './fileLocation';
 
-export type FileQuery = { query: string; line?: number; column?: number };
+export type FileQuery = { query: string; line?: number; column?: number; endLine?: number };
 
 /** Keep a jump target separate from the host-supplied workspace path.
  * Parse only search text so a real filename ending in :12 stays addressable. */
 export function fileQueryTarget(raw: string): FileQuery {
   const query = raw.trim();
+  const range = /#L(\d+)-L(\d+)$/.exec(query);
+  if (range) {
+    const name = query.slice(0, range.index).trim();
+    const line = Number(range[1]);
+    const endLine = Number(range[2]);
+    if (!name || line < 1 || endLine < line || endLine > 0xffff_ffff) return { query };
+    return endLine > line ? { query: name, line, endLine } : { query: name, line };
+  }
   const point = filePoint(query);
   if (point !== undefined) {
     if (!point || !point.index || /^[a-z]:[^/\\]/i.test(query)) return { query };
@@ -35,6 +43,9 @@ export function fileQueryPosition(raw: string, target: FileQuery, file: Workspac
   if (exact(name)) return;
   if (column !== undefined && /:\d+$/.test(name) && exact(name.slice(0, name.lastIndexOf(':')))) {
     return { line: column, column: undefined, label: 'Line ' + column };
+  }
+  if (target.endLine !== undefined) {
+    return { line, endLine: target.endLine, label: 'Lines ' + line + '–' + target.endLine };
   }
   return { line, column, label: 'Line ' + line + (column === undefined ? '' : ', column ' + column) };
 }

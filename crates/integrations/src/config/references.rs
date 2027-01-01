@@ -96,6 +96,70 @@ impl ReferenceCatalog {
             && !self.unsupported_edits.contains(name)
     }
 
+    /// Render a single global alias change against the exact source used to
+    /// build this catalog. This is a preview only. The host checks the
+    /// selected directory, permissions and both files before publication.
+    pub fn edited_global(
+        &self,
+        original: Option<&str>,
+        name: &str,
+        folder: Option<&Path>,
+    ) -> Option<Zeroizing<String>> {
+        use toml_edit::{DocumentMut, Item, Table};
+
+        let revision = original.map(|text| <[u8; 32]>::from(Sha256::digest(text.as_bytes())));
+        if self.revision.global != revision {
+            return None;
+        }
+        let text = original.unwrap_or_default();
+        let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let mut doc = body.parse::<DocumentMut>().ok()?;
+        if let Some(folder) = folder {
+            if !self.can_add(name) || !folder.is_absolute() {
+                return None;
+            }
+            let table = doc
+                .entry("references")
+                .or_insert(Item::Table(Table::new()))
+                .as_table_like_mut()?;
+            if table
+                .insert(name, toml_edit::value(folder.to_str()?))
+                .is_some()
+            {
+                return None;
+            }
+        } else {
+            if !self.can_remove(name) {
+                return None;
+            }
+            ["references", "reference"]
+                .into_iter()
+                .find_map(|key| doc.get_mut(key)?.as_table_like_mut()?.remove(name))?;
+        }
+        let rendered = Zeroizing::new(doc.to_string());
+        // Match a consistently CRLF document when toml_edit normalizes
+        // its line endings. Preserve a document without a final newline.
+        let mut rendered = if text.contains("\r\n")
+            && text
+                .split_inclusive('\n')
+                .all(|line| !line.ends_with('\n') || line.ends_with("\r\n"))
+        {
+            Zeroizing::new(rendered.replace("\r\n", "\n").replace('\n', "\r\n"))
+        } else {
+            rendered
+        };
+        if !text.is_empty() && !text.ends_with('\n') && rendered.ends_with('\n') {
+            rendered.pop();
+            if rendered.ends_with('\r') {
+                rendered.pop();
+            }
+        }
+        if body.len() != text.len() {
+            rendered.insert(0, '\u{feff}');
+        }
+        Some(rendered)
+    }
+
     /// Preview the exact global text to be written. The project layer is
     /// still read through the normal workspace guard.
     pub fn from_global(paths: &ConfigPaths, global: Option<&str>) -> Result<Self, ReferenceError> {
@@ -354,6 +418,49 @@ fn parse(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn edits_require_the_original_source_and_keep_comments_and_native_line_endings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let paths = ConfigPaths::from_roots(
+            root.join("settings"),
+            root.join("data"),
+            root.join("project"),
+        );
+        let folder = root.join("folder");
+        for marker in ["", "\u{feff}"] {
+            let original =
+                format!("{marker}# keep this\r\n[references]\r\none = './one' # original\r\n");
+            let before = load(
+                &paths,
+                None,
+                Some(&original),
+                Some("[references]\nlocal='./src'\n"),
+            )
+            .unwrap();
+            let proposed = |name: &str| before.edited_global(Some(&original), name, Some(&folder));
+            assert!(proposed("one").is_none());
+            assert!(proposed("LOCAL").is_none());
+            assert!(proposed("bad/key").is_none());
+            assert!(before
+                .edited_global(Some(""), "two", Some(&folder))
+                .is_none());
+            assert!(before
+                .edited_global(Some(&original), "new", Some(Path::new("relative")))
+                .is_none());
+            assert!(before
+                .edited_global(Some(&original), "local", None)
+                .is_none());
+            let next = proposed("rust.api").unwrap();
+            assert!(next.starts_with(&original));
+            assert!(!next.replace("\r\n", "").contains('\n'));
+            let after = load(&paths, None, Some(&next), None).unwrap();
+            assert_eq!(after.get("rust.api").unwrap().directory(), folder);
+            let back = after.edited_global(Some(&next), "rust.api", None).unwrap();
+            assert_eq!(*back, original);
+        }
+    }
+
     #[test]
     fn tilde_resolves_only_with_an_explicit_home_under_global_authority() {
         let dir = tempfile::tempdir().unwrap();

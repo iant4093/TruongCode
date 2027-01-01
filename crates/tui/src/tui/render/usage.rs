@@ -212,22 +212,7 @@ fn draw_estimate(
                 e.tool_results = e.tool_results.saturating_add(std::mem::take(part));
             }
         }
-        [
-            ("Instructions", e.instructions),
-            ("Tool schemas", e.tool_definitions),
-            ("Conversation", e.conversation),
-            ("Reasoning", e.reasoning),
-            ("Tool inputs", e.tool_inputs),
-            ("File results", e.file_results),
-            ("Worker results", e.worker_results),
-            ("Shell output", e.shell_results),
-            ("Web results", e.web_results),
-            ("Skills", e.skill_results),
-            ("MCP resources", e.resource_results),
-            ("Other tools", e.tool_results),
-            ("Media", e.media),
-            ("Summaries", e.summaries),
-        ]
+        crate::context_usage::rows(e)
     };
     let mut rows = rows_for(estimate, false);
     let grouped = rows.iter().filter(|(_, n)| *n > 0).count() + 4 > usize::from(area.height);

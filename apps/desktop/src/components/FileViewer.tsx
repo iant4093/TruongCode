@@ -77,6 +77,8 @@ import type {
 } from 'react';
 import {
   ArrowDown,
+  ArrowLeft,
+  ArrowRight,
   ArrowUp,
   Check,
   ChevronDown,
@@ -219,7 +221,9 @@ import { useTableCellMenu } from './TableCellMenu';
 import { TableCellAction } from './TableCellAction';
 import { TableBody, TableHighlights, tableText } from './TableFind';
 import { TablePages, useTablePages } from './TablePages';
-import { useFileViewerKeys, type ExpandedVideo, type SourceEscape } from '../lib/fileViewerKeys';
+import { useFileViewerKeys, useSourceTravel, type ExpandedVideo, type SourceEscape, type VisitSource } from '../lib/fileViewerKeys';
+import { sourceLocator, type SourceJumpHistory, type SourceLocator, type SourcePoint } from '../lib/sourceJumpHistory';
+import { guardSymbolActivation, keepSymbolFocus, plainSymbolClick } from '../lib/symbolActivation';
 import { FileTabsBar, type FileTabControls } from './FileTabsBar';
 import type { FilePosition } from '../lib/fileTabs';
 import type { FileFindMemory } from '../lib/fileFindMemory';
@@ -272,6 +276,8 @@ export function FileViewer({
   onHeadingHandled,
   position,
   findMemory,
+  sourceHistory,
+  onVisitSource,
   findCaptureOnly = false,
   onRemember,
   path,
@@ -314,6 +320,8 @@ export function FileViewer({
   onHeadingHandled?: () => void;
   position?: FilePosition;
   findMemory?: FileFindMemory;
+  sourceHistory?: SourceJumpHistory;
+  onVisitSource?: VisitSource;
   /** An explicit source link is checked against the project, but is not a tab-return read. */
   findCaptureOnly?: boolean;
   onRemember?: (position: FilePosition) => void;
@@ -414,6 +422,7 @@ export function FileViewer({
   // T105: the watch seq this viewer mounted with is never re-applied.
   const watchSeqRef = useRef(initialWatchSeq ?? watchEvent?.seq ?? 0);
   const watchProbeRef = useRef(0);
+  const [lookupPoll, setLookupPoll] = useState(0);
   const [checkingPreview, setCheckingPreview] = useState(false);
   // T119 table tools. Sort/filter state lives here (not inside the preview
   // renderer) so Preview↔Source keeps it while the viewer stays mounted. The
@@ -886,6 +895,9 @@ export function FileViewer({
         setFreshness((current) => (current === 'current' ? current : 'current'));
         return;
       }
+      // A quick automatic reread can settle in the same render as the
+      // changed stat. Preserve that transition for the retiring lookup.
+      if (panelRef.current?.querySelector('.file-outline')) setLookupPoll(value => value + 1);
       snapshotInvalidRef.current = true;
       setFreshness(reading);
       if (action === 'auto-refresh') {
@@ -1136,6 +1148,31 @@ export function FileViewer({
     return () => window.removeEventListener('keydown', toggle, true);
   });
 
+  // A tab activation without a requested point is not a jump. Only the
+  // first read may claim the original link, never an automatic replacement.
+  const sourceIdentity = useMemo(() => ({}), [sourceHistory, file, expectedWorkspace, findCaptureOnly]);
+  const firstSource = useRef<object | null>(null);
+  const [confirmed, setConfirmed] = useState<{ owner: object; read: SourceLocator }>();
+  useLayoutEffect(() => {
+    setConfirmed(undefined);
+    if (!sourceHistory || !file || !expectedWorkspace || !tabs || file.path !== path) return;
+    firstSource.current ??= sourceIdentity;
+    let retired = false;
+    void sourceLocator(expectedWorkspace, file, findCaptureOnly).then(read => {
+      if (retired || !read || !currentFile?.() || !windowVisible()) return;
+      if (firstSource.current === sourceIdentity && initialLine &&
+          panelRef.current?.querySelector('[data-jump][data-line="' + initialLine + '"]')) {
+        sourceHistory.record(tabs.tabs, read, { line: initialLine, column: initialColumn, endLine: initialEndLine });
+      }
+      setConfirmed({ owner: sourceIdentity, read });
+    });
+    return () => { retired = true; };
+  }, [sourceIdentity]);
+  const confirmedRead = confirmed?.owner === sourceIdentity ? confirmed.read : undefined;
+  function rememberJump(point: SourcePoint) {
+    if (sourceReady && confirmedRead && currentFile?.()) sourceHistory?.record(tabs.tabs, confirmedRead, point);
+  }
+
   const [symbolJump, setSymbolJump] = useState<OutlineJump>();
   // FileSource consumes the jump in its layout effect. Never replay it
   // when toggling back to Source, refreshing or reopening the tab.
@@ -1153,6 +1190,7 @@ export function FileViewer({
         !Array.from(document.querySelectorAll('dialog[open], [aria-modal="true"]')).some(d => !d.contains(panel));
     },
     jump: destination => {
+      rememberJump(confirmedRead?.(destination) ? destination : { line: destination.line });
       setLine(undefined);
       setSymbolJump(destination);
     },
@@ -1166,6 +1204,7 @@ export function FileViewer({
     suspended: suspended || lookupBusy,
     current: lookupCurrent,
     onJump: (jump) => {
+      rememberJump(jump);
       setLine(undefined);
       setModeChoice('source');
       setSymbolJump(jump);
@@ -1175,13 +1214,46 @@ export function FileViewer({
   const definition = useFileDefinition({
     owner: onOpenDefinition && mode === 'source' && !lookupBusy ? outline.owner : null,
     viewer: panelRef, permission: outlinePermission, current: lookupCurrent, suspended, findLocations,
-    onOpen: opened => {
+    onOpen: (opened, origin) => {
       if (!lookupCurrent() || !file || panelRef.current?.querySelector('[data-source-editor]')) return;
+      rememberJump(origin);
       if (opened.file.path === path) {
+        rememberJump(opened);
         setSymbolJump({ file, line: opened.line, column: opened.column, current: lookupCurrent, clearSelection: true });
-      } else onOpenDefinition?.(opened);
+      } else {
+        findMemory?.markDefinitionTarget(opened.file);
+        onOpenDefinition?.(opened);
+      }
     },
   });
+
+  const travel = useSourceTravel({
+    panel: panelRef, files: tabs?.tabs, history: sourceHistory, read: confirmedRead, visit: onVisitSource,
+    blocked: !sourceReady || !visible || viewerInert || lookupBusy || mode !== 'source' ||
+      !!outline.panel || !!definition.panel || !!fileContext?.comments?.draft,
+    current: () => currentSource() && windowVisible() && !panelRef.current?.querySelector('[data-source-editor]'),
+  });
+  function locationButton(direction: -1 | 1) {
+    const back = direction === -1;
+    const target = back ? travel.previous : travel.next;
+    const title = back ? 'Previous source location' : 'Next source location';
+    const busy = travel.pending?.direction === direction;
+    const Icon = busy ? Loader2 : back ? ArrowLeft : ArrowRight;
+    return (
+      <button type="button" className="icon-button" title={title} aria-label={title}
+        disabled={travel.blocked || !target} aria-disabled={!!travel.pending || undefined} aria-busy={busy || undefined}
+        onKeyDown={guardSymbolActivation}
+        onMouseDown={event => {
+          // WebKit blurs even the focused button before click. A busy
+          // press must not cancel the guard and start a second read.
+          if (travel.pending) event.preventDefault();
+          else keepSymbolFocus(event);
+        }}
+        onClick={event => { if (!travel.pending && plainSymbolClick(event)) travel.start(direction, event.currentTarget); }}>
+        <Icon size={14} aria-hidden="true" className={busy ? 'spin' : undefined} />
+      </button>
+    );
+  }
 
   const readerOutline = useReaderOutline({
     file: ready && mode === 'preview' && !!file.content && !file.truncated &&
@@ -1206,6 +1278,11 @@ export function FileViewer({
     } : undefined;
   useFileViewerKeys({
     tabs, suspended: viewerInert, onClose, panel: panelRef, expandedVideo, sourceEscape,
+    cancelSourceStep: travel.cancel,
+    lookup: outlineSession && currentFile && tabs?.tabs.workspace === expectedWorkspace ? {
+      session: outlineSession, open: !!outline.panel || !!definition.panel,
+      watch: watchEvent?.seq, poll: lookupPoll, current: () => windowVisible() && currentFile(),
+    } : undefined,
     handleFind: event => {
       if (lineJump.handleKey(event)) return true;
       if (definition.handleKey(event) || outline.escape(event) || readerOutline.escape(event)) return true;
@@ -2090,6 +2167,12 @@ export function FileViewer({
             </div>
           </div>
           <div className="file-viewer-actions">
+            {(travel.previous || travel.next) && (
+              <div className="file-viewer-locations" role="group" aria-label="Source navigation">
+                {locationButton(-1)}
+                {locationButton(1)}
+              </div>
+            )}
             <FileFindButton find={find} />
             {!outline.panel && !definition.panel && lineJump.button}
             {readerOutline.buttons}
@@ -2334,7 +2417,8 @@ export function FileViewer({
               )}
               <FileSource file={file} context={fileContext} initialLine={line}
                 tabPosition={position?.mode === 'source' ? position : undefined}
-                tabReference={initialColumn === undefined && !fileContext?.comments?.reveal ? findSource?.reference : undefined}
+                tabReference={!fileContext?.comments?.reveal && (!findCaptureOnly || initialColumn === undefined)
+                  ? findSource?.reference : undefined}
                 currentSource={currentSource} sameReadAfterMove={sameReadAfterMove}
                 sourceEscape={sourceEscape} focusCursor={focusCursor}
                 readRevision={mediaRefreshKey} refreshing={refreshing}

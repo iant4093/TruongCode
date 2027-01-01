@@ -8,6 +8,7 @@ import { completeFileText, filePaths, matchesFileLabel } from '../lib/filePathCo
 import type { FilePreviewKind } from '../lib/filePreview';
 import { fileOutline, outlineError, outlineReadApproval, validOutlineTicket } from '../lib/fileOutline';
 import { searchConsumerId } from '../lib/searchConsumer';
+import { guardSymbolActivation, keepSymbolFocus, plainSymbolClick } from '../lib/symbolActivation';
 import { useOutlineSelection } from '../hooks/useOutlineSelection';
 import { getContextMenuRequest } from './ContextMenu';
 
@@ -213,8 +214,9 @@ export function useFileOutline({
           <>
             <div>Loading sends this file to its configured local language server. It may start a process and read this project.</div>
             {panel.error && <div role="alert">{panel.error}</div>}
-            <button type="button" className="button" ref={confirm} onClick={() => { void load(); }}
-              onKeyDown={e => { if (e.repeat && (e.key === 'Enter' || e.key === ' ')) e.preventDefault(); }}>
+            <button type="button" className="button" ref={confirm}
+              onKeyDown={guardSymbolActivation} onMouseDown={keepSymbolFocus}
+              onClick={event => { if (plainSymbolClick(event)) void load(); }}>
               Load file symbols
             </button>
           </>

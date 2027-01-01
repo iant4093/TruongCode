@@ -8416,7 +8416,16 @@ body:has(.composer-agent-menu) .toast-stack:not([inert]) {
   display: flex;
   flex-direction: column;
   padding: 20px;
-  overflow: hidden;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+}
+
+@media (max-height: 740px) {
+  .move-session-dialog {
+    width: min(680px, calc(100% - 32px));
+    padding: 14px;
+  }
 }
 
 .move-session-heading {
@@ -8561,7 +8570,8 @@ body:has(.composer-agent-menu) .toast-stack:not([inert]) {
 
 .move-session-groups {
   flex: 1 1 auto;
-  min-height: 0;
+  /* Leave room for a name, branch and path even with a warning and error. */
+  min-height: 76px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -8723,6 +8733,25 @@ body:has(.composer-agent-menu) .toast-stack:not([inert]) {
   line-height: 1.45;
 }
 
+.move-session-loss {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.45;
+  cursor: pointer;
+}
+
+.move-session-loss input {
+  flex: none;
+  margin: 2px 0;
+}
+
 .move-session-note {
   display: flex;
   align-items: flex-start;
@@ -8750,7 +8779,40 @@ body:has(.composer-agent-menu) .toast-stack:not([inert]) {
 
 .move-session-actions {
   flex: none;
+  flex-wrap: wrap;
   margin-top: 12px;
+}
+
+.move-worktree-new {
+  margin-right: auto;
+}
+
+.move-worktree-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(205px, 100%), 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.move-worktree-fields .text-input {
+  width: 100%;
+}
+
+.move-worktree-hint,
+.move-worktree-result {
+  margin: 10px 0 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.move-worktree-result[role='alert'] {
+  color: var(--text-primary);
+}
+
+.move-session-dialog .worktree-create-review {
+  flex: none;
+  margin-top: 10px;
 }
 
 html[data-resolved-scheme='light'] .move-session-icon {
@@ -18420,6 +18482,16 @@ html[data-resolved-scheme='light'] .file-viewer-layer {
   justify-content: flex-end;
   align-items: center;
   gap: 3px;
+}
+
+.file-viewer-locations {
+  display: inline-flex;
+  align-items: center;
+  gap: inherit;
+}
+
+.file-viewer-locations [aria-busy='true'] {
+  cursor: progress;
 }
 
 /* Keep the editor menu beside its trigger, and Close with the file

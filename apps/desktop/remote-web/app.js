@@ -169,6 +169,7 @@
     transcriptSig: null,
     navSig: null,
     homeSig: null,
+    homePressEpoch: 0,
     bannerSig: null,
     modelQuery: '',
     modelPendingId: null,
@@ -1204,13 +1205,26 @@
       draft.issue = '';
     } else if (saved !== draft.base) draft.issue = 'changed';
     else draft.issue = 'storage';
+    // Another tab can replace a verified edit while it is still in the
+    // foreground. Keep the copy we offered to review with this exact chat.
+    // A clear or a confirmed save ends that review, even on a later visit.
+    if (saved !== undefined && !draft.dirty) {
+      draft.conflict = draft.issue === 'changed' && draft.text && saved &&
+        draft === state.drafts[state.draftKey] ? { createdAt: snapshot().pickerCreatedAt } : null;
+    }
+  }
+
+  function replacedConflict(key, snap) {
+    var draft = key && state.drafts[key];
+    return draft && !draft.dirty && draft.conflict && draft.conflict.createdAt !== snap.pickerCreatedAt;
   }
 
   function loadDraft(key) {
     if (!key) return '';
     var draft = state.drafts[key];
     var saved = readDraft(key);
-    if (!draft || (!draft.dirty && saved !== undefined)) {
+    if (!draft || replacedConflict(key, snapshot()) ||
+        (!draft.dirty && saved !== undefined && (!draft.conflict || !saved))) {
       draft = state.drafts[key] = { text: saved || '', base: saved, dirty: false };
     }
     compareDraft(draft, saved);
@@ -2559,11 +2573,16 @@
     return draft && draft.text && draft.text === promptInput.value ? state.draftKey : null;
   }
 
+  function cancelHomePress() {
+    state.homePressEpoch += 1;
+  }
+
   function renderHome() {
     if (state.view !== 'home') return;
     var snap = snapshot();
     var nav = deriveNavigation();
     var draftKey = homeDraftKey(snap);
+    var newOwner = !nav.currentSessionId && snap ? dismissalOwner(snap) : null;
     var revision = state.draftRevision;
     var sig;
     try {
@@ -2572,6 +2591,7 @@
         nav.currentSessionId,
         !!snap,
         draftKey ? revision : null,
+        newOwner,
         nav.projects.map(function (p) {
           return [p.path, p.name, p.sessionCount, p.updatedAt];
         }),
@@ -2633,11 +2653,19 @@
       }
       var start = el('button', draftKey ? 'button' : 'button button-primary');
       start.type = 'button';
+      start.dataset.focusKey = 'home-new:' + nav.workspacePath;
+      // WebKit blurs a focused button during its own mouse press. Retain
+      // existing keyboard focus without forcing it onto a new pointer target.
+      start.addEventListener('mousedown', function (event) {
+        if (event.button === 0 && document.activeElement === start) event.preventDefault();
+      });
       start.appendChild(icon('plus'));
       start.appendChild(el('span', '', 'New session'));
-      start.addEventListener('click', function () {
+      bindTurnControl(start, function () {
+        if (!start.isConnected || state.view !== 'home' || !state.authenticated ||
+            overlayContainer() || !newOwner || newOwner !== dismissalOwner(snapshot())) return;
         void createNewSession();
-      });
+      }, true);
       actions.appendChild(start);
     }
     head.appendChild(actions);
@@ -3716,19 +3744,26 @@
       JSON.stringify(current.chat) === JSON.stringify(target.chat);
   }
 
-  function bindTurnControl(button, activate) {
+  function bindTurnControl(button, activate, home) {
     // A poll can switch the action's owner while a finger or key is held.
     var pressedFor = null;
-    function remember() { pressedFor = JSON.stringify(actionTarget(snapshot())); }
+    function owner() {
+      return JSON.stringify([actionTarget(snapshot()), home && state.homePressEpoch]);
+    }
+    function remember() { pressedFor = owner(); }
     button.addEventListener('pointerdown', remember);
-    button.addEventListener('pointercancel', function () { pressedFor = null; });
+    button.addEventListener('pointercancel', function () {
+      if (home) cancelHomePress();
+      else pressedFor = null;
+    });
+    if (home) button.addEventListener('blur', cancelHomePress);
     button.addEventListener('keydown', function (event) {
       if (event.key !== 'Enter' && event.key !== ' ') return;
-      if (event.repeat) event.preventDefault();
+      if (event.repeat || (home && (event.isComposing || event.keyCode === 229))) event.preventDefault();
       else remember();
     });
     button.addEventListener('click', function (event) {
-      var stale = pressedFor !== null && pressedFor !== JSON.stringify(actionTarget(snapshot()));
+      var stale = pressedFor !== null && pressedFor !== owner();
       pressedFor = null;
       if (!button.disabled && !stale && event.detail < 2) activate();
     });
@@ -4302,8 +4337,11 @@
     var snap = state.data.snapshot;
     // A partial poll cannot silently downgrade an already guarded page.
     if (prevSnap && prevSnap.picker !== undefined && snap.picker === undefined) snap.picker = null;
-    if (pendingPermissions().length || (state.dismissalTap && !state.dismissalTap.pending &&
-        state.dismissalTap.owner !== dismissalOwner(snap))) forgetDismissalTap();
+    if (pendingPermissions().length) {
+      cancelHomePress();
+      forgetDismissalTap();
+    } else if (state.dismissalTap && !state.dismissalTap.pending &&
+        state.dismissalTap.owner !== dismissalOwner(snap)) forgetDismissalTap();
     // Let confirmed actions restore focus after their controls re-enable.
     // Polls retire only sheets whose actual choices or owner changed.
     if (prevSnap && !modelOverlay.hidden && state.actionInFlight !== 'model' &&
@@ -4320,7 +4358,7 @@
     }
     if (staleSendPress()) cancelSendPress();
     var newKey = draftKeyFor(snap);
-    if (newKey !== state.draftKey) {
+    if (newKey !== state.draftKey || replacedConflict(newKey, snap)) {
       // Failed edits stay in memory with their owner. Never replay a
       // previous tab's value over a newer save just because we switched.
       closeDraftReview();
@@ -4925,6 +4963,7 @@
     sendBtn.addEventListener('pointerdown', rememberSendPress);
     sendBtn.addEventListener('pointercancel', cancelSendPress);
     window.addEventListener('blur', function () {
+      cancelHomePress();
       forgetDismissalTap();
       cancelSuggestionPress();
       cancelSendPress();
@@ -4996,6 +5035,7 @@
     document.addEventListener('visibilitychange', function () {
       if (!state.authenticated) return;
       if (document.hidden) {
+        cancelHomePress();
         forgetDismissalTap();
         cancelSuggestionPress();
         closeDraftReview();

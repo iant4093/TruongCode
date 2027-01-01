@@ -124,6 +124,44 @@ describe('temporary source tab Find', () => {
 });
 
 describe('temporary linked lines', () => {
+
+  it('keeps the column on the verified origin and replaces it completely on a later line jump', async () => {
+    const state = memory();
+    const origin = state.source(read, tabs)!.reference;
+    const layout = { width: 552, height: 270, scale: 1.2, wrap: false };
+    origin.remember(2, undefined, 3);
+    state.followDefinition(read, { ...tabs, active: other });
+    origin.capture!(() => layout);
+    const returned = state.source({ ...read }, tabs)!.reference;
+    expect(await returned.restore()).toEqual({ line: 2, column: 3, layout });
+    returned.capture!(() => undefined);
+    expect(await returned.restore()).toEqual({ line: 2, column: 3 });
+    const late = returned.restore();
+    returned.remember(1);
+    expect(await late).toBeNull();
+    expect(await state.source({ ...read }, tabs)!.reference.restore()).toEqual({ line: 1 });
+  });
+
+  it('rejects ambiguous, oversized or stale columns and never persists a definition destination', async () => {
+    const state = memory();
+    const origin = state.source(read, tabs)!.reference;
+    for (const column of [0, -1, 1.5, read.size + 1, Infinity, NaN]) {
+      origin.remember(1, undefined, 2);
+      origin.remember(2, undefined, column);
+      expect(await origin.restore()).toBeNull();
+    }
+    origin.remember(1, 3, 2);
+    expect(await origin.restore()).toBeNull();
+    state.markDefinitionTarget(read);
+    origin.remember(2, undefined, 2);
+    expect(await origin.restore()).toBeNull();
+    const fresh = state.source({ ...read }, tabs)!.reference;
+    fresh.remember(2, undefined, 2);
+    expect(await fresh.restore()).toEqual({ line: 2, column: 2 });
+    const edited = state.source({ ...read, content: read.content.replace('two', 'six') }, tabs)!.reference;
+    expect(await edited.restore()).toBeNull();
+    expect(await fresh.restore()).toBeNull();
+  });
   it('returns from a definition with only the verified origin marker and its departing dimensions', async () => {
     const state = memory();
     const destination = { ...tabs, active: other };

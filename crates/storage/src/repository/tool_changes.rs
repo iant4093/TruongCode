@@ -59,10 +59,17 @@ pub(super) fn ensure_table(db: &Connection) -> Result<(), StorageError> {
             DELETE FROM tool_changes WHERE call_part=OLD.id OR result_part=OLD.id;
           END;",
     )?;
-    db.execute(
-        "DELETE FROM tool_changes WHERE created_at<=?1",
-        [now_millis() - TTL],
+    // Even a DELETE that matches nothing reserves SQLite's only writer.
+    // Keep opening an up-to-date history read-only when no rows expired.
+    let cutoff = now_millis() - TTL;
+    let expired: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tool_changes WHERE created_at<=?1)",
+        [cutoff],
+        |row| row.get(0),
     )?;
+    if expired {
+        db.execute("DELETE FROM tool_changes WHERE created_at<=?1", [cutoff])?;
+    }
     Ok(())
 }
 

@@ -73,6 +73,75 @@ it.each([true, false])('keeps numbered file navigation inside the focused, curre
   }
 });
 
+it('moves one Tab stop across the viewer header without taking over native content', () => {
+  const holder = document.createElement('div');
+  const other = document.createElement('div');
+  document.body.append(holder, other);
+  const root = createRoot(holder);
+  const close = vi.fn();
+  function Viewer({ suspended }: { suspended: boolean }) {
+    const panel = useRef<HTMLDivElement>(null);
+    useFileViewerKeys({ panel, suspended, onClose: close });
+    return createElement('div', { ref: panel, role: 'dialog', 'aria-modal': true },
+      createElement('div', { className: 'file-tabs-bar' },
+        createElement('button', { role: 'tab', tabIndex: -1 }),
+        createElement('button', { role: 'tab', tabIndex: 0 }),
+        createElement('button', { title: 'new' })),
+      createElement('header', { className: 'file-viewer-head' },
+        createElement('button', { disabled: true, tabIndex: 0 }),
+        createElement('button', { hidden: true }),
+        createElement('div', { inert: true }, createElement('button')),
+        createElement('button', { style: { visibility: 'hidden' } }),
+        createElement('button', { 'aria-hidden': true }),
+        createElement('button', { title: 'live' })),
+      createElement('pre', { tabIndex: 0 }), createElement('button', { title: 'line' }));
+  }
+  const press = (flags: KeyboardEventInit = {}, target = document.activeElement!, cancelled = false) => {
+    const event = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true, ...flags });
+    if (cancelled) event.preventDefault();
+    target.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  const layout = vi.spyOn(HTMLElement.prototype, 'offsetParent', 'get').mockReturnValue(holder);
+  try {
+    act(() => root.render(createElement(Viewer, { suspended: false })));
+    const get = (selector: string) => holder.querySelector<HTMLElement>(selector)!;
+    const tab = get('[role=tab][tabindex="0"]'), tool = get('[title=new]'), live = get('[title=live]');
+    const content = get('pre');
+    tab.focus();
+    expect(press()).toBe(true);
+    expect(document.activeElement).toBe(tool);
+    for (const flags of [{ altKey: true }, { metaKey: true }, { ctrlKey: true }, { isComposing: true }, { keyCode: 229 }]) {
+      expect(press(flags)).toBe(false);
+      expect(document.activeElement).toBe(tool);
+    }
+    expect(press({}, live)).toBe(false);
+    press({}, tool, true);
+    expect(document.activeElement).toBe(tool);
+    expect(press({ repeat: true })).toBe(true);
+    expect(document.activeElement).toBe(live);
+    expect(press()).toBe(true);
+    expect(document.activeElement).toBe(content);
+    expect(press()).toBe(false);
+    for (const node of [live, tool, tab]) {
+      expect(press({ shiftKey: true })).toBe(true);
+      expect(document.activeElement).toBe(node);
+    }
+    other.setAttribute('aria-modal', 'true');
+    expect(press()).toBe(false);
+    other.removeAttribute('aria-modal');
+    act(() => root.render(createElement(Viewer, { suspended: true })));
+    expect(press()).toBe(false);
+    expect(document.activeElement).toBe(tab);
+    expect(close).not.toHaveBeenCalled();
+  } finally {
+    layout.mockRestore();
+    act(() => root.unmount());
+    holder.remove();
+    other.remove();
+  }
+});
+
 it('defers viewer capture only to its own registered, still connected diagram', () => {
   const close = vi.fn();
   const find = vi.fn(() => false);
@@ -190,6 +259,39 @@ it('traps only the registered video in this viewer and preserves image or prompt
     container.remove();
     external.remove();
     image.remove();
+  }
+});
+
+it('cancels one pending location read before closing the viewer on a second fresh Escape', () => {
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const close = vi.fn();
+  const cancel = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+  function Viewer() {
+    const panel = useRef<HTMLDivElement>(null);
+    useFileViewerKeys({ panel, cancelSourceStep: cancel, onClose: close });
+    return createElement('div', { ref: panel }, createElement('button'));
+  }
+  try {
+    act(() => root.render(createElement(Viewer)));
+    const target = host.querySelector('button')!;
+    target.focus();
+    const escape = (extra: KeyboardEventInit = {}) => target.dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'Escape', bubbles: true, cancelable: true, ...extra,
+    }));
+    expect(escape({ isComposing: true })).toBe(true);
+    expect(escape({ repeat: true })).toBe(false);
+    expect(cancel).not.toHaveBeenCalled();
+    expect(escape()).toBe(false);
+    expect(close).not.toHaveBeenCalled();
+    expect(escape({ repeat: true })).toBe(false);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(document.activeElement).toBe(target);
+    expect(escape()).toBe(false);
+    expect(close).toHaveBeenCalledOnce();
+  } finally {
+    act(() => root.unmount());
+    host.remove();
   }
 });
 

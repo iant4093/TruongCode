@@ -1,5 +1,4 @@
 //! Explicit local text context for a headless prompt.
-use std::path::PathBuf;
 
 use super::{attachments, CliError, RunStage};
 use crate::local_context::{LocalContext, MAX_CONTEXT_BYTES};
@@ -7,15 +6,21 @@ use opencode_core::document::MAX_MESSAGE_ATTACHMENTS;
 
 pub(super) fn append(
     prefix: Option<String>,
-    context_files: &[PathBuf],
-    files: &[PathBuf],
-    references: &[String],
-    binary_files: bool,
+    args: &super::RunArgs,
     mut compatibility: Option<&mut RunStage>,
 ) -> Result<(String, usize), CliError> {
-    if context_files.len() + files.len() + references.len() > MAX_MESSAGE_ATTACHMENTS {
+    let super::RunArgs {
+        context_files,
+        files,
+        references,
+        excerpts,
+        ..
+    } = args;
+    if context_files.len() + files.len() + references.len() + excerpts.len()
+        > MAX_MESSAGE_ATTACHMENTS
+    {
         return Err(CliError::Message(format!(
-            "Attach at most {MAX_MESSAGE_ATTACHMENTS} files across --context-file, --reference and --file."
+            "Attach at most {MAX_MESSAGE_ATTACHMENTS} files across --context-file, --excerpt, --reference and --file."
         )));
     }
     let mut prompt = prefix.unwrap_or_default();
@@ -30,7 +35,7 @@ pub(super) fn append(
             // A compatible --file has the same regular-file requirement as
             // --context-file. Pass it into the guarded read before any listing.
             let file_only = explicit || compatibility.is_some();
-            let context = LocalContext::read_for_cli(path, file_only, remaining, !explicit && binary_files).map_err(|error| {
+            let context = LocalContext::read_for_cli(path, file_only, remaining, !explicit && args.binary_files).map_err(|error| {
                 let position = index + 1;
                 let reason = attachments::read_reason(error);
                 if explicit {
@@ -49,6 +54,17 @@ pub(super) fn append(
             })?;
             remaining -= context.text().len();
             context.append_to(&mut prompt);
+        }
+    }
+    if !excerpts.is_empty() {
+        let paths = super::runtime::config_paths(&super::runtime::current_workspace_root()?)?;
+        for (index, spec) in excerpts.iter().enumerate() {
+            let value =
+                crate::reference::read_excerpt(&paths, spec, remaining).map_err(|reason| {
+                    CliError::Message(format!("cannot attach --excerpt #{}. {reason}", index + 1))
+                })?;
+            remaining -= value.text().len();
+            value.append_to(&mut prompt);
         }
     }
     if !references.is_empty() {

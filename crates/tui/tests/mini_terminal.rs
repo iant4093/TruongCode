@@ -2375,6 +2375,76 @@ fn reference_directory_browse_requires_another_grant_for_a_selected_child_in_bot
 }
 
 #[test]
+fn reference_parent_jump_requires_fresh_confirmation_in_both_layouts() {
+    for mini in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:1";
+        let mut term = if mini {
+            Pty::launch(root.path(), url, &["--quiet", "--replay-limit", "1"])
+        } else {
+            Pty::launch_mode(root.path(), url, &["tui"], None, None)
+        };
+        term.wait("RECENT_REPLY");
+        if mini {
+            term.wait("Scrollback on");
+        }
+        let paths = ConfigPaths::from_roots(
+            root.path().join("config"),
+            root.path().join("data"),
+            root.path().join("project"),
+        );
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let id = db.list_sessions().unwrap().pop().unwrap().id;
+        let before = db.load_messages(id).unwrap();
+        let source = paths.workspace_root.join("public/chapter");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("text.txt"), "FILE_MUST_NOT_BE_READ").unwrap();
+        fs::write(source.join("SIBLING"), "PRIVATE_CONTENTS").unwrap();
+        let old = fs::read_to_string(&paths.project_config).unwrap();
+        fs::write(
+            &paths.project_config,
+            format!("{old}\n[references]\nGUIDES='./public'\n"),
+        )
+        .unwrap();
+        let start = term.mark;
+        term.send(b"/reference GUIDES/chapter/text.txt#1\r");
+        term.wait("Read this");
+        term.wait("\x1b[?25l");
+        term.resize(26, 108);
+        term.wait("Left parent folder");
+        term.wait("\x1b[?25l");
+        term.send(b"\x1b[D");
+        term.wait("List this");
+        term.wait("\x1b[?25l");
+        term.resize(27, 110);
+        term.wait("List this folder?");
+        term.wait("GUIDES/chapter/");
+        term.wait("\x1b[?25l");
+        let confirmation = String::from_utf8_lossy(&term.bytes[start..term.mark]);
+        assert!(!confirmation.contains("SIBLING") && !confirmation.contains("permission required"));
+        term.send(b"\r");
+        term.wait("permission required");
+        term.send(b"y");
+        term.wait("SIBLING");
+        term.wait("\x1b[?25l");
+        assert_eq!(db.load_messages(id).unwrap(), before);
+        term.send(b"\x1b");
+        term.wait("\x1b[?25h");
+        // The previous frame can contain the same path. Check the restored
+        // draft on a full repaint, independently of the terminal diff.
+        term.resize(29, 118);
+        term.wait_for_draft_frame("GUIDES/chapter/text.txt#1");
+        term.shutdown();
+        let shown = String::from_utf8_lossy(&term.bytes[start..]);
+        assert!(!shown.contains("FILE_MUST_NOT_BE_READ") && !shown.contains("PRIVATE_CONTENTS"));
+        let public = Pty::primary(&term.bytes);
+        for private in ["GUIDES/chapter", "SIBLING", "permission required"] {
+            assert!(!public.contains(private), "{private}");
+        }
+    }
+}
+
+#[test]
 fn cd_recents_survive_restart_and_explicit_forget_in_both_layouts() {
     for mini in [false, true] {
         let temp = tempfile::tempdir().unwrap();

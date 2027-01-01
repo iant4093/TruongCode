@@ -15,6 +15,7 @@ mod picker;
 pub(super) use picker::Chooser;
 pub(super) mod file;
 mod find;
+mod location;
 use crate::reference::{ReferenceRequest, Reviewed};
 pub(super) use context::{command, fits_operand, Intent, Typed, DIRECT, REFERENCE_USAGE, USAGE};
 use opencode_integrations::config::{ConfigScope, LocalReference};
@@ -39,9 +40,31 @@ pub enum Action {
 }
 
 pub(super) fn parse(query: &str) -> (&str, Option<Result<Lines, &'static str>>) {
+    // A compiler position chooses a whole line. Never put its column
+    // in the line field or forward the suffix to a filesystem operation.
+    if let Some((path, point)) = query.split_once(':') {
+        if !valid_relative(path)
+            || (path.len() == 1 && path.as_bytes()[0].is_ascii_alphabetic())
+            || path
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| name.contains('#'))
+        {
+            return (query, None);
+        }
+        return (path, Some(location::point(point, ':').ok_or(INVALID)));
+    }
     let Some((path, range)) = query.rsplit_once('#') else {
         return (query, None);
     };
+    if !path.is_empty() {
+        if let Some(value) = range
+            .strip_prefix('L')
+            .filter(|v| v.starts_with(|c: char| c.is_ascii_digit()))
+        {
+            return (path, Some(location::anchor(value).ok_or(INVALID)));
+        }
+    }
     if path.is_empty()
         || (!range.is_empty() && !range.starts_with(|c: char| c.is_ascii_digit() || c == '-'))
     {
@@ -265,6 +288,20 @@ pub struct Review {
 }
 
 impl Review {
+    pub(super) fn can_ascend(&self) -> bool {
+        self.find.is_none()
+            && self.armed.is_none()
+            && matches!(
+                self.phase,
+                Phase::Confirm | Phase::Reference(_) | Phase::Choosing(_)
+            )
+            && self
+                .ticket
+                .reference
+                .as_ref()
+                .is_some_and(ReferenceRequest::has_parent)
+    }
+
     pub(super) fn can_browse(&self) -> bool {
         self.ticket.source.directory()
             && matches!(&self.phase,Phase::Reference(preview) if !preview.value.children().is_empty())
@@ -524,6 +561,40 @@ impl AppState {
         {
             Chooser::edit(&mut review.buffered, key);
             return Vec::new();
+        }
+        // An explicit jump opens only a fresh confirmation. Re-resolve
+        // the exact alias before offering the parent, even on a typed spec.
+        if plain
+            && key.code == KeyCode::Left
+            && key.kind == KeyEventKind::Press
+            && review.visible
+            && review.can_ascend()
+        {
+            let Some((path, alias)) = review
+                .ticket
+                .reference
+                .as_ref()
+                .and_then(ReferenceRequest::parent_spec)
+            else {
+                return Vec::new();
+            };
+            let Source::Context { intent, .. } = review.ticket.source else {
+                return Vec::new();
+            };
+            review.ticket.reference = None;
+            review.ticket.id = Uuid::new_v4();
+            review.ticket.source = Source::Context {
+                intent,
+                directory: true,
+            };
+            review.ticket.path = path;
+            review.ticket.alias = Some(alias);
+            review.buffered = Zeroizing::default();
+            review.page_start = 0;
+            review.offset = 0;
+            review.grant_visible = None;
+            self.suppress_repeat = true;
+            return self.resolve_reference();
         }
         if let Phase::Choosing(menu) = &mut review.phase {
             let (path, alias) = match menu.key(key, &mut review.visible, review.page) {

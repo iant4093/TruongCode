@@ -6,6 +6,7 @@ import { App } from '../App';
 import { createTranscriptScanner } from '../lib/findDom';
 import { SOURCE_GROUP_SIZE, SOURCE_RUN_SIZE, sourceRow, sourceRunRange, sourceRuns } from '../lib/sourceRanges';
 import { sourceTextSelection } from '../lib/sourceSelection';
+import { readSourceRecord } from '../lib/sourceComments';
 import { getContextMenuRequest, hideContextMenu } from '../components/ContextMenu';
 import { resolveQuoteSelection } from '../lib/messageQuotesDom';
 import * as workspaceWatch from '../lib/workspaceWatch';
@@ -1930,6 +1931,95 @@ it('preserves only the explicitly reviewed visible duplicate while refining load
   expect(container.querySelector('.composer-quote, [data-source-editor]')).toBeNull();
 });
 
+it.each(['lookup', 'outline'])('keeps keyboard ownership on a delayed refresh of a focused %s', async kind => {
+  const focused = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  try {
+    const timers = await holdWatchDuring(() => displaySnapshot(false));
+    const tab = container.querySelector<HTMLElement>('.file-tabs [aria-selected=true]')!;
+    const close = container.querySelector<HTMLElement>('.file-viewer-close')!;
+    await activate(kind === 'lookup' ? '.file-definition-toggle' : '.file-outline-toggle');
+    const owner = document.activeElement;
+    expect(container.querySelector('.file-outline')?.contains(owner)).toBe(true);
+    await changeSource('src/different.rs');
+    expect(document.activeElement).toBe(owner);
+    let finish!: (file: WorkspaceFileContent) => void;
+    bridge.read.mockReturnValueOnce(new Promise<WorkspaceFileContent>(resolve => { finish = resolve; }));
+    await changeSource(snapPath);
+    const pending = [...timers.values()].filter(timer => timer.ms === workspaceWatch.FILE_VIEWER_WATCH_DEBOUNCE_MS);
+    expect(pending).toHaveLength(1);
+    await act(async () => pending[0]!.run());
+    expect(bridge.read).toHaveBeenCalledTimes(2);
+    expect(container.querySelector('.file-outline')).toBeNull();
+    expect(document.activeElement).toBe(tab);
+    await act(async () => close.focus());
+    await act(async () => finish({ ...source(snapPath), content: 'one\nsix\nthree\n', mtime_ms: 13 }));
+    expect(container.querySelector('.file-viewer-code')?.textContent).toContain('six');
+    expect(document.activeElement).toBe(close);
+    expect(bridge.invoke.mock.calls.some(([name]) =>
+      name === 'workspace_file_symbols' || name === 'workspace_file_definitions')).toBe(false);
+  } finally {
+    focused.mockRestore();
+  }
+});
+
+it.each([false, true])('reaches File symbols from the viewer strip or source (reverse %s)', async reverse => {
+  bridge.read.mockImplementation(async (name: string) => ({ ...source(name), outline_ticket: snapshotTicket }));
+  await mount('[Source](src/lines.rs#L2)');
+  await activate(link);
+  const get = (selector: string) => container.querySelector<HTMLElement>('.file-viewer-panel ' + selector)!;
+  const outline = get('.file-outline-toggle');
+  const layout = vi.spyOn(HTMLElement.prototype, 'offsetParent', 'get').mockReturnValue(container);
+  try {
+    const start = get(reverse ? '.file-viewer-code' : '.file-tab-label[aria-selected=true]');
+    start.focus();
+    const steps = new Set<Element>();
+    while (document.activeElement !== outline) {
+      const active = document.activeElement as HTMLElement;
+      expect(steps.has(active)).toBe(false);
+      steps.add(active);
+      expect(await localKey(active, 'Tab', { shiftKey: reverse })).toBe(true);
+    }
+    expect(steps.has(get(reverse ? '.file-viewer-close' : '[aria-label="Go to line"]'))).toBe(true);
+    await activate('.file-outline-toggle');
+    expect(document.activeElement).toBe(get('.file-outline button.button'));
+    expect(await localKey(document.activeElement as HTMLElement, 'Escape')).toBe(true);
+    expect(document.activeElement).toBe(outline);
+    expect(bridge.invoke.mock.calls.some(([name]) => name === 'workspace_file_symbols')).toBe(false);
+    expect(bridge.read).toHaveBeenCalledTimes(1);
+  } finally {
+    layout.mockRestore();
+  }
+});
+
+it('keeps a stopped outline lookup idle until the next explicit Load activation', async () => {
+  const normal = bridge.invoke.getMockImplementation()!;
+  let stopped = true;
+  bridge.invoke.mockImplementation((name, args) => name !== 'workspace_file_symbols' ? normal(name, args)
+    : stopped ? Promise.reject('The configured language server is unavailable.')
+      : Promise.resolve({ symbols: [], truncated: false }));
+  bridge.read.mockImplementation(async (name: string) => ({ ...source(name), outline_ticket: snapshotTicket }));
+  await mount('[Source](src/lines.rs)');
+  await activate(link);
+  await activate('.file-outline-toggle');
+  const load = '.file-outline button.button';
+  const calls = () => bridge.invoke.mock.calls.filter(([name]) => name === 'workspace_file_symbols');
+  await activate(load, 'click', { detail: 1 });
+  expect(calls()).toHaveLength(1);
+  const retry = container.querySelector<HTMLElement>(load)!;
+  expect(document.activeElement).toBe(retry);
+  expect(await localKey(retry, 'Enter', { shiftKey: true })).toBe(true);
+  expect(await localKey(retry, ' ', { isComposing: true })).toBe(true);
+  await activate(load, 'click', { detail: 2 });
+  expect((await activate(load, 'mousedown', { detail: 1, altKey: true })).defaultPrevented).toBe(true);
+  await activate(load, 'click', { detail: 1, altKey: true });
+  expect(calls()).toHaveLength(1);
+  expect(container.querySelector('.file-outline [role=alert]')).toBeTruthy();
+  stopped = false;
+  await activate(load, 'click', { detail: 0 });
+  expect(calls()).toHaveLength(2);
+  expect(container.querySelector('.file-outline [role=status]')?.textContent).toBe('No symbols returned.');
+});
+
 it('does not jump to a recycled or scrolled-out symbol and re-enters at the visible edge without reloading', async () => {
   const normal = bridge.invoke.getMockImplementation()!;
   bridge.invoke.mockImplementation((name, args) => name === 'workspace_file_symbols'
@@ -2051,6 +2141,234 @@ it.each(['allow', 'deny', 'unrelated'])(
     expect(bridge.invoke.mock.calls.some(([cmd]) => cmd === 'send_prompt')).toBe(false);
   },
 );
+
+it.each(['definition', 'implementation', 'references', 'switch'])(
+  'keeps the reviewed position keyboard accessible after a stopped language server (%s)', async mode => {
+    const kind = mode === 'switch' ? 'definition' : mode;
+    const command = kind === 'definition' ? 'workspace_file_definitions' : 'workspace_file_locations';
+    const location = { id: '55555555-5555-4555-8555-555555555555', path: 'src/b.rs', line: 3, column: 2 };
+    const original = bridge.invoke.getMockImplementation()!;
+    let attempts = 0;
+    bridge.invoke.mockImplementation((name, args) => {
+      if (name === command) return ++attempts === 1
+        ? Promise.reject('The configured language server is unavailable.')
+        : Promise.resolve({ locations: [location], truncated: false });
+      return original(name, args);
+    });
+    bridge.read.mockImplementation(async path => ({ ...source(path), outline_ticket: snapshotTicket }));
+    await mount('[Second](src/b.rs) [Source](src/sample.rs:2:2)');
+    await activate(link);
+    await activate('.file-viewer-close');
+    await activate(link + '[data-reply-link^="src/sample.rs:"]');
+    const row = container.querySelector<HTMLButtonElement>('[data-line="2"] button')!;
+    expect(document.activeElement).toBe(row);
+    expect(await localKey(row, 'F12', { ctrlKey: kind === 'implementation', shiftKey: kind === 'references' })).toBe(true);
+    const input = container.querySelector<HTMLInputElement>('.file-definition-input input')!;
+    const find = container.querySelector<HTMLButtonElement>('.file-definition-input button')!;
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe('2:2');
+    expect(await localKey(input, 'Tab')).toBe(true);
+    expect(document.activeElement).toBe(find);
+    expect(await localKey(find, 'Tab', { shiftKey: true })).toBe(true);
+    expect(document.activeElement).toBe(input);
+    expect(attempts).toBe(0);
+    expect(await localKey(input, 'Tab')).toBe(true);
+    await activate('.file-definition-input button');
+    expect(container.querySelector('.file-definition [role=alert]')).not.toBeNull();
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe('2:2');
+    expect(await localKey(input, 'Tab')).toBe(true);
+    expect(document.activeElement).toBe(find);
+    expect(await localKey(find, 'Enter', { repeat: true })).toBe(true);
+    expect(attempts).toBe(1);
+    if (mode === 'switch') {
+      expect(await localKey(find, 'Tab', { ctrlKey: true })).toBe(true);
+      expect(document.activeElement).toBe(container.querySelector(sourceTabB));
+      expect(container.querySelector('.file-definition')).toBeNull();
+      expect(attempts).toBe(1);
+    } else {
+      await activate('.file-definition-input button');
+      expect(attempts).toBe(2);
+      expect(document.activeElement).toBe(container.querySelector('.file-definition [role=option]'));
+      expect(container.querySelector('.file-definition [role=alert]')).toBeNull();
+    }
+    expect(bridge.invoke.mock.calls.some(([name]) => name === 'open_workspace_definition')).toBe(false);
+    expect(bridge.read).toHaveBeenCalledTimes(mode === 'switch' ? 3 : 2);
+  },
+);
+
+const locationBack = '[aria-label="Previous source location"]';
+const locationForward = '[aria-label="Next source location"]';
+const jumpedLine = () => container.querySelector('[data-jump]')?.getAttribute('data-line');
+const locationButton = (selector: string) => container.querySelector<HTMLButtonElement>(selector)!;
+
+// Travel verifies the fresh read before mounting the destination reader.
+// Drain both digest stages without assuming how long Web Crypto will take.
+async function settleSourceTravel(action: () => Promise<unknown>) {
+  const digest = vi.spyOn(crypto.subtle, 'digest');
+  try {
+    await action();
+    let done = 0;
+    while (done < digest.mock.results.length) {
+      const waiting = digest.mock.results.slice(done);
+      done += waiting.length;
+      await act(async () => { await Promise.all(waiting.map(result => result.value)); });
+    }
+  } finally {
+    digest.mockRestore();
+  }
+}
+
+async function goSourceLine(line: number) {
+  await activate('.file-viewer-panel [aria-label="Go to line"]');
+  const field = container.querySelector<HTMLInputElement>('.source-line-jump input')!;
+  await localInput(field, String(line));
+  await localKey(field, 'Enter');
+  expect(jumpedLine()).toBe(String(line));
+}
+
+async function followSourceDefinition() {
+  const read = (path: string) => ({ ...source(path), copy_ticket: snapshotTicket, outline_ticket: snapshotTicket });
+  const destination = { id: '55555555-5555-4555-8555-555555555555', path: 'src/b.rs', line: 3, column: 2 };
+  const normal = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation((name, args) => {
+    if (name === 'workspace_file_definitions') return Promise.resolve({ locations: [destination], truncated: false });
+    if (name === 'open_workspace_definition') return Promise.resolve({
+      file: read(destination.path), line: destination.line, column: destination.column,
+    });
+    return normal(name, args);
+  });
+  bridge.read.mockImplementation(async (path: string) => read(path));
+  await mount('[Source](src/sample.rs#L2)');
+  vi.stubGlobal('__TAURI_INTERNALS__', { metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } } });
+  await settleSourceTravel(() => activate(link));
+  await activate('.file-definition-toggle');
+  await activate('.file-definition .button-primary');
+  expect(container.querySelector(locationBack)).toBeNull();
+  await settleSourceTravel(() => activate('.file-definition [role=option]'));
+  expect(jumpedLine()).toBe('3');
+  expect(locationButton(locationBack).disabled).toBe(false);
+  expect(locationButton(locationForward).disabled).toBe(true);
+}
+
+it('replays a source location through the scoped reader, leaving the composer and file strip intact', async () => {
+  await followSourceDefinition();
+  await settleSourceTravel(() => activate(locationBack));
+  expect(jumpedLine()).toBe('2');
+  expect(document.activeElement).toBe(container.querySelector('[data-line="2"] button'));
+  expect(locationButton(locationBack).disabled).toBe(true);
+  await settleSourceTravel(() => activate(locationForward));
+  expect(jumpedLine()).toBe('3');
+  expect(document.activeElement).toBe(container.querySelector('[data-line="3"] button'));
+  const reads = bridge.invoke.mock.calls.filter(([name]) => name === 'read_workspace_file');
+  expect(reads.slice(-2).map(([, args]) => args)).toEqual([
+    { path: 'src/sample.rs', viewerWorkspace: '/work/demo' },
+    { path: 'src/b.rs', viewerWorkspace: '/work/demo' },
+  ]);
+  expect(bridge.invoke.mock.calls.filter(([name]) => name === 'open_workspace_definition')).toHaveLength(1);
+  expect(container.querySelectorAll('.file-tab-label')).toHaveLength(2);
+  expect(container.querySelector('.composer-quote, [data-source-editor]')).toBeNull();
+  expect(JSON.stringify(localStorage)).not.toContain(snapshotTicket);
+  await activate('[aria-label="Close file src/sample.rs"]');
+  expect(container.querySelector('.file-viewer-locations')).toBeNull();
+  await activate('.file-viewer-close');
+  await settleSourceTravel(() => activate(link));
+  expect(container.querySelector('.file-viewer-locations')).toBeNull();
+});
+
+it('returns to a linked source range, then branches without reading or changing saved tab state', async () => {
+  await linkedSourceTabs();
+  const reads = bridge.read.mock.calls.length;
+  const saved = localStorage.getItem(FILE_TABS_KEY);
+  await goSourceLine(1);
+  await goSourceLine(3);
+  await settleSourceTravel(() => activate(locationBack));
+  expect(jumpedLine()).toBe('1');
+  await settleSourceTravel(() => activate(locationBack));
+  expect(linkedRows()).toEqual(['2', '3']);
+  await settleSourceTravel(() => activate(locationForward));
+  expect(jumpedLine()).toBe('1');
+  await goSourceLine(2);
+  expect(locationButton(locationForward).disabled).toBe(true);
+  expect(bridge.read).toHaveBeenCalledTimes(reads);
+  expect(localStorage.getItem(FILE_TABS_KEY)).toBe(saved);
+});
+
+it.each(['denied', 'changed', 'timestamp', 'wrong file'])(
+  'rejects a failed source return (%s), then permits a fresh retry', async reason => {
+    await followSourceDefinition();
+    const previous = locationButton(locationBack);
+    if (reason === 'denied') bridge.read.mockRejectedValueOnce(new Error('PRIVATE host path'));
+    else {
+      const next = { ...source(reason === 'wrong file' ? 'src/other.rs' : 'src/sample.rs'), copy_ticket: snapshotTicket };
+      if (reason === 'timestamp') next.mtime_ms++;
+      if (reason === 'changed') next.content = 'one\nsix\nthree\n';
+      bridge.read.mockResolvedValueOnce(next);
+    }
+    await settleSourceTravel(() => activate(locationBack));
+    expect(jumpedLine()).toBe('3');
+    expect(container.querySelector(sourceTabB)?.getAttribute('aria-selected')).toBe('true');
+    expect(document.activeElement).toBe(previous);
+    expect(previous.disabled).toBe(false);
+    expect(container.textContent).not.toContain('PRIVATE host path');
+    expect(bridge.read).toHaveBeenCalledTimes(2);
+    await settleSourceTravel(() => activate(locationBack));
+    expect(jumpedLine()).toBe('2');
+    expect(bridge.read).toHaveBeenCalledTimes(3);
+  },
+);
+
+it.each(['escape', 'blur', 'move', 'watch', 'switch back', 'dismiss'])(
+  'cancels a pending source return on %s, rejecting repeated activation and the late arrival', async reason => {
+    await followSourceDefinition();
+    let release!: (file: WorkspaceFileContent) => void;
+    bridge.read.mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+    await activate(locationBack);
+    const button = locationButton(locationBack);
+    expect(button.getAttribute('aria-busy')).toBe('true');
+    const press = new MouseEvent('mousedown', { bubbles: true, cancelable: true, detail: 1 });
+    await act(async () => { button.dispatchEvent(press); });
+    expect(press.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(button);
+    expect(await localKey(button, 'Enter', { repeat: true })).toBe(true);
+    await activate(locationBack);
+    expect(bridge.read).toHaveBeenCalledTimes(2);
+    if (reason === 'escape') expect(await localKey(button, 'Escape')).toBe(true);
+    if (reason === 'blur') await act(async () => { window.dispatchEvent(new Event('blur')); });
+    if (reason === 'move') await act(async () => locationButton('.file-viewer-close').focus());
+    if (reason === 'watch') await changeSource('src/sample.rs');
+    if (reason === 'switch back') {
+      await settleSourceTravel(() => activate(sourceTabA));
+      await settleSourceTravel(() => activate(sourceTabB));
+    }
+    if (reason === 'dismiss') await activate('.file-viewer-close');
+    const active = document.activeElement;
+    await settleSourceTravel(() => act(async () => release({ ...source('src/sample.rs'), copy_ticket: snapshotTicket })));
+    expect(document.activeElement).toBe(active);
+    if (reason === 'dismiss') expect(container.querySelector('.file-viewer-panel')).toBeNull();
+    else {
+      expect(container.querySelector(sourceTabB)?.getAttribute('aria-selected')).toBe('true');
+      if (reason !== 'switch back') expect(jumpedLine()).toBe('3');
+    }
+    expect(bridge.read).toHaveBeenCalledTimes(reason === 'switch back' ? 4 : 2);
+  },
+);
+
+it('does not allow a source return to discard a dirty source comment', async () => {
+  await followSourceDefinition();
+  await activate('[data-line="2"] button');
+  await activate('[data-source-focus=new]');
+  const editor = container.querySelector<HTMLTextAreaElement>(sourceEditor)!;
+  typeDraft(editor, commentText);
+  editor.focus();
+  editor.setSelectionRange(1, 5, 'backward');
+  expect(locationButton(locationBack).disabled).toBe(true);
+  await activate(locationBack);
+  expect(bridge.read).toHaveBeenCalledTimes(1);
+  expect(document.activeElement).toBe(editor);
+  expect(editor.value).toBe(commentText);
+  expect([editor.selectionStart, editor.selectionEnd, editor.selectionDirection]).toEqual([1, 5, 'backward']);
+});
 
 it.each(['unchanged', 'changed', 'late', 'no ticket'])(
   'returns from a cross-file definition to its verified origin only (%s)', async scenario => {
@@ -4789,9 +5107,10 @@ it.each(['changed', 'partial', 'unsigned', 'hidden', 'removed'])(
   },
 );
 
-async function editSourceNote() {
+async function editSourceNote(prompt?: string) {
   bridge.read.mockResolvedValueOnce(draftFile);
   await mount('[Notes](docs/notes.md)');
+  if (prompt) typeDraft(container.querySelector<HTMLTextAreaElement>('.composer-input')!, prompt);
   await activate(link);
   await settleCommentFingerprint(() => activate('[data-file-view-mode=source]'));
   await activate('[data-line="2"] button');
@@ -4898,6 +5217,251 @@ it('requires an unmodified, visible, current comment target and keeps other keys
   expect(container.querySelector(sourceEditor)).toBeNull();
   expect(container.querySelector('.composer-quote')).toBeNull();
   expect(bridge.read).toHaveBeenCalledOnce();
+});
+
+async function sourceVisitSetup(remote = false) {
+  const original = bridge.invoke.getMockImplementation()!;
+  const second = session({ id: SESSION_ID_2, title: 'Another chat' });
+  const sessions = remote ? [session()] : [session(), second];
+  const projects = ['/work/demo', '/work/other'].map(path => ({ path, name: path.slice(6), updated_at: 1, session_count: 1 }));
+  bridge.invoke.mockImplementation(async (cmd, args) => {
+    if (cmd === 'bootstrap') return { ...displayed, sessions };
+    if (remote && cmd === 'list_projects') return projects;
+    if (remote && cmd === 'get_home_overview') {
+      return { workspace_path: '/work/demo', projects, sessions: [{ ...second, workspace_path: '/work/other' }] };
+    }
+    if (cmd === 'load_session' && args.sessionId === SESSION_ID_2) return snapshot({
+      session: second, sessions, messages: [userMessage('other', 'Another message', 1, SESSION_ID_2)],
+    });
+    return original(cmd, args);
+  });
+  const input = await editSourceNote();
+  input.focus();
+  input.setSelectionRange(2, 8, 'backward');
+  return input;
+}
+
+const otherSessionRow = '.session-row[data-session-id="' + SESSION_ID_2 + '"]';
+const sourceVisits = () => bridge.invoke.mock.calls.filter(([cmd]) =>
+  ['begin_new_thread', 'load_session', 'open_session_anywhere', 'send_prompt'].includes(cmd));
+
+it.each([
+  ['sibling', otherSessionRow],
+  ['other workspace', otherSessionRow],
+  ['current chat', '.session-row[data-session-id="' + SESSION_ID + '"]'],
+  ['new chat', '.new-session-item'],
+  ['Home', '.sidebar-brand'],
+  ['Search', '.sidebar-primary-nav button:nth-child(2)'],
+])('protects the active source note and backward selection on a visit to %s', async (visit, selector) => {
+  const input = await sourceVisitSetup(visit === 'other workspace');
+  const control = container.querySelector<HTMLButtonElement>(selector)!;
+  expect(control, selector).toBeTruthy();
+  act(() => control.focus());
+  await activate(selector, 'click', { detail: 1 });
+  expect(sourceVisits()).toEqual([]);
+  expect(container.querySelector(sourceEditor)).toBe(input);
+  expect(document.activeElement).toBe(input);
+  expect([input.value, input.selectionStart, input.selectionEnd, input.selectionDirection])
+    .toEqual([commentText, 2, 8, 'backward']);
+  expect(container.querySelector<HTMLButtonElement>(saveComment)?.disabled).toBe(false);
+  expect(container.textContent).toContain('Save or cancel the comment first');
+  expect(JSON.stringify(localStorage)).not.toContain(commentText);
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith(draftFile.path);
+});
+
+it.each(['save', 'cancel'])('allows a fresh chat visit after explicit %s of a blocked source note', async action => {
+  const input = await sourceVisitSetup();
+  await activate(otherSessionRow);
+  expect(container.querySelector(sourceEditor)).toBe(input);
+  expect(sourceVisits()).toEqual([]);
+  await activate(action === 'save' ? saveComment : '[data-source-cancel]');
+  expect(container.querySelector(sourceEditor)).toBeNull();
+  expect(JSON.stringify(localStorage).includes(commentText)).toBe(action === 'save');
+  expect(sourceVisits()).toEqual([]);
+  await activate(otherSessionRow);
+  expect(sourceVisits()).toEqual([['load_session', { sessionId: SESSION_ID_2 }]]);
+  expect(container.querySelector('.file-viewer-layer')).toBeNull();
+  expect(container.querySelector('.session-row.is-active')?.getAttribute('data-session-id')).toBe(SESSION_ID_2);
+  expect(container.textContent).not.toContain(commentText);
+});
+
+const sourceMoveConfirm = '[data-testid="move-session-confirm"]';
+const sourceMoveCalls = () => bridge.invoke.mock.calls.filter(([cmd]) => [
+  'move_session_targets', 'prepare_session_move', 'move_session', 'discard_session_move',
+].includes(cmd));
+
+function sourceMoveMenu(id = SESSION_ID) {
+  const prior = bridge.invoke.getMockImplementation()!;
+  const source = '/work/demo';
+  const destination = '/work/other';
+  bridge.invoke.mockImplementation(async (cmd, args) => {
+    if (cmd === 'move_session_targets') return {
+      session_id: id, workspace_path: source, warnings: [],
+      groups: [{ project_name: 'Demo', project_path: source, is_active: true, is_current: true, locations: [
+        { path: source, name: 'Demo', kind: 'root', branch: null, is_current: true, is_active: true },
+        { path: destination, name: 'Other', kind: 'worktree', branch: 'next', is_current: false, is_active: false },
+      ] }],
+    };
+    if (cmd === 'prepare_session_move') return {
+      session_id: id, review_id: 'source-review', source, destination, branch: 'next',
+      title: 'Chat', workers: 1, snapshots: 0,
+    };
+    if (cmd === 'discard_session_move') return;
+    if (cmd === 'move_session') return { ...displayed, workspace_path: id === SESSION_ID ? destination : source };
+    return prior(cmd, args);
+  });
+  return async (restore?: HTMLButtonElement) => {
+    await activate('.session-row[data-session-id="' + id + '"]', 'contextmenu', { button: 2 });
+    const move = document.querySelector<HTMLButtonElement>('[data-session-action="move"]')!;
+    expect(move.disabled).toBe(false);
+    await act(async () => {
+      restore?.click();
+      move.click();
+    });
+  };
+}
+
+it.each(['save', 'cancel'])('allows moving this chat only after explicit %s of an unfinished source note', async action => {
+  const input = await sourceVisitSetup();
+  const open = sourceMoveMenu();
+  await open();
+  expect(sourceMoveCalls()).toEqual([]);
+  expect(container.querySelector(sourceMoveConfirm)).toBeNull();
+  expect(document.activeElement).toBe(input);
+  expect([input.value, input.selectionStart, input.selectionEnd, input.selectionDirection])
+    .toEqual([commentText, 2, 8, 'backward']);
+  expect(container.textContent).toContain('Save or cancel the comment first');
+  await activate(action === 'save' ? saveComment : '[data-source-cancel]');
+  expect(container.querySelector(sourceEditor)).toBeNull();
+  expect(JSON.stringify(localStorage).includes(commentText)).toBe(action === 'save');
+  const saved = readSourceRecord();
+  expect(saved.notes).toEqual(action === 'save' ? [expect.objectContaining({
+    workspace: '/work/demo', session: SESSION_ID, path: draftFile.path, body: commentText,
+  })] : []);
+  expect(sourceMoveCalls()).toEqual([]);
+  await open();
+  expect(container.textContent).toContain('1 worker chat moves');
+  await activate(sourceMoveConfirm);
+  expect(sourceMoveCalls().at(-1)).toEqual(['move_session', {
+    sessionId: SESSION_ID, workspacePath: '/work/other', reviewId: 'source-review',
+  }]);
+  expect(container.querySelector(sourceMoveConfirm)).toBeNull();
+  expect(JSON.stringify(localStorage).includes(commentText)).toBe(action === 'save');
+  expect(readSourceRecord()).toEqual(saved);
+  expect(container.querySelector('.file-comments-toggle')).toBeNull();
+});
+
+it('allows moving a different chat beside an unfinished source note', async () => {
+  const input = await sourceVisitSetup();
+  const open = sourceMoveMenu(SESSION_ID_2);
+  await open();
+  await activate(sourceMoveConfirm);
+  expect(sourceMoveCalls().at(-1)).toEqual(['move_session', {
+    sessionId: SESSION_ID_2, workspacePath: '/work/other', reviewId: 'source-review',
+  }]);
+  expect(container.querySelector(sourceEditor)).toBe(input);
+  expect([input.value, input.selectionStart, input.selectionEnd, input.selectionDirection])
+    .toEqual([commentText, 2, 8, 'backward']);
+  expect(JSON.stringify(localStorage)).not.toContain(commentText);
+});
+
+it('releases a prepared move if Undo discard restored a source note in the same render', async () => {
+  await sourceVisitSetup();
+  await activate('[data-source-cancel]');
+  const restore = container.querySelector<HTMLButtonElement>('.source-comment-controls button')!;
+  expect(restore.textContent).toContain('Undo discard');
+  const open = sourceMoveMenu();
+  await open(restore);
+  const input = container.querySelector<HTMLTextAreaElement>(sourceEditor)!;
+  expect(input.value).toBe(commentText);
+  await activate(sourceMoveConfirm);
+  expect(sourceMoveCalls().map(([cmd]) => cmd)).toEqual([
+    'move_session_targets', 'prepare_session_move', 'discard_session_move',
+  ]);
+  expect(sourceMoveCalls().at(-1)?.[1]).toEqual({ reviewId: 'source-review' });
+  expect(container.querySelector(sourceMoveConfirm)).toBeNull();
+  expect(document.activeElement).toBe(input);
+  expect([input.value, input.selectionStart, input.selectionEnd, input.selectionDirection])
+    .toEqual([commentText, 2, 8, 'backward']);
+  expect(container.textContent).toContain('Save or cancel the comment first');
+  expect(JSON.stringify(localStorage)).not.toContain(commentText);
+});
+
+async function refreshSourceOwner(change: 'moved' | 'deleted' | 'rename' | 'archive' | 'duplicate' | 'replaced') {
+  const previous = bridge.invoke.getMockImplementation()!;
+  const original = displayed.session!;
+  const second = session({ id: SESSION_ID_2, title: 'Another chat' });
+  const stale = change === 'moved' || change === 'deleted';
+  const current = change === 'rename' ? { ...original, title: 'Renamed elsewhere', updated_at: original.updated_at + 1 } : original;
+  const listed = change === 'replaced' ? { ...current, created_at: current.created_at + 5 } : current;
+  const rows = stale ? [second] : change === 'duplicate' ? [current, second, current] : [listed, second];
+  bridge.invoke.mockImplementation(async (cmd, args) => {
+    if (cmd === 'bootstrap') return {
+      ...displayed, session: current, sessions: rows,
+      ...(stale || change === 'replaced' ? { messages: [], warnings: ['The chat changed. Open it again.'] } : {}),
+    };
+    if (cmd === 'get_session_archives') return change === 'archive' ? { [SESSION_ID]: true } : {};
+    if (change === 'moved' && cmd === 'get_home_overview') return {
+      workspace_path: displayed.workspace_path, projects: [
+        { path: '/work/other', name: 'Other', updated_at: 1, session_count: 1 },
+      ], sessions: [{ ...current, workspace_path: '/work/other' }],
+    };
+    return previous(cmd, args);
+  });
+  const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2_000);
+  try {
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    expect(bridge.invoke.mock.calls.filter(([cmd]) => cmd === 'bootstrap')).toHaveLength(2);
+  } finally {
+    now.mockRestore();
+  }
+}
+
+it.each(['moved', 'deleted', 'duplicate', 'replaced', 'rename', 'archive'] as const)(
+  'rechecks a source note against the complete workspace listing after %s', async change => {
+    const input = await (change === 'replaced' ? editSourceNote('Keep the earlier prompt') : sourceVisitSetup());
+    await refreshSourceOwner(change);
+    if (change === 'replaced') expect(container.textContent).toContain('verify the draft before sending');
+    expect(container.querySelector(sourceEditor)).toBe(input);
+    await activate(saveComment);
+    if (change === 'rename' || change === 'archive') {
+      expect(container.querySelector(sourceEditor)).toBeNull();
+      expect(JSON.stringify(localStorage)).toContain(commentText);
+    } else {
+      expect(container.querySelector(sourceEditor)).toBe(input);
+      expect(input.value).toBe(commentText);
+      expect(container.querySelector('.source-comment-error')?.textContent).toContain('Copy your comment');
+      expect(JSON.stringify(localStorage)).not.toContain(commentText);
+      await activate('[data-source-cancel]');
+      expect(container.querySelector(sourceEditor)).toBeNull();
+      expect(JSON.stringify(localStorage)).not.toContain(commentText);
+    }
+    expect(sourceVisits()).toEqual([]);
+  });
+
+it('rejects a delayed source note transaction when the reviewed chat leaves the workspace before writing', async () => {
+  const input = await sourceVisitSetup();
+  const revisions = await import('../lib/reviewCommentRevision');
+  let release!: () => void;
+  const transaction = vi.spyOn(revisions, 'withReviewRevision').mockImplementation(async (_signal, commit, scope) => {
+    expect(scope).toBe('source');
+    await new Promise<void>(resolve => { release = resolve; });
+    commit({ observed: undefined, advance: vi.fn() });
+  });
+  try {
+    vi.stubGlobal('indexedDB', {});
+    await activate(saveComment);
+    expect(transaction).toHaveBeenCalledTimes(1);
+    await refreshSourceOwner('moved');
+    await act(async () => { release(); });
+    expect(container.querySelector(sourceEditor)).toBe(input);
+    expect(input.value).toBe(commentText);
+    expect(container.querySelector('.source-comment-error')?.textContent).toContain('Copy your comment');
+    expect(JSON.stringify(localStorage)).not.toContain(commentText);
+    expect(sourceVisits()).toEqual([]);
+  } finally {
+    transaction.mockRestore();
+  }
 });
 
 it('keeps line navigation out of the active source comment editor and its draft', async () => {
@@ -6449,6 +7013,109 @@ it.each([
   expect(container.querySelector<HTMLInputElement>('.quick-open-input')?.value).toBe('');
 });
 
+it.each(['picker', 'palette', 'switcher'])(
+  'offers a moved file search in the %s only after confirmed absence and a fresh choice', async mode => {
+    const field = await fileSearchDraft();
+    await pickerKey(mode === 'picker' ? 'p' : mode === 'palette' ? 'k' : 'o');
+    const probe = vi.fn(async (path: string) => ({ path, exists: false, size: 0, mtime_ms: 0 }));
+    failedReference(probe);
+    const path = 'src/atlas22.rs';
+    let paths = [path];
+    const { searches, filterTurn } = watchFilterSearch(() => paths);
+    const input = container.querySelector<HTMLInputElement>('.palette-search-input')!;
+    await filterTurn(() => localInput(input, 'atlas:2:3'));
+    await activate(mode === 'picker' ? '.quick-open-row' : '.palette-file-row');
+    expect(bridge.read).toHaveBeenCalledExactlyOnceWith(path);
+    expect(probe).toHaveBeenCalledExactlyOnceWith(path);
+    expect(bridge.invoke).toHaveBeenCalledWith('workspace_file_stat', {
+      path, expectedWorkspace: '/work/demo', missingReference: true,
+    });
+    expect(searches).toEqual(['atlas']);
+    paths = ['lib/atlas22.rs', 'archive/atlas22-renamed.rs'];
+    await filterTurn(() => activate(searchFile));
+    const picker = container.querySelector<HTMLInputElement>('.quick-open-input')!;
+    expect(document.activeElement).toBe(picker);
+    expect(picker.value).toBe('atlas22');
+    expect(searches).toEqual(['atlas', 'atlas22']);
+    expect(bridge.read).toHaveBeenCalledOnce();
+    await localKey(picker, 'Escape');
+    await act(async () => { await new Promise<void>(resolve => requestAnimationFrame(() => resolve())); });
+    expect(document.activeElement).toBe(container.querySelector(searchFile));
+    expect(bridge.read).toHaveBeenCalledOnce();
+    await filterTurn(() => activate(searchFile));
+    await activate('[data-path="archive/atlas22-renamed.rs"]');
+    expect(bridge.read.mock.calls).toEqual([[path], ['archive/atlas22-renamed.rs']]);
+    expect(container.querySelector('.file-viewer-code')).not.toBeNull();
+    expect(container.querySelector('[data-source-column], [data-jump], .quick-open-input')).toBeNull();
+    await activate('.file-viewer-close');
+    await act(async () => { await new Promise<void>(resolve => requestAnimationFrame(() => resolve())); });
+    expect(document.activeElement).toBe(field);
+    expect([field.selectionStart, field.selectionEnd, field.selectionDirection]).toEqual([1, 9, 'backward']);
+    expect(field.value).toBe('Keep the draft');
+  },
+);
+
+it.each(['pending', 'confirmed', 'denied'])(
+  'requires a new absence check after Retry without carrying a link location (%s)', async mode => {
+    let release: (() => void) | undefined;
+    let probes = 0;
+    const search = failedReference(async path => {
+      probes++;
+      if (probes === 1 && mode === 'pending') await new Promise<void>(resolve => { release = resolve; });
+      if (probes === 2 && mode === 'denied') throw new Error('Access denied');
+      return { path, exists: false, size: 0, mtime_ms: 0 };
+    });
+    bridge.read.mockRejectedValueOnce(new Error('Still unavailable'));
+    await mount('[Source](src/main.rs:2:3)');
+    await activate(link);
+    expect(!!container.querySelector(searchFile)).toBe(mode !== 'pending');
+    await activate('.file-viewer-message.is-error button');
+    expect(probes).toBe(2);
+    if (release) await act(async () => release?.());
+    expect(bridge.read.mock.calls).toEqual([['src/main.rs'], ['src/main.rs']]);
+    expect(search).not.toHaveBeenCalled();
+    if (mode === 'denied') {
+      expect(container.querySelector(searchFile)).toBeNull();
+    } else {
+      await activate(searchFile);
+      await act(async () => { await vi.dynamicImportSettled(); });
+      expect(container.querySelector<HTMLInputElement>('.quick-open-input')?.value).toBe('main');
+      await pickerKey('Escape', { ctrlKey: false });
+    }
+    await activate('.file-viewer-message.is-error button');
+    expect(container.querySelector('.file-viewer-code')).not.toBeNull();
+    expect(container.querySelector('[data-source-column], [data-jump], .file-viewer-message.is-error')).toBeNull();
+    expect(bridge.read).toHaveBeenCalledTimes(3);
+  },
+);
+
+it.each(['absent', 'late', 'changed', 'unrelated', 'other', 'close'])(
+  'ties a saved tab recovery to the active unchanged failed read (%s)', async mode => {
+    await linkedSourceTabs();
+    let release: (() => void) | undefined;
+    const delayed = ['late', 'other', 'close'].includes(mode);
+    const search = failedReference(async path => {
+      if (delayed) await new Promise<void>(resolve => { release = resolve; });
+      return { path, exists: false, size: 0, mtime_ms: 0 };
+    });
+    await activate(sourceTabB);
+    expect(!!container.querySelector(searchFile)).toBe(!delayed);
+    if (mode === 'other') await activate(sourceTabA);
+    if (mode === 'close') await activate('.file-viewer-close');
+    if (mode === 'late' || mode === 'changed') await changeSource('src/b.rs');
+    if (mode === 'unrelated') await changeSource('src/unrelated.rs');
+    if (release) await act(async () => release?.());
+    expect(!!container.querySelector(searchFile)).toBe(mode === 'absent' || mode === 'unrelated');
+    expect(search).not.toHaveBeenCalled();
+    if (mode === 'absent') {
+      await activate(searchFile);
+      await act(async () => { await vi.dynamicImportSettled(); });
+      expect(container.querySelector<HTMLInputElement>('.quick-open-input')?.value).toBe('b');
+    }
+    expect(bridge.read).toHaveBeenCalledTimes(mode === 'other' ? 4 : 3);
+  },
+);
+
 it('drops late absence replies after a successful retry of the same path', async () => {
   let complete!: () => void;
   const search = failedReference(async (path) => {
@@ -6769,6 +7436,61 @@ it('keeps the explicit line and only takes a fresh unmodified key from the visib
   expect(gutterSelection()).toEqual([]);
   expect(bridge.read).toHaveBeenCalledTimes(2);
 });
+
+it.each(['position', 'move', 'line', 'changed', 'replaced', 'selection', 'split', 'past end'])(
+  'resumes a verified UTF-16 column only on the same unmodified tab (%s)', async scenario => {
+    const column = scenario === 'split' ? 3 : scenario === 'past end' ? 99 : 5;
+    const content = 'one\r\n\t😀item\r\nthree';
+    const file = (path: string, text = content) => ({
+      ...source(path), content: text, size: new TextEncoder().encode(text).length,
+      outline_ticket: snapshotTicket, copy_ticket: snapshotTicket,
+    });
+    bridge.read.mockImplementation(async (path: string) => file(path));
+    await mount('[Second](src/b.rs) [Source](src/sample.rs:2:' + column + ')');
+    vi.stubGlobal('__TAURI_INTERNALS__', { metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } } });
+    await activate(link);
+    await activate('.file-viewer-close');
+    await settleCommentFingerprint(() => activate(link + '[data-reply-link^="src/sample.rs:"]'));
+    const code = () => container.querySelector<HTMLElement>('.file-viewer-code')!;
+    expect(code().dataset.sourceColumn).toBe(String(column));
+    if (scenario === 'line') {
+      for (const target of [1, 3]) {
+        await activate('.file-viewer-panel [aria-label="Go to line"]');
+        const input = container.querySelector<HTMLInputElement>('.source-line-jump input')!;
+        await localInput(input, String(target));
+        await localKey(input, 'Enter');
+      }
+    }
+    if (scenario === 'selection') await activate('[data-line="2"] button');
+    await activate(sourceTabB);
+    if (scenario === 'changed') bridge.read.mockResolvedValueOnce(file('src/sample.rs', content.replace('item', 'text')));
+    if (scenario === 'replaced') bridge.read.mockResolvedValueOnce({ ...file('src/sample.rs'), copy_ticket: undefined });
+    await settleCommentFingerprint(() => activate(sourceTabA));
+    const { tab, row } = fileTabCursor();
+    const valid = scenario === 'position' || scenario === 'move';
+    const target = valid ? 2 : scenario === 'line' ? 3 : 1;
+    expect(document.activeElement).toBe(tab);
+    expect(code().dataset.sourceColumn).toBe(valid ? '5' : undefined);
+    expect(code().dataset.sourceCursor).toBe(String(target));
+    expect(code().querySelector('[data-jump]')?.getAttribute('data-line')).toBe(target === 1 ? undefined : String(target));
+    expect(container.querySelector('[data-file-match], [data-selected].file-viewer-line, .composer-quote')).toBeNull();
+    expect(await localKey(tab, 'ArrowDown')).toBe(true);
+    expect(document.activeElement).toBe(row(target));
+    if (scenario === 'move') {
+      expect(await localKey(row(2), 'ArrowDown')).toBe(true);
+      act(() => tab.focus());
+      expect(await localKey(tab, 'ArrowDown')).toBe(true);
+      expect(document.activeElement).toBe(row(3));
+      expect(code().dataset.sourceColumn).toBeUndefined();
+    }
+    await localKey(document.activeElement as HTMLElement, 'F12', { code: 'F12' });
+    const point = container.querySelector<HTMLInputElement>('.file-definition input')!;
+    expect(point.value).toBe(scenario === 'move' ? '3:1' : scenario === 'position' ? '2:5' : target + ':1');
+    expect(bridge.invoke.mock.calls.some(([name]) => name === 'workspace_file_definitions')).toBe(false);
+    expect(bridge.read).toHaveBeenCalledTimes(4);
+    expect(JSON.stringify(localStorage)).not.toContain('😀item');
+  },
+);
 
 it('enters a verified passive link once and follows later deliberate cursor moves on repeated transfers', async () => {
   await linkedSourceTabs();
@@ -7116,6 +7838,25 @@ it.each([
     await cancelFileSearch(field, bar());
   },
 );
+
+it.each(['p', 'k', 'o'])('opens a file range through the %s picker without extending the selection into chat', async letter => {
+  const field = await fileSearchDraft();
+  await pickerKey(letter);
+  const { searches, filterTurn } = watchFilterSearch(() => [snapPath]);
+  const input = container.querySelector<HTMLInputElement>('.palette-search-input')!;
+  await filterTurn(() => localInput(input, 'lines.rs#L1-L2'));
+  await localInput(input, 'lines.rs#L2-L3');
+  expect(bridge.read).not.toHaveBeenCalled();
+  expect(searches).toEqual(['lines.rs']);
+  expect(await localKey(input, 'Enter')).toBe(true);
+  await act(async () => { await vi.dynamicImportSettled(); });
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith(snapPath);
+  expect(Array.from(container.querySelectorAll('[data-jump-range]'), row => row.getAttribute('data-line')))
+    .toEqual(['2', '3']);
+  expect(container.querySelector('.file-viewer-line[data-selected], [data-source-column], .composer-quote')).toBeNull();
+  expect(document.activeElement?.getAttribute('aria-label')).toBe('Select line 2');
+  expect(field.value).toBe('Keep the draft');
+});
 
 it.each(['palette', 'switcher'] as const)('continues the %s file query in Quick Open without reading a file on arrival', async mode => {
   const field = await fileSearchDraft();

@@ -151,7 +151,7 @@ pub(super) fn prepare(area: Rect, review: &mut Review, unobscured: bool) {
 
 pub(super) fn draw(frame: &mut Frame, area: Rect, review: &Review, theme: &Theme) {
     if let Phase::Choosing(menu) = &review.phase {
-        return super::reference::draw(frame, area, menu, theme);
+        return super::reference::draw(frame, area, menu, theme, review.can_ascend());
     }
     let (rect, path, page) = layout(area, review);
     let source = review.ticket.source;
@@ -169,7 +169,8 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, review: &Review, theme: &Theme
         Phase::Preview(_) => "Preview selected lines",
         Phase::Failed(_) => "No text added",
     };
-    let block = modal_block(title.to_owned(), theme.accent, theme);
+    let title = super::reference::navigation_title(title, rect, review.can_ascend());
+    let block = modal_block(title, theme.accent, theme);
     let inner = block.inner(rect);
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);

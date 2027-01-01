@@ -46,7 +46,7 @@ fn trusted(meta: &fs::Metadata) -> bool {
 
 // Use the nearest existing user directory when setup hasn't created the
 // application directory yet. No file, lock or directory is created on open.
-pub(super) fn destination(
+pub(crate) fn destination(
     paths: &ConfigPaths,
 ) -> Result<(PathBuf, WorkspaceDirectory), &'static str> {
     if paths.global_config_dir.file_name() != Some(APP_DIR.as_ref())
@@ -162,10 +162,15 @@ fn settings_lock(directory: &Path) -> Result<StoreLock, WriteError> {
 
 /// Terminal writers additionally validate the merged configuration
 /// before atomically installing the proposed bytes.
+enum LockAt {
+    Preparation,
+    Installation,
+}
+
 pub(crate) struct GlobalWrite {
     temp: Option<NamedTempFile>,
     proof: StagedConfigFile,
-    _lock: StoreLock,
+    lock: Option<StoreLock>,
     directory: WorkspaceDirectory,
 }
 
@@ -213,6 +218,26 @@ impl GlobalWrite {
         parts: &[&[u8]],
         current: impl Fn() -> bool,
     ) -> Result<Self, WriteError> {
+        Self::write_private(path, parts, current, LockAt::Preparation)
+    }
+
+    // The desktop finishes preparing the staged file before reacquiring
+    // the active chat. Never hold the global settings lock while waiting
+    // for the owner. install() locks and rechecks the review under the lock.
+    pub(crate) fn stage_reference(
+        path: &Path,
+        bytes: &[u8],
+        current: impl Fn() -> bool,
+    ) -> Result<Self, WriteError> {
+        Self::write_private(path, &[bytes], current, LockAt::Installation)
+    }
+
+    fn write_private(
+        path: &Path,
+        parts: &[&[u8]],
+        current: impl Fn() -> bool,
+        lock_at: LockAt,
+    ) -> Result<Self, WriteError> {
         if !current() {
             return Err(WriteError::Changed);
         }
@@ -230,13 +255,16 @@ impl GlobalWrite {
         }
         let pin = WorkspaceDirectory::open(&strip_verbatim_prefix(directory.to_owned()))
             .map_err(|_| WriteError::Save)?;
-        let lock = settings_lock(directory)?;
+        let lock = match lock_at {
+            LockAt::Preparation => Some(settings_lock(directory)?),
+            LockAt::Installation => None,
+        };
         let temp = NamedTempFile::new_in(directory).map_err(|_| WriteError::Save)?;
         let proof = StagedConfigFile::new(temp.as_file(), parts).map_err(|_| WriteError::Save)?;
         let mut stage = Self {
             temp: Some(temp),
             proof,
-            _lock: lock,
+            lock,
             directory: pin,
         };
         let temp = stage.temp.as_mut().ok_or(WriteError::Save)?;
@@ -268,6 +296,11 @@ impl GlobalWrite {
             let temp = self.temp.as_ref().ok_or(WriteError::Save)?;
             if path.parent() != temp.path().parent() || self.proof.verify(temp.path()).is_err() {
                 return Err(WriteError::Changed);
+            }
+            if self.lock.is_none() {
+                self.lock = Some(settings_lock(path.parent().ok_or(WriteError::Save)?)?);
+                // A writer may have completed after the first check.
+                continue;
             }
             let temp = self.temp.take().ok_or(WriteError::Save)?;
             let result = if absent {

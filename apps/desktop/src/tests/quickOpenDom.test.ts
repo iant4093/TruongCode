@@ -120,6 +120,45 @@ it('ignores slow workspace results in local scopes, preserves the query and refr
   expect(rows()).toEqual(['workspace.ts']);
 });
 
+it('keeps the latest range across search, open tabs and closed tabs without fetching again', async () => {
+  await render();
+  await type('app.ts#L2-L4');
+  await tick(140);
+  expect(search.mock.lastCall?.[0]).toBe('app.ts');
+  expect(selected().getAttribute('aria-description')).toBe('Lines 2–4');
+  await type('app.ts#L2-L9');
+  await key('Enter');
+  expect(choose).toHaveBeenLastCalledWith(workspaceRow, 2, undefined, undefined, 9);
+  await key('Tab', { ctrlKey: true });
+  await key('Enter');
+  expect(choose).toHaveBeenLastCalledWith(expect.objectContaining({ path: 'a/app.ts' }), 2, 'open', undefined, 9);
+  await key('Tab', { ctrlKey: true });
+  await key('Enter');
+  expect(choose).toHaveBeenLastCalledWith(expect.objectContaining({ path: 'archive/app.ts' }), 2, 'closed', undefined, 9);
+  expect(search).toHaveBeenCalledOnce();
+});
+
+it('requires the exact workspace match for a pasted range and gives an exact literal priority', async () => {
+  const original = { path: 'a/app.ts', name: 'app.ts', dir: 'a' };
+  const literal = { path: 'a/app.ts#L2-L4', name: 'app.ts#L2-L4', dir: 'a' };
+  search.mockResolvedValue([workspaceRow, original, literal]);
+  await render();
+  await type('/sample/a/app.ts#L2-L4');
+  await tick(140);
+  expect(rows()).toEqual([literal.path]);
+  await key('Enter');
+  expect(choose).toHaveBeenCalledExactlyOnceWith(literal);
+  await type('/sample/a/app.ts#L2-L8');
+  expect(rows()).toEqual([original.path]);
+  await key('Enter');
+  expect(choose).toHaveBeenLastCalledWith(original, 2, undefined, undefined, 8);
+  await type('/outside/a/app.ts#L2-L8');
+  await tick(140);
+  await key('Enter');
+  expect(choose).toHaveBeenCalledTimes(2);
+  expect(search).toHaveBeenCalledOnce();
+});
+
 it('updates the point without another search and carries the chosen tab scope', async () => {
   await render();
   await type('app.ts:12:5');

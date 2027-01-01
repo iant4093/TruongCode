@@ -25,10 +25,14 @@
 //!   `read`, then checks the live `tool_call_completed` image, the persisted
 //!   `ToolResult.images`, and the image block in the next Anthropic request.
 
+#[path = "cli_continue/context_usage.rs"]
+mod context_usage;
 #[path = "cli_continue/default_agent.rs"]
 mod default_agent;
 #[path = "cli_continue/denial.rs"]
 mod denial;
+#[path = "cli_continue/excerpt.rs"]
+mod excerpt;
 #[path = "cli_continue/file_directory.rs"]
 mod file_directory;
 #[path = "cli_continue/foreground_wait.rs"]
@@ -52,6 +56,8 @@ mod owner;
 mod plan_agent;
 #[path = "cli_continue/pressure.rs"]
 mod pressure;
+#[path = "cli_continue/reference_settings.rs"]
+mod reference_settings;
 #[path = "cli_continue/run_timeout.rs"]
 mod run_timeout;
 #[path = "cli_continue/run_usage.rs"]
@@ -251,7 +257,10 @@ struct TestEnv {
 
 impl TestEnv {
     fn new() -> Self {
-        let root = TempDir::new().expect("create temp root");
+        Self::under(TempDir::new().expect("create temp root"))
+    }
+
+    fn under(root: TempDir) -> Self {
         let workspace = root.path().join("workspace");
         let other_workspace = root.path().join("other-workspace");
         for dir in [&workspace, &other_workspace] {

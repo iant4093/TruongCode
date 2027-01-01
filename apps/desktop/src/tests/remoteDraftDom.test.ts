@@ -580,11 +580,11 @@ it('retains rejected title edits only while the original idle primary is display
 const draftKey = (chat: string | null) => prefix + 'v2:' + JSON.stringify([a, chat]);
 const activeKey = draftKey(id);
 
-function storedElsewhere(value: string | null, notify = true) {
-  if (value === null) localStorage.removeItem(activeKey);
-  else localStorage.setItem(activeKey, value);
+function storedElsewhere(value: string | null, notify = true, key = activeKey) {
+  if (value === null) localStorage.removeItem(key);
+  else localStorage.setItem(key, value);
   const browser = frame.contentWindow as Window & typeof globalThis;
-  if (notify) browser.dispatchEvent(new browser.StorageEvent('storage', { key: activeKey, newValue: value }));
+  if (notify) browser.dispatchEvent(new browser.StorageEvent('storage', { key, newValue: value }));
 }
 
 function denyStorage(method: 'setItem' | 'removeItem' | 'getItem') {
@@ -1682,5 +1682,193 @@ it.each(['expired', 'moved', 'scrolled', 'edited', 'keyboard', 'switched'])(
       path: '/api/prompt',
       body: { prompt: kind === 'edited' ? 'Revised text' : 'Keep this', target: chat, mode: 'plan' },
     }]);
+  },
+);
+
+it.each(['workspace', 'model', 'provider', 'agent', 'receipt'])(
+  'retires the Home New session control across a %s change, even after switching back', async field => {
+    const current = { ...view(), picker: { owner: 'a'.repeat(64), catalog: 'b'.repeat(64) } };
+    const phone = await mount(current);
+    phone.edit('Unsent first draft');
+    phone.button('homeBtn').click();
+    const browser = frame.contentWindow as Window & typeof globalThis;
+    const held = homeActions()[1];
+    held.focus();
+    held.dispatchEvent(new browser.KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+    const next = structuredClone(current);
+    if (field === 'workspace') next.workspace_path = b;
+    if (field === 'model') next.model_id = next.models[0].id = 'other-model';
+    if (field === 'provider') next.models[0].provider = 'replacement';
+    if (field === 'agent') next.agent = 'build';
+    if (field === 'receipt') next.picker.owner = 'c'.repeat(64);
+    await phone.change(next);
+    expect(held.isConnected).toBe(false);
+    held.click();
+    await phone.change(current);
+    held.click();
+    expect(phone.requests).toEqual([]);
+    const fresh = homeActions()[1];
+    expect(fresh.textContent).toBe('New session');
+    fresh.dispatchEvent(new browser.Event('pointerdown'));
+    fresh.click();
+    expect(phone.requests).toEqual([{
+      path: '/api/session/new', body: { target: { chat: { ...chat, session_id: null }, mode: 'plan', turn: null } },
+    }]);
+    expect(localStorage.getItem(draftKey(null))).toBe('Unsent first draft');
+  },
+);
+
+it.each(['blur', 'focus', 'cancel', 'permission', 'hidden'])(
+  'cancels a held Home New gesture on %s and accepts a fresh press', async reason => {
+    const phone = await mount();
+    const browser = frame.contentWindow as Window & typeof globalThis;
+    phone.button('homeBtn').click();
+    const button = homeActions()[0];
+    if (reason === 'focus') button.focus();
+    button.dispatchEvent(new browser.Event('pointerdown'));
+    if (reason === 'blur') browser.dispatchEvent(new browser.Event('blur'));
+    if (reason === 'focus') button.blur();
+    if (reason === 'cancel') button.dispatchEvent(new browser.Event('pointercancel'));
+    if (reason === 'permission') {
+      await phone.permissions([{ id: other, session_id: id, action: 'read', target: 'file.rs' }]);
+      expect(phone.button('permissionOverlay').hidden).toBe(false);
+      await phone.permissions([]);
+    }
+    if (reason === 'hidden') {
+      Object.defineProperty(browser.document, 'hidden', { configurable: true, value: true });
+      browser.document.dispatchEvent(new browser.Event('visibilitychange'));
+      Object.defineProperty(browser.document, 'hidden', { configurable: true, value: false });
+    }
+    button.click();
+    expect(phone.requests).toEqual([]);
+    const fresh = homeActions()[0];
+    fresh.dispatchEvent(new browser.Event('pointerdown'));
+    fresh.click();
+    expect(phone.requests.map(r => r.path)).toEqual(['/api/session/new']);
+  },
+);
+
+it('keeps the Home New keyboard route after rejection and accepts only a fresh press', async () => {
+  const phone = await mount();
+  const browser = frame.contentWindow as Window & typeof globalThis;
+  phone.button('homeBtn').click();
+  const key = (options: KeyboardEventInit) => homeActions()[0].dispatchEvent(new browser.KeyboardEvent('keydown', {
+    key: 'Enter', bubbles: true, cancelable: true, ...options,
+  }));
+  homeActions()[0].focus();
+  expect(key({})).toBe(true);
+  homeActions()[0].click();
+  await phone.finish({ error: 'Rejected' }, view(), 409);
+  expect(phone.button('homePane').hidden).toBe(false);
+  expect(browser.document.activeElement).toBe(homeActions()[0]);
+  expect(key({ repeat: true })).toBe(false);
+  expect(key({ key: ' ', repeat: true })).toBe(false);
+  expect(key({ isComposing: true })).toBe(false);
+  expect(key({ keyCode: 229 })).toBe(false);
+  expect(phone.requests).toHaveLength(1);
+  expect(key({ key: ' ' })).toBe(true);
+  homeActions()[0].click();
+  expect(phone.requests.map(r => r.path)).toEqual(['/api/session/new', '/api/session/new']);
+});
+
+it.each(['blank', 'legacy', 'primary'])(
+  'keeps both copies of an observed %s draft conflict through repeated handoffs', async owner => {
+    const current = owner === 'primary' ? firstSnapshot() : view(a, owner === 'blank' ? null : id);
+    const key = draftKey(owner === 'blank' ? null : id);
+    const phone = await mount(current);
+    const local = 'My unsent draft 文\n';
+    phone.edit(local);
+    storedElsewhere('Another tab', true, key);
+    expect(phone.button('draftNotice').hidden).toBe(false);
+    for (const next of [view(a, other), view(b, id), view(a, id, other)]) {
+      phone.button('draftReview').click();
+      expect(phone.button('draftStored').textContent).toBe(localStorage.getItem(key));
+      await phone.change(next);
+      expect(phone.input.value).toBe('');
+      expect(phone.button('draftNotice').hidden).toBe(true);
+      expect(phone.button('draftStored').textContent).toBe('');
+      storedElsewhere('Latest stored version', true, key);
+      await phone.change(current);
+      expect(phone.input.value).toBe(local);
+      expect(phone.button('draftNotice').hidden).toBe(false);
+      expect(phone.button('draftStored').textContent).toBe('');
+      expect(localStorage.getItem(key)).toBe('Latest stored version');
+    }
+    phone.button('draftReview').click();
+    expect(phone.button('draftStored').textContent).toBe('Latest stored version');
+    phone.button('draftCombine').click();
+    expect(phone.input.value).toBe('Latest stored version\n\n' + local);
+    expect(localStorage.getItem(key)).toBe(phone.input.value);
+    await phone.change(view(b));
+    storedElsewhere('Clean update while away', true, key);
+    await phone.change(current);
+    expect(phone.input.value).toBe('Clean update while away');
+    expect(phone.button('draftNotice').hidden).toBe(true);
+    expect(phone.requests).toEqual([]);
+  },
+);
+
+it.each(['deleted', 'reverted', 'sent', 'cleared'])(
+  'never replays an old conflict after it was %s', async outcome => {
+    const current = firstSnapshot();
+    const phone = await mount(current);
+    phone.edit('Initial local text');
+    storedElsewhere('Other copy');
+    expect(phone.button('draftNotice').hidden).toBe(false);
+    if (outcome === 'sent') {
+      phone.submit();
+      await phone.finish({ snapshot: current, promptResult: { session_id: id } }, current);
+      expect(phone.input.value).toBe('');
+      expect(localStorage.getItem(activeKey)).toBe('Other copy');
+    }
+    if (outcome === 'cleared') phone.edit('');
+    await phone.change(view(a, other));
+    if (outcome === 'deleted') storedElsewhere(null);
+    if (outcome === 'reverted') storedElsewhere('Initial local text');
+    await phone.change(current);
+    expect(phone.input.value).toBe(outcome === 'sent' ? 'Other copy'
+      : outcome === 'reverted' ? 'Initial local text' : '');
+    expect(phone.button('draftNotice').hidden).toBe(outcome !== 'cleared');
+    if (outcome === 'cleared') {
+      phone.button('draftReview').click();
+      expect(phone.button('draftStored').textContent).toBe('Other copy');
+      expect(phone.button('draftCombine').textContent).toBe('Load saved');
+    } else {
+      await phone.change(view(b));
+      storedElsewhere('A fresh update');
+      await phone.change(current);
+      expect(phone.input.value).toBe('A fresh update');
+    }
+    expect(phone.requests).toHaveLength(outcome === 'sent' ? 1 : 0);
+  },
+);
+
+it.each(['same', 'new', 'legacy', 'new while away'])(
+  'binds conflict recovery during storage denial to the same creation time (%s)', async kind => {
+    const current = firstSnapshot();
+    const phone = await mount(current);
+    phone.edit('Visible only on the original owner');
+    storedElsewhere('Stored text');
+    phone.button('draftReview').click();
+    const changed = { ...current, session: { ...current.session, created_at: 43 } };
+    if (kind === 'same' || kind === 'new while away') await phone.change(view(b));
+    const denied = denyStorage('getItem');
+    await phone.change(kind === 'same' ? current : kind === 'legacy' ? view(a, id) : changed);
+    denied.mockRestore();
+    expect(phone.button('draftStored').textContent).toBe('');
+    expect(phone.input.value).toBe(kind === 'same' ? 'Visible only on the original owner' : '');
+    expect(phone.button('draftReview').textContent).toBe('Retry');
+    phone.button('draftReview').click();
+    if (kind === 'same') {
+      expect(phone.button('draftReview').textContent).toBe('Review');
+      phone.button('draftReview').click();
+      expect(phone.button('draftStored').textContent).toBe('Stored text');
+      expect(phone.input.value).toBe('Visible only on the original owner');
+    } else {
+      expect(phone.input.value).toBe('Stored text');
+      expect(phone.button('draftNotice').hidden).toBe(true);
+    }
+    expect(localStorage.getItem(activeKey)).toBe('Stored text');
+    expect(phone.requests).toEqual([]);
   },
 );

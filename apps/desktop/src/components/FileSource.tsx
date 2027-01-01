@@ -643,7 +643,13 @@ export function FileSource({
   useLayoutEffect(() => {
     if (!tabReference || suspended || !currentSource?.()) return;
     if (initialLine !== undefined) {
-      if (initialLine <= complete) tabReference.remember(initialLine, initialEndLine);
+      const text = lines[initialLine - 1];
+      // Store a position only if this read has that exact UTF-16 offset.
+      // Only the visual highlight can expand a split grapheme.
+      if (initialLine > complete || (initialColumn !== undefined && (!text || initialColumn > text.length ||
+          /[\uDC00-\uDFFF]/.test(text.charAt(initialColumn - 1))))) {
+        tabReference.forget();
+      } else tabReference.remember(initialLine, initialEndLine, initialColumn);
       return;
     }
     let disposed = false;
@@ -933,6 +939,9 @@ export function FileSource({
   // transfer may choose it, then this read's own navigation takes priority.
   const [navigatedRead, setNavigatedRead] = useState<symbol>();
   const entryLine = navigatedRead !== read && linked && jump ? jump : cursor;
+  // Keep the lookup coordinate available to F12 on a verified tab return.
+  // A passive return must not replay the initial scroll or paint a new hit.
+  const entryColumn = column ?? (jump === entryLine && !find ? linked?.column : undefined);
 
   // The selected tab can return to the roving gutter without replaying a
   // link, selecting a line or searching the DOM for a virtualized row.
@@ -1306,7 +1315,7 @@ export function FileSource({
           data-source-cursor={selection?.focus ?? (find && activeHit) ?? entryLine}
           data-gutter-window={windowGutter || undefined}
           role="region" aria-label={'Contents of ' + file.path} aria-description={reference}
-          data-source-column={column}
+          data-source-column={entryColumn}
           onKeyDown={gutterKey}
           onCompositionStart={() => { composing.current = true; }}
           onCompositionEnd={() => { composing.current = false; }}

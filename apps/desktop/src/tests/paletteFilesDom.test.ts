@@ -589,6 +589,24 @@ describe('Scoped palette keyboard navigation', () => {
     { path: '/work/a/b', name: 'Docs', isCurrent: false, sessionCount: 2, updatedAt: 2 },
   ];
 
+  it('searches for the base name and offers only the current range on a non-literal result', async () => {
+    const h = renderPalette({
+      mode: 'quick', sessions: [],
+      searchFiles: async () => [file('src/author.ts'), file('src/author.ts#L4-L9')],
+    });
+    h.type('author.ts#L4-L8');
+    await h.advance();
+    expect(activeRow(h.container)?.getAttribute('aria-description')).toBe('Lines 4–8');
+    h.type('author.ts#L4-L9');
+    h.key('Enter');
+    expect(h.onOpenFile).toHaveBeenCalledExactlyOnceWith('src/author.ts', 4, undefined, 9);
+    h.key('ArrowDown');
+    expect(activeRow(h.container)?.getAttribute('aria-description')).toBeNull();
+    h.key('Enter');
+    expect(h.onOpenFile).toHaveBeenLastCalledWith('src/author.ts#L4-L9');
+    expect(h.searchFiles).toHaveBeenCalledExactlyOnceWith('author.ts', PALETTE_FILE_LIMIT);
+  });
+
   it('uses the current point and the selected literal path without duplicating file searches', async () => {
     const h = renderPalette({
       mode: 'quick', sessions: [],
