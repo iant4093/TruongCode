@@ -2503,3 +2503,97 @@ it('releases a proposed move when this chat still owns a held message', async ()
   expect(returnHeld().disabled).toBe(false);
   expect(sent()).toEqual([]);
 });
+
+function recoveryProjects(original: WorkspaceSnapshot, replacement = false) {
+  const previous = bridge.invoke;
+  const source = original.workspace_path;
+  const away = '/work/elsewhere';
+  bridge.invoke = async (name, args) => {
+    if (name === 'list_projects') return [source, away].map(path =>
+      ({ path, name: path.split('/').at(-1), session_count: 1, updated_at: 1 }));
+    if (name === 'open_workspace') {
+      const changed = session({ created_at: first.created_at + 1, title: 'Replacement' });
+      displayed = (args as { path: string }).path === away
+        ? snapshot({ workspace_path: away, sessions: [], session: null })
+        : replacement ? { ...original, sessions: [changed, other], session: changed } : original;
+      return displayed;
+    }
+    return previous(name, args);
+  };
+  return async (returning: boolean) => {
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'o', code: 'KeyO', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true,
+      }));
+    });
+    const path = returning ? source : away;
+    await click(host.querySelector<HTMLElement>('.palette-project-row[data-path="' + path + '"]')!);
+    expect(displayed.workspace_path).toBe(path);
+  };
+}
+
+it.each(['return', 'replacement', 'discard', 'undo', 'limit'])(
+  'keeps inactive held messages private across a project switch and %s', async mode => {
+    await remount(true);
+    const count = mode === 'limit' ? MAX_UNSENT_MESSAGES : 1;
+    for (let i = 0; i < count; i++) {
+      await type('Held before leaving ' + i);
+      await attach('held-' + i + '.png');
+      await click(hold());
+    }
+    await finishHeld();
+    if (mode === 'discard' || mode === 'undo') {
+      await click(discardHeld());
+      if (mode === 'undo') await click(undoHeld());
+    }
+    const visit = recoveryProjects(displayed, mode === 'replacement');
+    await visit(false);
+    expect(returnHeld()).toBeNull();
+    expect(host.querySelector('.unsent-card')).toBeNull();
+    expect(host.innerHTML).not.toMatch(/Held before leaving|held-0\.png/);
+    expect(JSON.stringify(localStorage)).not.toMatch(/Held before leaving|held-0\.png|iVBOR/);
+    if (mode === 'limit') expect(host.querySelector('.unsent-limit')?.textContent).toContain('Recovery limit reached');
+    await visit(true);
+    expect(sent()).toEqual([]);
+    expect(editor().value).toBe('');
+    expect(tray()).toEqual([]);
+    if (mode === 'discard' || mode === 'replacement') {
+      expect(returnHeld()).toBeNull();
+      expect(undoHeld()).toBeNull();
+      return;
+    }
+    if (mode === 'limit') expect(host.querySelectorAll('.unsent-picker option')).toHaveLength(MAX_UNSENT_MESSAGES);
+    await click(returnHeld());
+    expect(editor().value).toBe('Held before leaving ' + (count - 1));
+    expect(tray()[0].querySelector('img')?.alt).toBe('held-' + (count - 1) + '.png');
+    expect(sent()).toEqual([]);
+  },
+);
+
+it('restores a failed submission only in the original chat after a project round trip', async () => {
+  const previous = bridge.invoke;
+  let reject!: () => void;
+  let attempts = 0;
+  bridge.invoke = async (name, args) => {
+    if (name !== 'send_prompt') return previous(name, args);
+    attempts++;
+    return new Promise((_, fail) => { reject = () => fail(Error('Synthetic failure')); });
+  };
+  await type('Original failed message');
+  await act(async () => {
+    editor().focus();
+    editor().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  });
+  await type('Keep my other draft');
+  await act(async () => reject());
+  const visit = recoveryProjects(displayed);
+  await visit(false);
+  expect(host.querySelector('.unsent-card')).toBeNull();
+  expect(host.innerHTML).not.toContain('Original failed message');
+  await visit(true);
+  expect(button('Discard unsent message')).toBeTruthy();
+  await type('');
+  await click(host.querySelector('.unsent-actions button')!);
+  expect(editor().value).toBe('Original failed message');
+  expect(attempts).toBe(1);
+});

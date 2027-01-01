@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { session, SESSION_ID, SESSION_ID_2 } from './fixtures';
 import {
   afterExternalEdit, appendedFiles, canHoldFiles, currentParkedFiles, heldAfterExternalEdit, heldFiles, ownsHeldFollowUp,
-  reconcileAttachments, stillSaved, type ParkedFiles,
+  reconcileAttachments, retainSavedSubmission, stillSaved, type ParkedFiles,
 } from '../lib/parkedAttachments';
 import { saveDrafts, DRAFTS_STORAGE_KEY, draftStorageKey } from '../lib/drafts';
 import { SESSION_STATE_STORAGE_KEY } from '../lib/sessionState';
@@ -406,4 +406,28 @@ it('refuses expired, replaced, duplicated, oversized or reconstructed held undo 
   }
   const pendingAttachments = [{ ...image(), size: MAX_UNSENT_MEDIA_BYTES }];
   expect(removeHeldForUndo([row, { ...row, sequence: 9, pendingAttachments }], row)).toBeUndefined();
+});
+
+it('retains inaccessible messages in the same budget until an exact saved owner returns', () => {
+  const away = display(b, { board: { ...display(b).board, workspacePath: '/work/other', sessions: [b] } });
+  for (const row of [held, { ...held, heldForReview: undefined }]) {
+    expect(retainSavedSubmission(away, row)).toBe(true);
+    expect(ownsHeldFollowUp(away, row)).toBe(false);
+    expect(retainSavedSubmission(display(a), row)).toBe(true);
+    expect(ownsHeldFollowUp(display(a), row)).toBe(true);
+    for (const patch of [
+      { board: { ...away.board, workspacePath: '../unknown' } },
+      { board: { ...away.board, sessions: [a, b] } },
+      { board: { ...display().board, sessions: [a, a] } },
+      { board: { ...display().board, sessions: [] } },
+      { board: { ...display().board, sessions: [session({ created_at: a.created_at + 1 })] } },
+      { board: { ...display().board, sessions: [session({ parent_id: b.id })] } },
+      { pendingDelete: { hiddenIds: [a.id] } },
+      { sessionUi: { archived: [a.id], hidden: [] } },
+      { sessionUi: { archived: [], hidden: [a.id] } },
+      { phase: 'loading' },
+    ]) expect(retainSavedSubmission({ ...away, ...patch }, row)).toBe(false);
+    expect(retainSavedSubmission(away, { ...row, sessionCreatedAt: undefined })).toBe(false);
+    expect(retainSavedSubmission(away, { ...row, workspacePath: '../unknown' })).toBe(false);
+  }
 });

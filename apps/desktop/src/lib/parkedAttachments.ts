@@ -85,6 +85,22 @@ export function ownsHeldFollowUp(state: Display,
     savedRoot(state, row.activeSessionId) === row.sessionCreatedAt;
 }
 
+// Keep inactive messages in the same bounded window list. Retaining
+// a row never authorizes reading it or restoring it to another workspace.
+export function retainSavedSubmission(
+  state: Display, row: Pick<UnsentMessage, 'activeSessionId' | 'workspacePath' | 'sessionCreatedAt'>,
+) {
+  if (row.workspacePath === state.board.workspacePath) return ownsHeldFollowUp(state, row);
+  const id = row.activeSessionId;
+  const { board } = state;
+  return !!id && normalizeSessionId(id) === id && id !== '00000000-0000-0000-0000-000000000000' &&
+    state.phase === 'ready' && validAccessWorkspace(board.workspacePath) && validAccessWorkspace(row.workspacePath) &&
+    !!row.sessionCreatedAt && Number.isSafeInteger(row.sessionCreatedAt) && row.sessionCreatedAt > 0 &&
+    visible(state.sessionUi, id) && !state.pendingDelete?.hiddenIds.some(key => normalizeSessionId(key) === id) &&
+    board.activeSessionId !== id && board.activeSession?.id !== id &&
+    !board.sessions.some(session => normalizeSessionId(session.id) === id);
+}
+
 /** A hold has its own text, unlike a tray parked during navigation. A
  * later edit in another window must neither overwrite nor discard it. */
 export function visibleForHold(id: string, source = readSessionState()) {

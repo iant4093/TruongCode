@@ -1006,7 +1006,7 @@ import {
 } from './lib/queuedFiles';
 import {
   afterExternalEdit, appendedFiles, canHoldFiles, currentParkedFiles, heldAfterExternalEdit, heldFiles, ownsHeldFollowUp,
-  reconcileAttachments, stillSaved, visibleForHold, withoutQuotes, type ParkedFiles,
+  reconcileAttachments, retainSavedSubmission, stillSaved, visibleForHold, withoutQuotes, type ParkedFiles,
 } from './lib/parkedAttachments';
 import {
   holdQuotes, inheritQuoteOrigin, isHeldQuote, rememberAddedExcerpt, rememberQuoteOrigin,
@@ -1926,7 +1926,8 @@ function emptyKeepStateFor(state: AppState, drafts: DraftMap, queues: QueueStore
     unreadIds: state.sessionUi.unread,
     mutedIds: state.sessionUi.muted,
     draftSessionIds: [...draftSessionIdsFromDrafts(drafts), ...state.parkedAttachments.map(row => row.session),
-      ...state.rejected.flatMap(row => row.heldForReview && row.activeSessionId ? [row.activeSessionId] : [])],
+      ...state.rejected.flatMap(row => row.heldForReview && row.activeSessionId &&
+        ownsHeldFollowUp(state, row) ? [row.activeSessionId] : [])],
   };
 }
 
@@ -3891,15 +3892,9 @@ export function App() {
       previous.board.sessions !== next.board.sessions || previous.sessionUi !== next.sessionUi ||
       previous.board.activeSession !== next.board.activeSession;
     if (next.rejected.length && (reviewOwnersChanged || previous.rejected !== next.rejected)) {
-      const remaining = next.rejected.filter(row => {
-        if (row.heldForReview) return ownsHeldFollowUp(next, row);
-        const id = row.activeSessionId;
-        if (id === null) return ownsRejectedDraft(next, row);
-        if (next.pendingDelete?.hiddenIds.includes(id) || workerParentId(next.board, id) !== null) return false;
-        const session = next.board.activeSession?.id === id ? next.board.activeSession
-          : next.board.sessions.find(item => item.id === id);
-        return !session || (row.workspacePath === next.board.workspacePath && row.sessionCreatedAt === session.created_at);
-      });
+      const remaining = next.rejected.filter(row => row.activeSessionId === null
+        ? !row.heldForReview && ownsRejectedDraft(next, row)
+        : retainSavedSubmission(next, row));
       if (remaining.length !== next.rejected.length) next = { ...next, rejected: remaining };
     }
     // Keep a single brief Undo within the old recovery budget. A new
