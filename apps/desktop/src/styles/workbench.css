@@ -38614,6 +38614,10 @@ body > .chat-window-close {
   padding: 8px;
 }
 
+.confirm-dialog.side-question[data-aside="answer"] {
+  width: min(774px, calc(100% - 28px));
+}
+
 .side-question > header { flex-wrap: wrap; }
 .side-question > header h3 { overflow-wrap: anywhere; }
 .side-question > header .button { padding-inline: 8px; }
@@ -38640,10 +38644,32 @@ body > .chat-window-close {
   .side-question > header .icon-button { margin-left: auto; }
   .side-question > footer .button { padding: 5px 8px; }
 }
+.side-question .aside-navigation,
+.side-question .aside-jumps {
+  flex: none;
+  max-width: 100%;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.side-question .aside-navigation {
+  column-gap: 12px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.side-question .aside-navigation .button {
+  min-height: 26px;
+  min-width: 26px;
+  padding: 3px 7px;
+  font-size: inherit;
+}
 .side-question .aside-prompt { white-space: pre-wrap; }
 .side-question .aside-transcript { margin-top: 12px; }
-.side-question .aside-transcript ol { padding: 0; margin: 0; list-style: none; }
-.side-question .aside-transcript li { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border-subtle); }
+.side-question .aside-transcript > ol { padding: 0; margin: 0; list-style: none; }
+.side-question .aside-transcript > ol > li { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border-subtle); }
 
 :is(.side-question, .goal-dialog) :is(.aside-body, .goal-body) pre {
   white-space: pre-wrap;
@@ -38655,6 +38681,26 @@ body > .chat-window-close {
   border-radius: 8px;
   border: 1px solid var(--border-subtle);
   background: var(--surface-card);
+}
+
+.side-question .side-answer { margin-top: 10px; }
+.side-question .side-answer .button {
+  border-color: var(--border-subtle);
+  min-height: 24px;
+  padding: 3px 8px;
+  font-size: 12px;
+}
+.side-question .side-answer .md-body { margin-top: 10px; }
+.side-question .side-answer .md-body p { color: inherit; }
+.side-question .side-answer [data-side-answer]:focus-visible {
+  outline: 1px solid var(--info-text);
+  outline-offset: 3px;
+}
+.side-question .side-answer .md-body pre,
+.side-question .side-answer > button + pre {
+  font-family: var(--font-mono);
+  font-variant-ligatures: none;
+  white-space: break-spaces;
 }
 
 .side-question .aside-context + .aside-context { margin-block-start: 6px; }

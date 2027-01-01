@@ -234,7 +234,7 @@ import type { HunkChoice, HunkStep } from '../lib/reviewHunks';
 import { ReviewHunks } from './ReviewHunks';
 import { resolveKeymapAction, reviewExpansionShortcut, type EffectiveKeymap } from '../lib/keymap';
 import { shortcutTitle } from '../lib/view';
-import { hasCodeSelection, reviewSelectionAnchor, useReviewLayout } from '../lib/reviewLayoutView';
+import { hasCodeSelection, positionReviewHit, reviewSelectionAnchor, useReviewLayout } from '../lib/reviewLayoutView';
 import { firstFileIndices, type PrepareFileMention } from '../lib/fileMention';
 import { useFileMention } from './FileMention';
 import { getContextMenuRequest, showContextMenu } from './ContextMenu';
@@ -1821,11 +1821,17 @@ export function ReviewPanel({
   const marks = match && match.row.file === selected ? match.marks : undefined;
   const overviewRevision = useMemo(() => Symbol(), [view, review, selected, displayDiff,
     layout.preferred, layout.split, layout.wrapped, marks, visibleThreads, showComments, expandedResolved]);
-  const lastWrap = useRef(layout.wrapped);
+  const lastDisplay = useRef<{ wrapped: boolean; split: boolean; visible?: boolean }>({
+    wrapped: layout.wrapped, split: layout.split,
+  });
   useLayoutEffect(() => {
     const pane = layout.pane.current;
-    const reflow = layout.wrapped !== lastWrap.current;
-    lastWrap.current = layout.wrapped;
+    const previous = lastDisplay.current;
+    const reflow = layout.wrapped !== previous.wrapped || layout.split !== previous.split;
+    const display = {
+      wrapped: layout.wrapped, split: layout.split, resize: layout.resizeHit, visible: reflow ? previous.visible : undefined,
+    };
+    lastDisplay.current = display;
     if (!pane || (open && selectedCollapsed) || (!reflow && (!open || !marks))) return;
     // A display-only change keeps both the live range and comment caret.
     const selection = reflow ? reviewSelectionAnchor(pane, layout.wrapped) : undefined;
@@ -1835,29 +1841,8 @@ export function ReviewPanel({
       ? '[data-review-anchor] [data-review-current]' : '[data-review-current]');
     if (!hit && editor === document.activeElement && pane.contains(editor)) hit = editor;
     if (!hit) return;
-    const short = getComputedStyle(pane).overflowY === 'visible';
-    const frame = short ? pane.closest<HTMLElement>('.review-panel') : pane;
-    if (!frame) return;
-    // Only scroll the Review viewport and the current unified hunk. The
-    // search field keeps focus, including in the short, single-scroller UI.
-    const area = frame.getBoundingClientRect();
-    const scale = area.height / frame.offsetHeight || 1;
-    const header = pane.querySelector<HTMLElement>('.review-diff-head')?.offsetHeight ?? 0;
-    const bar = short ? frame.querySelector<HTMLElement>('.review-find-bar')?.offsetHeight ?? 0 : 0;
-    const top = header + bar;
-    const bounds = selection?.bounds ?? hit.getClientRects()[0] ?? hit.getBoundingClientRect();
-    if (hit.hasAttribute('data-review-current') || bounds.top < area.top + top * scale || bounds.bottom > area.bottom) {
-      frame.scrollTop += (bounds.top - area.top) / scale - top -
-        Math.max(0, frame.clientHeight - top - bounds.height / scale) / 2;
-    }
-    const lines = hit.closest<HTMLElement>('.diff-lines, .diff-hunk-head, .diff-raw');
-    if (lines && lines.scrollWidth > lines.clientWidth) {
-      const viewport = lines.getBoundingClientRect();
-      if (bounds.left < viewport.left || bounds.right > viewport.right) {
-        lines.scrollLeft += (bounds.left - viewport.left - Math.max(8, (viewport.width - bounds.width) / 2)) / scale;
-      }
-    }
-  }, [open, marks, selectedCollapsed, layout.wrapped, layout.pane]);
+    return positionReviewHit(pane, hit, selection?.bounds, open && marks && !selection ? display : undefined);
+  }, [open, marks, selectedCollapsed, layout.wrapped, layout.split, layout.pane, layout.resizeHit]);
   const chooseFile = (path: string) => {
     if (pinnedComment) return;
     find.dismiss();

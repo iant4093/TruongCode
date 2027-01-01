@@ -340,6 +340,95 @@ describe('ReviewPanel diff navigation', () => {
     expect(reviewChanges).toHaveBeenCalledOnce();
   });
 
+  describe('Find during a Review resize', () => {
+    afterEach(() => { vi.unstubAllGlobals(); });
+
+    async function trackedHit() {
+      await renderPanel();
+      const diff = pane();
+      const panel = slot();
+      diff.style.overflowY = 'auto';
+      const lines = diff.querySelector<HTMLElement>('.diff-lines')!;
+      const heading = diff.querySelector<HTMLElement>('.review-diff-head')!;
+      const disconnected = vi.fn();
+      let notify: () => void;
+      vi.stubGlobal('ResizeObserver', class {
+        constructor(private readonly resize: () => void) {}
+        observe(node: HTMLElement) { if (node === heading) notify = this.resize; }
+        disconnect() { disconnected(); }
+      });
+      act(() => action('Find in changes').click());
+      const input = panel.querySelector<HTMLInputElement>('.review-find-bar input')!;
+      type('old', input);
+      const mark = diff.querySelector<HTMLElement>('[data-review-current]')!;
+      let width = 500;
+      let height = 300;
+      for (const node of [panel, diff]) {
+        Object.defineProperties(node, { offsetHeight: { get: () => height }, clientHeight: { get: () => height } });
+        node.getBoundingClientRect = () => new DOMRect(0, 0, width * 1.2, height * 1.2);
+      }
+      Object.defineProperty(heading, 'offsetHeight', { value: 30 });
+      Object.defineProperty(panel.querySelector('.review-find-bar')!, 'offsetHeight', { value: 36 });
+      Object.defineProperties(lines, { clientWidth: { get: () => width }, scrollWidth: { value: 900 } });
+      lines.getBoundingClientRect = () => new DOMRect(0, 36, width * 1.2, 600);
+      mark.getBoundingClientRect = () => new DOMRect((340 - lines.scrollLeft) * 1.2,
+        (230 - (diff.style.overflowY === 'visible' ? panel : diff).scrollTop) * 1.2, 36, 24);
+      const resize = (w: number, h: number) => {
+        width = w;
+        height = h;
+        act(() => notify());
+      };
+      resize(width, height);
+      return { input, diff, panel, lines, mark, resize, disconnected };
+    }
+
+    it('keeps a visible occurrence in view at 120% and respects scrolling away on either axis until Enter', async () => {
+      const { input, diff, panel, lines, resize } = await trackedHit();
+      resize(215, 170);
+      expect(diff.scrollTop).toBeCloseTo(140);
+      expect(lines.scrollLeft).toBeCloseTo(247.5);
+      resize(290, 210);
+      expect(diff.scrollTop).toBeCloseTo(140);
+      expect(lines.scrollLeft).toBeCloseTo(247.5);
+      lines.scrollLeft = 0;
+      lines.dispatchEvent(new Event('scroll'));
+      resize(210, 150);
+      expect(lines.scrollLeft).toBe(0);
+      expect(arrow('Enter', input)).toBe(true);
+      expect(lines.scrollLeft).toBeCloseTo(250);
+      diff.scrollTop = 0;
+      diff.dispatchEvent(new Event('scroll'));
+      resize(205, 140);
+      expect(diff.scrollTop).toBe(0);
+      expect(arrow('Enter', input)).toBe(true);
+      expect(diff.scrollTop).toBeCloseTo(155);
+      expect(document.activeElement).toBe(input);
+      expect([panel.scrollTop, diff.scrollLeft]).toEqual([0, 0]);
+    });
+
+    it('uses both compact sticky headers, respects a selection and retires observers on file change', async () => {
+      const { diff, panel, mark, resize, disconnected } = await trackedHit();
+      next().focus();
+      diff.style.overflowY = 'visible';
+      resize(215, 170);
+      expect(panel.scrollTop).toBeCloseTo(122);
+      expect(diff.scrollTop).toBe(0);
+      expect(document.activeElement).toBe(next());
+      selectDiffLine(mark.closest('.diff-text')!);
+      resize(195, 82);
+      expect(panel.scrollTop).toBeCloseTo(122);
+      expect(document.getSelection()?.toString()).toBe('export const payload = "old";');
+      act(() => next().click());
+      expect(disconnected).toHaveBeenCalled();
+      expect(mark.isConnected).toBe(false);
+      expect(panel.querySelector('.review-find-bar')).toBeNull();
+      panel.scrollTop = 8;
+      resize(182, 75);
+      expect(panel.scrollTop).toBe(8);
+      expect(reviewChanges).toHaveBeenCalledOnce();
+    });
+  });
+
   it('remembers an explicit choice by path across closes and remounts without restoring filters or Find', async () => {
     const owner = { workspacePath: '/project', sessionCreatedAt: 14, fileMemory: new Map() };
     await renderPanel(owner);

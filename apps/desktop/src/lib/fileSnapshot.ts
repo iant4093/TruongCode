@@ -8,6 +8,9 @@ import type { TreePosition } from './fileTree';
  * listing. Never infer this from a saved path or a viewer snapshot. */
 export interface DockTreePosition extends TreePosition {
   readonly beside?: true;
+  /** A complete, unpaged listing without directory support still allows
+   * immediate return and Refresh while the replacement listing loads. */
+  readonly unpaged?: true;
 }
 
 export interface FileSnapshot {

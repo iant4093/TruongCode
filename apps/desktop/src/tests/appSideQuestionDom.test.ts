@@ -659,3 +659,106 @@ it('keeps only native receipts in local save, restore and delete actions while p
   expect(field().value).toBe(parked);
   checkPrivate();
 });
+
+it('reads structured side answers in isolation and returns focus to the unchanged editor', async () => {
+  const source = '## PRIVATE notes\n\n**Ready**\n\n![example](https://invalid.example/hidden)\n';
+  await mount();
+  await type(field(), parked);
+  await type(field(), '/btw ' + question);
+  await key(field(), 'Enter');
+  await click('Review request');
+  await click('Ask once');
+  await act(async () => finish!(source));
+  const answer = () => find('.side-question [data-side-answer]');
+  expect(answer().querySelector('strong')?.textContent).toBe('Ready');
+  expect(answer().querySelector('img,a')).toBeNull();
+  await key(document.activeElement!, 'a', { ctrlKey: true });
+  expect(document.getSelection()?.toString()).toBe(answer().textContent);
+  await click('Show exact text');
+  expect(document.activeElement).toBe(answer());
+  await key(answer(), 'a', { metaKey: true });
+  expect(document.getSelection()?.toString()).toBe(source);
+  expect(calls('prepare_aside')).toHaveLength(1);
+  expect(calls('ask_aside')).toHaveLength(1);
+  await key(answer(), 'Escape');
+  await act(async () => new Promise<void>(resolve => requestAnimationFrame(() => resolve())));
+  expect(document.getSelection()?.isCollapsed).toBe(true);
+  expect(modal()).toBeNull();
+  expect(document.activeElement).toBe(field());
+  expect(field().value).toBe(parked);
+  checkPrivate();
+});
+
+it('removes side-answer jump targets and selection when a live permission takes over', async () => {
+  await mount();
+  await type(field(), parked);
+  await type(field(), '/btw ' + question);
+  await key(field(), 'Enter');
+  await click('Review request');
+  await click('Ask once');
+  await act(async () => finish!('PRIVATE answer'));
+  await click('Follow up');
+  await type(host.querySelector<HTMLTextAreaElement>('#aside-question')!, 'PRIVATE follow-up');
+  await click('Review request');
+  await click('Ask once');
+  await act(async () => finish!('PRIVATE **latest** answer'));
+  expect(host.querySelector('.aside-jumps')).toBeNull();
+  await click('Show previous exchanges (1)');
+  const jump = find('[aria-label="Jump to previous answer 1"]');
+  await act(async () => jump.click());
+  expect(document.activeElement).toBe(find('[aria-label="Previous answer 1"]'));
+  await key(document.activeElement!, 'a', { ctrlKey: true });
+  expect(document.getSelection()?.toString()).toBe('PRIVATE answer');
+  await emit({ type: 'permission_requested', request: {
+    id: 'permission', session_id: SESSION_ID, action: 'read', target: 'Review this request first',
+  } });
+  expect(jump.isConnected).toBe(false);
+  expect(document.getSelection()?.isCollapsed).toBe(true);
+  const focused = document.activeElement;
+  await act(async () => jump.click());
+  expect(document.activeElement).toBe(focused);
+  expect(modal()).toBeNull();
+  expect(calls('ask_aside')).toHaveLength(2);
+  expect(find('[role=alertdialog] .permission-target').textContent).toBe('Review this request first');
+  checkPrivate();
+});
+
+it('isolates the reply menu from the transcript and revokes its selection on permission takeover', async () => {
+  instance = snapshot({ messages: [userMessage(MESSAGE_ID, 'Outside the dialog')] });
+  await mount();
+  await type(field(), parked);
+  await type(field(), '/btw ' + question);
+  await key(field(), 'Enter');
+  await click('Review request');
+  await click('Ask once');
+  await act(async () => finish!('## PRIVATE notes\n\nUse **these** results.'));
+  const reply = find('.side-question [data-side-answer]');
+  const context = async () => {
+    await act(async () => {
+      reply.querySelector('strong')!.dispatchEvent(new MouseEvent('contextmenu', {
+        clientX: 10, clientY: 70, bubbles: true, cancelable: true,
+      }));
+    });
+    return getContextMenuRequest()!;
+  };
+  expect((await context()).anchor).toBe(reply);
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-menu-item="generic-select-all"]')!.click());
+  expect(getContextMenuRequest()).toBeNull();
+  expect(document.activeElement).toBe(reply);
+  expect(document.getSelection()?.toString()).toBe(reply.textContent);
+  const stale = await context();
+  expect(stale.textActions).toBeDefined();
+  await emit({ type: 'permission_requested', request: {
+    id: 'permission', session_id: SESSION_ID, action: 'read', target: 'Review this request first',
+  } });
+  expect(document.getSelection()?.isCollapsed).toBe(true);
+  expect(getContextMenuRequest()).toBeNull();
+  const focused = document.activeElement;
+  expect(stale.textActions!.nativeCopy()).toBeUndefined();
+  await act(async () => stale.sections.flatMap(section => section.items).find(item => item.id === 'generic-select-all')!.onSelect());
+  expect(document.activeElement).toBe(focused);
+  expect(document.getSelection()?.isCollapsed).toBe(true);
+  expect(modal()).toBeNull();
+  expect(find('[role=alertdialog] .permission-target').textContent).toBe('Review this request first');
+  checkPrivate();
+});

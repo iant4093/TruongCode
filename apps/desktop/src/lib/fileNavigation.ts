@@ -11,7 +11,9 @@ import type { HunkChoice } from './reviewHunks';
 import { validTabPath } from './fileTabs';
 import { visibleWorkspacePath } from './visiblePath';
 import { filePaths, matchesFileLabel } from './filePathCopy';
-import { addDirectoryPage, restoreTreeFolders, type DirectoryPages, type TreePosition } from './fileTree';
+import {
+  addDirectoryPage, restoreTreeFolders, verifiedDirectoryBranch, type DirectoryPages, type TreePosition,
+} from './fileTree';
 import { gitTicket } from './fileTreeGit';
 import { filePoint } from './fileLocation';
 
@@ -87,16 +89,21 @@ export function listedTreeTarget(position: TreePosition, workspace: string,
   return paths && restoreTreeFolders(position, paths);
 }
 
-/** Only an absent file in an otherwise coherent, capped listing can be
- * verified by name. A collision or malformed response is never a miss. */
-export function omittedSourceQuery(position: TreePosition, workspace: string, listing: WorkspaceTreeListing) {
+/** A capped listing can omit a file, and even a complete file listing can
+ * omit an empty folder. A collision or malformed response is never a miss. */
+export function omittedTreeQuery(position: TreePosition, workspace: string, listing: WorkspaceTreeListing) {
   const ticket = gitTicket(listing.git_ticket);
-  if (!ticket || listing.truncated !== true || position.jump?.kind !== 'file' ||
+  if (!ticket || !position.jump || typeof listing.truncated !== 'boolean' ||
+      (position.jump.kind === 'file' && !listing.truncated) ||
       (listing.git_scope !== undefined && listing.git_scope !== 'managed')) return null;
   const paths = treePaths(position, workspace, listing);
   const { path } = position;
   if (!paths || !validTabPath(path) || new Set(paths).size !== paths.length ||
       paths.some(p => p === path || p.startsWith(path + '/') || path.startsWith(p + '/'))) return null;
+  if (position.jump.kind === 'directory') {
+    if (replyFolder(path + '/', workspace) !== path || !verifiedDirectoryBranch(path)) return null;
+    return { ticket, directory: { folder: path, focus: null, after: null } };
+  }
   const split = path.lastIndexOf('/');
   const folder = split < 0 ? '' : path.slice(0, split);
   const focus = path.slice(split + 1);
@@ -105,14 +112,22 @@ export function omittedSourceQuery(position: TreePosition, workspace: string, li
 
 /** This receipt is consumed by one exact jump. Never extend the original
  * list of files, whose indices also identify optional Git markers. */
-export function sourceTreePage(position: TreePosition, workspace: string,
-  query: WorkspaceDirectoryQuery, receipt: WorkspaceDirectoryPage | null) {
-  if (position.jump?.kind !== 'file' || query.after !== null || !query.focus ||
-      (query.folder ? query.folder + '/' : '') + query.focus !== position.path) return null;
+export function verifiedTreePage(position: TreePosition, workspace: string,
+  query: WorkspaceDirectoryQuery, receipt: WorkspaceDirectoryPage | null, listing?: WorkspaceTreeListing) {
+  if (!position.jump || query.after !== null) return null;
+  const directory = position.jump.kind === 'directory';
+  if (directory ? query.focus !== null || query.folder !== position.path :
+      !query.focus || (query.folder ? query.folder + '/' : '') + query.focus !== position.path) return null;
   const pages = addDirectoryPage(new Map(), query, receipt, path =>
     validTabPath(path) && visibleWorkspacePath(workspace, path));
-  const folders = pages && restoreTreeFolders(position, [position.path]);
-  return pages && folders ? { pages, folders } : null;
+  if (!pages) return null;
+  // Restore only branches confirmed by this new listing. The exact page
+  // replaces its own subtree, so sampled descendants cannot reappear.
+  const siblings = !directory && listing && position.expanded.length && query.folder
+    ? listing.files.filter(file => !file.path.startsWith(query.folder + '/')).map(file => file.path) : [];
+  const folders = directory ? verifiedDirectoryBranch(position.path) :
+    restoreTreeFolders(position, [...siblings, position.path]);
+  return folders ? { pages, folders } : null;
 }
 
 function positiveLine(value: unknown): number | undefined {

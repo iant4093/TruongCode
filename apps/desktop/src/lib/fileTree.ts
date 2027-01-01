@@ -57,6 +57,25 @@ export function treePosition(path: string, rows: readonly FileTreeRow[], offset:
   return { path, expanded, offset: offset !== null && offset >= 0 && offset < 1 ? offset : null };
 }
 
+function treeBranch(target: string, paths: readonly string[]) {
+  const folders = new Set<string>();
+  let remaining = RETURN_UNITS;
+  for (let i = target.indexOf('/'); i > 0; i = target.indexOf('/', i + 1)) {
+    if (folders.size === RETURN_FOLDERS || i > remaining) return null;
+    const parent = target.slice(0, i);
+    if (paths.includes(parent)) return null;
+    folders.add(parent);
+    remaining -= i;
+  }
+  return { folders, remaining };
+}
+
+/** An exact directory reply can confirm an empty folder, without a child
+ * to infer it from. Apply the same limits as a return to a listed path. */
+export function verifiedDirectoryBranch(path: string): ReadonlySet<string> | null {
+  return path ? treeBranch(path + '/', [])?.folders ?? null : null;
+}
+
 /** The caller supplies only names verified in the new native response. A
  * missing, duplicate or file/directory-ambiguous target restores nothing.
  * Parent folders take priority over optional branches on a very deep tree. */
@@ -68,15 +87,10 @@ export function restoreTreeFolders(position: TreePosition, paths: readonly strin
   if (position.jump && new Set(paths).size !== paths.length) return null;
   if (directory ? paths.includes(path) : paths.filter(p => p === path).length !== 1) return null;
   const target = directory ? prefix : path;
-  const folders = new Set<string>();
-  let remaining = RETURN_UNITS;
-  for (let i = target.indexOf('/'); i > 0; i = target.indexOf('/', i + 1)) {
-    if (folders.size === RETURN_FOLDERS || i > remaining) return null;
-    const parent = target.slice(0, i);
-    if (paths.includes(parent)) return null;
-    folders.add(parent);
-    remaining -= i;
-  }
+  const branch = treeBranch(target, paths);
+  if (!branch) return null;
+  const { folders } = branch;
+  let { remaining } = branch;
   const wanted = new Set(position.expanded.slice(0, RETURN_FOLDERS));
   for (const name of paths) {
     if (!wanted.size || !remaining || folders.size === RETURN_FOLDERS) break;

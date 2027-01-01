@@ -5,11 +5,14 @@ import {
 } from '../contract';
 import { watchVisibility, windowVisible } from '../lib/visibility';
 import { useButtonCopy } from '../lib/copyAction';
+import { selectElementText } from '../lib/fieldEdit';
+import { findScale } from '../lib/findDom';
 import { useDialogKeyboard } from '../lib/dialogKeyboard';
 import {
   asideFailure, questionError, reviewRates, safeAsideAnswer, validAsidePreview, type SideDraft, type SideExchange, type SideQuestion,
 } from '../lib/sideQuestion';
 import { getContextMenuRequest } from './ContextMenu';
+import { SideAnswer } from './SideAnswer';
 import { SideHandoff, type DraftView } from './SideHandoff';
 import { SideLookup, type LookupView } from './SideLookup';
 import { SavedSideQuestions, type SavedView } from './SavedSideQuestions';
@@ -102,7 +105,7 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
   }
 
   function guardPress(event: KeyboardEvent<HTMLButtonElement>) {
-    if (excerpt && (event.key === 'Enter' || event.key === ' ') && (event.repeat || event.nativeEvent.isComposing ||
+    if ((event.key === 'Enter' || event.key === ' ') && (event.repeat || event.nativeEvent.isComposing ||
         event.keyCode === 229 || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey)) event.preventDefault();
   }
 
@@ -194,6 +197,47 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
     return () => observer.disconnect();
   }, [phase, local]);
 
+  // Cmd/Ctrl+A belongs to a single reply, including when its table has
+  // keyboard focus. Leave editable fields, controls and request reviews alone.
+  function readAnswer(event: KeyboardEvent<HTMLDivElement>) {
+    const node = event.currentTarget;
+    const target = event.target;
+    if (!(target instanceof HTMLElement) || target !== document.activeElement ||
+        event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229 ||
+        event.altKey || event.shiftKey || event.getModifierState('AltGraph') || composing.current) return;
+    const region = target === node && phase.kind === 'answer'
+      ? node.querySelector<HTMLElement>('[data-side-answer]')
+      : target.closest<HTMLElement>('[data-side-answer]');
+    if (!region) return;
+    if (event.metaKey !== event.ctrlKey && event.key.toLowerCase() === 'a') {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat && owns() && visible() && !region.closest('[hidden],[inert],[aria-hidden="true"]')) {
+        selectElementText(region, 'text');
+      }
+      return;
+    }
+
+    // WebKit does not consistently scroll a focused, nested reading
+    // region. Tables handle their own horizontal navigation first.
+    if (event.metaKey || event.ctrlKey || !owns() || !visible() ||
+        document.getSelection()?.isCollapsed === false || node.scrollHeight <= node.clientHeight) return;
+    const page = Math.max(1, node.clientHeight - 32);
+    let top = node.scrollTop;
+    switch (event.key) {
+      case 'Home': top = 0; break;
+      case 'End': top = node.scrollHeight; break;
+      case 'ArrowUp': top -= 40; break;
+      case 'ArrowDown': top += 40; break;
+      case 'PageUp': top -= page; break;
+      case 'PageDown': top += page; break;
+      default: return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    node.scrollTop = top;
+  }
+
   function editQuestion(independent: boolean) {
     if (!owns() || pending || composing.current) return;
     revoke();
@@ -223,6 +267,7 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
         include || allowLookups || source.current || history.length)) return;
     setCopy('idle');
     setReady(false);
+    setExpanded(false);
     setAllowLookups(false);
     if (typeof globalThis.crypto?.randomUUID !== 'function') {
       setPhase({ kind: 'failed', message: 'A secure review could not be created.' });
@@ -310,6 +355,51 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
   const hasHistory = history.length > 0;
   const preview = phase.kind === 'review' ? phase.preview : null;
   const clean = phase.kind === 'answer' && phase.saved;
+  const canBrowse = hasHistory && !pending && !preview;
+  const returnLabel = answer ? 'Jump to latest answer' : phase.kind === 'edit' ? 'Back to question' : 'Back to message';
+
+  function browse(event: MouseEvent<HTMLButtonElement>) {
+    return canBrowse && owns() && !composing.current && !active.current && !getContextMenuRequest() &&
+      dialog.current?.contains(event.currentTarget) && pressed(event) && visible();
+  }
+
+  function toggleHistory(event: MouseEvent<HTMLButtonElement>) {
+    const node = body.current;
+    if (!node || !browse(event)) return;
+    const list = node.querySelector('#aside-previous');
+    if (expanded && list && list.getBoundingClientRect().top < node.getBoundingClientRect().bottom) {
+      node.scrollTop = 0;
+    }
+    setExpanded(!expanded);
+  }
+
+  function jump(event: MouseEvent<HTMLButtonElement>, index?: number) {
+    const node = body.current;
+    if (!node || !expanded || !browse(event)) return;
+    const destination = index !== undefined
+      ? node.querySelector<HTMLElement>(`#aside-previous > li:nth-child(${index + 1}) [data-side-answer]`)
+      : answer ? node.querySelector<HTMLElement>(':scope > .side-answer [data-side-answer]') : field.current ?? node;
+    if (!destination || destination.closest('[hidden],[inert],[aria-hidden="true"]')) return;
+
+    // Don't carry a selection from the previous answer into a new one.
+    const selection = document.getSelection();
+    if (selection && node.contains(selection.anchorNode) && node.contains(selection.focusNode)) selection.removeAllRanges();
+    destination.focus({ preventScroll: true });
+    if (document.activeElement !== destination) return;
+    if (destination === node || destination === field.current) {
+      node.scrollTop = 0;
+      return;
+    }
+    // Keep a short question visible above its answer, even at fractional
+    // zoom. A very long question must not push the answer off screen.
+    const bounds = node.getBoundingClientRect();
+    const scale = findScale(node, bounds);
+    const start = destination.getBoundingClientRect().top;
+    const prompt = destination.parentElement?.previousElementSibling;
+    const lead = prompt?.matches('.aside-prompt') ? (start - prompt.getBoundingClientRect().top) / scale : 0;
+    node.scrollTop += (start - bounds.top) / scale - Math.min(lead, node.clientHeight / 3) - 8;
+  }
+
   function showLocal(draft = false) {
     if (!owns() || active.current || local || composing.current || getContextMenuRequest()) return;
     if (!draft && phase.kind === 'edit' && !source.current && !history.length) {
@@ -388,22 +478,45 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
           <h3 id="aside-title">{preview ? 'Review side question' :
             hasHistory && !answer ? 'Follow up' : 'Side question'}</h3>
           {phase.kind === 'edit' && !hasHistory && !excerpt &&
-            <button type="button" className="button" onClick={() => showLocal()}>Saved</button>}
-          {canFollow && !clean && <button type="button" className="button" onClick={() => showLocal()}>
+            <button type="button" tabIndex={0} className="button" onClick={() => showLocal()}>Saved</button>}
+          {canFollow && !clean && <button type="button" tabIndex={0} className="button" onClick={() => showLocal()}>
             {savedKey.current ? 'Review update' : 'Review save'}
           </button>}
-          {answer && <button type="button" className="button" onClick={() => {
+          {answer && <button type="button" tabIndex={0} className="button" onClick={() => {
             if (!owns()) return;
             editQuestion(true);
             setQuestion('');
           }}>New question</button>}
-          <button type="button" className="icon-button" onClick={dismiss} aria-label="Close side question">
+          <button type="button" tabIndex={0} className="icon-button" onClick={dismiss} aria-label="Close side question">
             <X size={16} aria-hidden="true" />
           </button>
         </header>
+        {canBrowse && (
+          <nav className="aside-navigation" aria-label="Side answers">
+            <button type="button" tabIndex={0} className="button" aria-expanded={expanded}
+              aria-controls="aside-previous" onKeyDown={guardPress}
+              onClick={toggleHistory}>
+              {expanded ? 'Hide' : 'Show'} previous exchanges ({history.length})
+            </button>
+            {expanded && (
+              <div className="aside-jumps">
+                Jump to
+                {history.map((_, index) => (
+                  <button type="button" tabIndex={0} key={index} className="button"
+                    aria-label={`Jump to previous answer ${index + 1}`} onKeyDown={guardPress}
+                    onClick={event => jump(event, index)}>{index + 1}</button>
+                ))}
+                <button type="button" tabIndex={0} className="button" aria-label={returnLabel}
+                  onKeyDown={guardPress} onClick={event => jump(event)}>
+                  {answer ? 'Latest' : phase.kind === 'edit' ? 'Question' : 'Message'}
+                </button>
+              </div>
+            )}
+          </nav>
+        )}
         <div className="aside-body" ref={body} tabIndex={phase.kind === 'edit' ? -1 : 0}
           aria-label={answer ? 'Answer' : preview ? 'Request details' : 'Side question details'}
-          role="region" onScroll={() => {
+          role="region" onKeyDown={readAnswer} onScroll={() => {
             if (!preview) return;
             const end = readToEnd();
             if (excerpt || end) setReady(end);
@@ -445,7 +558,7 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
             <>
               <div className="aside-selection-heading">
                 <strong>{excerpt.value.role === 'user' ? 'From your message' : 'From the assistant reply'}</strong>
-                <button type="button" className="button" onClick={() => {
+                <button type="button" tabIndex={0} className="button" onClick={() => {
                   if (!owns() || active.current || composing.current) return;
                   setExcerpt(undefined);
                   setPhase({ kind: 'edit' });
@@ -473,26 +586,22 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
           {phase.kind === 'failed' && <p role="alert" className="aside-error">{phase.message}</p>}
           {answer && (
             <>
-              {canFollow && beginDraft && <button type="button" className="button" onClick={() => showLocal(true)}>
+              {canFollow && beginDraft && <button type="button" tabIndex={0} className="button" onClick={() => showLocal(true)}>
                 Review chat draft
               </button>}
               {clean && <p role="status">Saved on this device with this chat.</p>}
               <p className="aside-prompt">{question}</p>
-              <pre aria-label="Side answer">{answer}</pre>
+              <SideAnswer text={answer} current={owns} primary />
               {copy === 'failed' && <p role="alert" className="aside-error">Couldn’t copy. Select the answer to copy it manually.</p>}
             </>
           )}
-          {hasHistory && !pending && !preview && (
+          {canBrowse && (
             <div className="aside-transcript">
-              <button type="button" className="button" aria-expanded={expanded}
-                aria-controls="aside-previous" onClick={() => setExpanded(!expanded)}>
-                {expanded ? 'Hide' : 'Show'} previous exchanges ({history.length})
-              </button>
               <ol id="aside-previous" hidden={!expanded}>
                 {expanded && history.map((pair, index) => (
                   <li key={index}>
                     <p className="aside-prompt">{pair.question}</p>
-                    <pre>{pair.answer}</pre>
+                    <SideAnswer text={pair.answer} current={owns} label={`Previous answer ${index + 1}`} />
                   </li>
                 ))}
               </ol>
@@ -501,37 +610,38 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
         </div>
         <footer>
           {hasHistory && (phase.kind === 'edit' || phase.kind === 'failed') &&
-            <button type="button" className="button" onClick={() => editQuestion(true)}>Forget previous</button>}
+            <button type="button" tabIndex={0} className="button" onClick={() => editQuestion(true)}>Forget previous</button>}
           {phase.kind === 'edit' ? (
-            <button type="button" className="button button-primary" disabled={!available || !question.trim() || !!error}
-              onClick={review} onKeyDown={guardPress}>Review request</button>
+            <button type="button" tabIndex={0} className="button button-primary" disabled={!available || !question.trim() || !!error}
+              onClick={review} onKeyDown={excerpt ? guardPress : undefined}>Review request</button>
           ) : pending ? (
-            <button type="button" className="button" onClick={dismiss}>{phase.kind === 'asking' ? 'Stop' : 'Cancel'}</button>
+            <button type="button" tabIndex={0} className="button" onClick={dismiss}>{phase.kind === 'asking' ? 'Stop' : 'Cancel'}</button>
           ) : (
             <>
-              <button type="button" className="button" onClick={() => editQuestion(!!answer)}
+              <button type="button" tabIndex={0} className="button" onClick={() => editQuestion(!!answer)}
                 title={answer ? 'Edit as a separate question' : undefined}>Edit</button>
               {preview ? (
-                <button type="button" className="button button-primary" disabled={!ready || !available} onClick={ask}
-                  onKeyDown={guardPress}>
+                <button type="button" tabIndex={0} className="button button-primary" disabled={!ready || !available} onClick={ask}
+                  onKeyDown={excerpt ? guardPress : undefined}>
                   {ready ? 'Ask once' : 'Scroll to review'}
                 </button>
               ) : (
-                <button type="button" className="button" onClick={review} disabled={!available} onKeyDown={guardPress}
+                <button type="button" tabIndex={0} className="button" onClick={review} disabled={!available} onKeyDown={excerpt ? guardPress : undefined}
                   title={answer ? 'Review as a separate question' : 'Review the request again'}>Retry</button>
               )}
-              {answer && <button type="button" className="button" onClick={event => {
-                if (!owns()) return;
-                const receipt = source.current;
-                setCopy('idle');
-                void copyAnswer(event.currentTarget, answer,
-                  () => owns() && receipt === source.current && !getContextMenuRequest(),
-                  ok => setCopy(ok ? 'ok' : 'failed'));
-              }}>
+              {answer && <button type="button" tabIndex={0} className="button" title="Copy the latest answer as original text"
+                onClick={event => {
+                  if (!owns()) return;
+                  const receipt = source.current;
+                  setCopy('idle');
+                  void copyAnswer(event.currentTarget, answer,
+                    () => owns() && receipt === source.current && !getContextMenuRequest(),
+                    ok => setCopy(ok ? 'ok' : 'failed'));
+                }}>
                 {copy === 'ok' ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
                 {copy === 'ok' ? 'Copied' : 'Copy answer'}
               </button>}
-              {canFollow && <button type="button" className="button button-primary" onClick={followUp}>Follow up</button>}
+              {canFollow && <button type="button" tabIndex={0} className="button button-primary" onClick={followUp}>Follow up</button>}
             </>
           )}
         </footer>

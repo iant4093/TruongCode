@@ -2054,14 +2054,17 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
     await resize(1440);
     await activate(layoutButton);
     const field = element('.composer-input');
+    // The menu releases focus during resize, then restores it on the next
+    // frame. Exercise a later owner in that same turn, even when awaiting
+    // React's act() takes longer than a frame on a busy runner.
+    window.addEventListener('resize', () => field.focus(), { once: true });
     await resize(1100);
-    act(() => field.focus());
     await widthFrame();
     expect(document.activeElement).toBe(field);
     await resize(1440);
     await activate(layoutButton);
+    window.addEventListener('resize', () => window.dispatchEvent(new Event('blur')), { once: true });
     await resize(1100);
-    act(() => { window.dispatchEvent(new Event('blur')); });
     await widthFrame();
     expect(document.activeElement).not.toBe(toggle);
     expect(getContextMenuRequest()).toBeNull();

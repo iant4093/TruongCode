@@ -52,8 +52,17 @@ export function useIndexedReviewFind<Owner extends object, File extends { path: 
   // A direct jump already has its packed offset. Resolve by source line
   // only when a layout or context change produces a different index.
   const resultOwner = useMemo(() => Symbol(), [results]);
-  const current = useMemo(() => search?.cursor?.owner === resultOwner ? search.cursor.index
-    : results?.current(search?.location ?? null) ?? 0, [results, search, resultOwner]);
+  // The first result belongs to the search that chose it. A responsive
+  // split can put an addition before a deletion without changing the
+  // query. Snapshot only the location when the search changes, never
+  // the previous index or text. A new query starts at its own first hit.
+  const first = useMemo(() => results && !search?.location
+    ? { owner: resultOwner, location: results.at(0) } : null, [search]);
+  const current = useMemo(() => {
+    if (search?.cursor?.owner === resultOwner) return search.cursor.index;
+    if (first?.owner === resultOwner) return 0;
+    return results?.current(search?.location ?? first?.location ?? null) ?? 0;
+  }, [results, search, resultOwner, first]);
   const jumpOwner = useMemo(() => Symbol(), [results, search]);
   // A repeated step must reveal a lone match again after scrolling or folding.
   const position = useMemo(() => {
@@ -137,8 +146,8 @@ export function useIndexedReviewFind<Owner extends object, File extends { path: 
     available: !!files, trigger, input, open, query, count, current, position, isMac,
     handleKey, step, jump, jumpOwner, close, dismiss, toggle: open ? close : focus, partial: !!index?.partial,
     rememberPosition() {
-      // The initial match has no explicit location until the first step.
-      // Anchor it before a context toggle can add hits earlier in this file.
+      // Pin the currently displayed source line before revealing or
+      // retiring extra context, which can add or remove matches.
       if (search && position && !search.location) {
         setSearch({ ...search, location: { row: position.row, start: position.start } });
       }

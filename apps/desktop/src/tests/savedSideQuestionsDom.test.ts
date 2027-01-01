@@ -331,3 +331,84 @@ it('drops a late list on Back and revokes only a cancelled open when another cop
   expect(panel.querySelector('pre')!.textContent).toBe(pair.answer);
   expect(host.cancel.mock.calls.map(call => call[0])).toEqual([host.open.mock.calls[0][0], host.open.mock.calls[0][0]]);
 });
+
+it('separates visible saved answers, formats each independently and shows original bytes at save review', async () => {
+  const exchanges = [
+    { ...pair, answer: 'PRIVATE **older**\n\n![preview](https://example.invalid/never.png)' },
+    { question: 'PRIVATE second', answer: '## PRIVATE latest\n\n1. One\n2. Two\n' },
+  ];
+  host.list.mockResolvedValueOnce([{ ...row, count: 2 }]);
+  host.open.mockResolvedValueOnce({ ...opened, exchanges });
+  host.prepare.mockResolvedValueOnce(preview(exchanges));
+  await click('Saved');
+  await open();
+  const previous = () => panel.querySelector<HTMLElement>('[aria-label="Previous answer 1"]')!;
+  const latest = () => panel.querySelector<HTMLElement>('[aria-label="Side answer"]')!;
+  expect(previous().querySelector('strong')!.textContent).toBe('older');
+  expect(latest().querySelectorAll('li')).toHaveLength(2);
+  expect(panel.querySelector('img,a,[src]')).toBeNull();
+  previous().focus();
+  previous().dispatchEvent(new KeyboardEvent('keydown', { key: 'a', ctrlKey: true, bubbles: true, cancelable: true }));
+  expect(document.getSelection()?.toString()).toBe(previous().textContent);
+  expect(document.getSelection()?.toString()).not.toContain('latest');
+  await act(async () => panel.querySelector<HTMLButtonElement>('#aside-previous button[aria-controls]')!.click());
+  expect(document.activeElement).toBe(previous());
+  expect(previous().textContent).toBe(exchanges[0].answer);
+  expect(latest().querySelector('h5')!.textContent).toBe('PRIVATE latest');
+  await click('Hide previous exchanges (1)');
+  expect(previous()).toBeNull();
+  expect(document.getSelection()?.isCollapsed).toBe(true);
+  await click('Follow up');
+  await enter(question);
+  await click('Review request');
+  expect(panel.querySelector('pre')?.textContent).toBe(preview(exchanges).body);
+  expect(panel.querySelector('.side-answer')).toBeNull();
+  await click('Ask once');
+  await click('Review update');
+  expect(Array.from(panel.querySelectorAll('.aside-save-pairs pre'), n => n.textContent))
+    .toEqual([...exchanges.map(p => p.answer), answer]);
+  expect(panel.querySelector('.side-answer')).toBeNull();
+  expect(host.keep).not.toHaveBeenCalled();
+  expect(host.ask).toHaveBeenCalledOnce();
+});
+
+it('jumps across six saved replies without opening another receipt, changing view or keeping stale controls', async () => {
+  const exchanges = Array.from({ length: 6 }, (_, i) => ({
+    question: i ? 'PRIVATE question ' + i : pair.question, answer: '## PRIVATE answer ' + i + '\n\n' + 'Long response.\n'.repeat(240),
+  }));
+  host.list.mockResolvedValueOnce([{ ...row, count: 6 }]);
+  host.open.mockResolvedValueOnce({ ...opened, exchanges });
+  await click('Saved');
+  await open();
+  const nav = panel.querySelector('nav[aria-label="Side answers"]')!;
+  expect(nav.querySelectorAll('.aside-jumps button')).toHaveLength(6);
+  expect(nav.textContent).not.toContain('PRIVATE');
+  const frame = panel.querySelector<HTMLElement>('.aside-body')!;
+  Object.defineProperties(frame, { currentCSSZoom: { value: 1.2 }, clientHeight: { value: 300 } });
+  frame.getBoundingClientRect = () => new DOMRect(0, 120, 480, 360);
+  for (const index of [5, 1, 4, 2, 3]) {
+    const region = panel.querySelector<HTMLElement>('[aria-label="Previous answer ' + index + '"]')!;
+    frame.scrollTop = 0;
+    region.getBoundingClientRect = () => new DOMRect(0, 120 + index * 12000, 480, 12000);
+    await click('Jump to previous answer ' + index);
+    expect(document.activeElement).toBe(region);
+    expect(region.textContent).toContain('PRIVATE answer ' + (index - 1));
+    expect(frame.scrollTop).toBe(index * 10000 - 108);
+  }
+  await click('Jump to latest answer');
+  expect(document.activeElement).toBe(panel.querySelector('[aria-label="Side answer"]'));
+  await click('Hide previous exchanges (5)');
+  expect(frame.scrollTop).toBe(0);
+  expect(nav.querySelector('.aside-jumps')).toBeNull();
+  await click('Show previous exchanges (5)');
+  const stale = button('Jump to previous answer 2');
+  await mount({ ...original, generation: 2 });
+  expect(stale.isConnected).toBe(false);
+  await act(async () => stale.click());
+  expect(document.activeElement).toBe(field());
+  expect(panel.querySelector('.aside-navigation')).toBeNull();
+  expect(panel.textContent).not.toContain('PRIVATE');
+  expect(host.open).toHaveBeenCalledOnce();
+  expect(host.cancel).toHaveBeenCalledExactlyOnceWith(host.open.mock.calls[0][0]);
+  for (const fn of [host.ask, host.keep, host.prepare, host.remove]) expect(fn).not.toHaveBeenCalled();
+});

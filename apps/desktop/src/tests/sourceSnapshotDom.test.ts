@@ -1,5 +1,9 @@
 // @vitest-environment jsdom
-import { describe, expect, it } from 'vitest';
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { describe, expect, it, vi } from 'vitest';
+import { SourceSnapshot, type SnapshotFindHandle } from '../components/SourceSnapshot';
+import { effectiveKeymap } from '../lib/keymap';
 import { snapshotLine } from '../lib/fileSnapshot';
 
 function projection() {
@@ -24,6 +28,70 @@ function projection() {
 }
 
 describe('keeping the visible source location', () => {
+  it('keeps Find in the read-only pane but ignores reflow after its owner has left', async () => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    const old = Object.getOwnPropertyDescriptor(Range.prototype, 'getBoundingClientRect');
+    const findRef = { current: null as SnapshotFindHandle | null };
+    const reopen = vi.fn();
+    const showTree = vi.fn();
+    let owner = true;
+    try {
+      act(() => root.render(createElement(SourceSnapshot, {
+        snapshot: { line: 1, file: {
+          path: 'sample.txt', name: 'sample.txt', dir: '', extension: 'txt', language: null,
+          size: 15, mtime_ms: 1, binary: false, truncated: false, content: 'text and needle',
+        } },
+        wrapLines: true, onWrapLinesChange: vi.fn(), keymap: effectiveKeymap({}, false),
+        active: () => owner, findRef, reopen, showTree,
+      })));
+      const pane = container.querySelector<HTMLElement>('.file-viewer-code-wrap')!;
+      let width = 480;
+      const view = () => new DOMRect(90, 50, width, 220);
+      pane.getBoundingClientRect = view;
+      let top = 145;
+      const hit = () => new DOMRect(125, top - pane.scrollTop, 50, 17);
+      Object.defineProperty(Range.prototype, 'getBoundingClientRect', { configurable: true, value: hit });
+      let resize: (() => void) | undefined;
+      vi.stubGlobal('ResizeObserver', class {
+        constructor(private callback: () => void) {}
+        observe(node: Element) { if (node === pane) resize = this.callback; }
+        disconnect() { if (resize === this.callback) resize = undefined; }
+      });
+      const reflow = () => act(async () => {
+        width -= 48;
+        top += 320;
+        resize!();
+        await new Promise<void>(done => requestAnimationFrame(() => done()));
+      });
+      act(() => findRef.current!.focus());
+      const field = container.querySelector<HTMLInputElement>('.file-find-bar input')!;
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, 'needle');
+        field.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      expect(container.querySelector('.find-match.is-current')).not.toBeNull();
+      await reflow();
+      expect(hit().top).toBeGreaterThan(view().top);
+      expect(hit().bottom).toBeLessThan(view().bottom);
+      expect(document.activeElement).toBe(field);
+      const before = pane.scrollTop;
+      owner = false;
+      await reflow();
+      expect(pane.scrollTop).toBe(before);
+      expect(document.activeElement).toBe(field);
+      expect(reopen).not.toHaveBeenCalled();
+      expect(showTree).not.toHaveBeenCalled();
+    } finally {
+      act(() => root.unmount());
+      container.remove();
+      if (old) Object.defineProperty(Range.prototype, 'getBoundingClientRect', old);
+      else Reflect.deleteProperty(Range.prototype, 'getBoundingClientRect');
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('uses logarithmic row measurements and favors a visible selected line over a hidden jump', () => {
     const { panel, rows, count } = projection();
     expect(snapshotLine(panel)).toBe(4206);

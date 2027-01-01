@@ -221,6 +221,22 @@ class SourceRows extends PureComponent<SourceRowsProps, object, SourcePaint | nu
 const MAX_REFERENCE_LINES = 2_000;
 const SOURCE_PAGE_LINES = 20;
 
+// A pinned number stays visible even when a previous Find result left the
+// entire destination line behind the gutter. Keep a useful horizontal
+// position on long lines and only reset on an explicit gutter gesture.
+function revealGutterText(button: HTMLButtonElement) {
+  const code = button.closest<HTMLElement>('.file-viewer-code');
+  const scroll = code?.parentElement;
+  if (!scroll || scroll.scrollLeft <= 0 || code.classList.contains('is-wrapped')) return;
+  const text = button.nextElementSibling;
+  if (!text?.matches('.file-viewer-text')) return;
+  const view = scroll.getBoundingClientRect();
+  const bounds = text.getBoundingClientRect();
+  if (view.width && bounds.width && bounds.right <= view.left + button.getBoundingClientRect().width) {
+    scroll.scrollLeft = 0;
+  }
+}
+
 /** Diagnostic columns are one-based UTF-16 offsets. Expand an offset in a
  * surrogate pair or combining sequence to the full visible grapheme. The
  * find overlay can paint it without splitting syntax tokens or selecting text. */
@@ -382,14 +398,21 @@ function sourceGroups(lines: readonly string[]) {
 
 /** Only the active occurrence moves the file scroller. Keep other highlights
  * passive and bound the work for extremely dense/minified sources. */
-function FileHighlights({ find, tokens, suspended, wrapLines }: {
+function FileHighlights({ find, tokens, suspended, wrapLines, read, canFollow }: {
+  read: symbol;
+  canFollow: () => boolean;
   find: FileFindPosition;
   tokens: ReturnType<typeof tokenizeLines>;
   suspended?: boolean;
   wrapLines: boolean;
 }) {
   const layer = useRef<HTMLDivElement>(null);
-  const last = useRef<{ find: FileFindPosition; wrapLines: boolean } | null>(null);
+  const last = useRef<{
+    find: FileFindPosition; read: symbol; wrapLines: boolean;
+    width: number; height: number; scale: number; visible: boolean;
+  } | null>(null);
+  const allowed = useRef(canFollow);
+  useLayoutEffect(() => { allowed.current = canFollow; });
   const [rects, setRects] = useState<FindOverlayRect[]>([]);
   useLayoutEffect(() => {
     const root = layer.current?.parentElement;
@@ -399,7 +422,7 @@ function FileHighlights({ find, tokens, suspended, wrapLines }: {
     const range = (index: number) => hitRange(root, hits.at(index)!);
     const bounds = (index: number) => range(index)?.getBoundingClientRect();
     const limit = 768;
-    const redraw = () => {
+    const redraw = (paint = true) => {
       const viewport = scroll.getBoundingClientRect();
       const scale = scroll.currentCSSZoom || (scroll.offsetWidth && viewport.width / scroll.offsetWidth) || 1;
       const active = bounds(current);
@@ -407,15 +430,34 @@ function FileHighlights({ find, tokens, suspended, wrapLines }: {
       // Measure its actual width, including compact layouts and CSS zoom.
       const gutter = wrapLines ? 0 : root.querySelector('.file-viewer-ln')?.getBoundingClientRect().width ?? 0;
       const visibleLeft = viewport.left + gutter;
-      if (active && !find.passive && (find !== last.current?.find || wrapLines !== last.current.wrapLines)) {
-        last.current = { find, wrapLines };
+      const prior = last.current;
+      const resized = prior && (prior.width !== viewport.width || prior.height !== viewport.height ||
+        prior.scale !== scale || prior.wrapLines !== wrapLines);
+      // Keep following a visible occurrence through reflow. Scrolling it
+      // away, selecting text or changing the read explicitly breaks that link.
+      const follow = resized && prior.read === read && prior.visible && allowed.current() &&
+        windowVisible() && !root.closest('[hidden], [inert], [aria-hidden="true"]') &&
+        document.getSelection()?.isCollapsed !== false;
+      const needsMove = active && (active.top < viewport.top - 1 || active.bottom > viewport.bottom + 1 ||
+        active.left < visibleLeft - 1 || active.right > viewport.right + 1);
+      const reveal = active && !find.passive && (prior?.find !== find || (follow && needsMove));
+      if (reveal) {
         if (active.top < viewport.top + 6 || active.bottom > viewport.bottom - 6) {
           scroll.scrollTop += (active.top - viewport.top - Math.max(8, (viewport.height - active.height) / 2)) / scale;
         }
-        if (active.left < visibleLeft + 6 || active.right > viewport.right - 6) {
+        if (!wrapLines && (active.left < visibleLeft + 6 || active.right > viewport.right - 6)) {
           scroll.scrollLeft += (active.left - visibleLeft - Math.max(12, (viewport.width - gutter - active.width) / 2)) / scale;
         }
       }
+      const at = reveal ? bounds(current) : active;
+      last.current = {
+        find, read, wrapLines, width: viewport.width, height: viewport.height, scale,
+        visible: !!at && at.width > 0 && at.height > 0 && at.bottom > viewport.top && at.top < viewport.bottom &&
+          at.right > visibleLeft && at.left < viewport.right,
+      };
+      // Sparse unwrapped hits use fixed coordinates. Scrolling only updates
+      // the active hit's visibility, without rebuilding the other rectangles.
+      if (!paint && !resized) return;
       const origin = root.getBoundingClientRect();
       const next: FindOverlayRect[] = [];
       const add = (index: number) => {
@@ -466,19 +508,29 @@ function FileHighlights({ find, tokens, suspended, wrapLines }: {
     };
     redraw();
     let frame = 0;
-    const schedule = () => {
-      if (!frame) frame = requestAnimationFrame(() => { frame = 0; redraw(); });
+    let repaint = false;
+    let live = true;
+    const schedule = (paint: boolean) => {
+      if (!live) return;
+      repaint ||= paint;
+      if (!frame) frame = requestAnimationFrame(() => {
+        frame = 0;
+        redraw(repaint);
+        repaint = false;
+      });
     };
-    if (hits.count > limit || wrapLines) scroll.addEventListener('scroll', schedule);
-    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(schedule);
+    const moved = () => schedule(hits.count > limit || wrapLines);
+    scroll.addEventListener('scroll', moved);
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => schedule(true));
     observer?.observe(scroll);
     observer?.observe(root);
     return () => {
-      scroll.removeEventListener('scroll', schedule);
+      live = false;
+      scroll.removeEventListener('scroll', moved);
       observer?.disconnect();
       cancelAnimationFrame(frame);
     };
-  }, [find, tokens, suspended, wrapLines]);
+  }, [find, tokens, suspended, wrapLines, read]);
   return (
     <div ref={layer} className="file-find-highlights" aria-hidden="true">
       {rects.map(({ index, left, top, width, height }, fragment) => (
@@ -915,6 +967,7 @@ export function FileSource({
       setSelection({ anchor, focus: next, gutterFile: file });
       setCursor(next);
       target.focus({ preventScroll: true });
+      revealGutterText(target);
     }, options);
     window.addEventListener('pointerout', out => { if (!out.relatedTarget) cancel(); }, options);
     window.addEventListener('blur', cancel, { signal: controller.signal });
@@ -973,13 +1026,15 @@ export function FileSource({
     target.focus({ preventScroll: true });
     // A second Home/End can have the same focus after a wheel scroll.
     target.scrollIntoView?.({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+    revealGutterText(target);
   }
 
   // App also renders while the agent streams. Reuse the source rows until
   // a line or selection changes, even if the toolbar callbacks are replaced.
   const rows = useMemo(() => {
-    function select(line: number, extend: boolean) {
+    function select(line: number, extend: boolean, button: HTMLButtonElement) {
       if (!currentRead()) return;
+      revealGutterText(button);
       setSelection({ anchor: extend ? selection?.anchor ?? cursor : line, focus: line, gutterFile: file });
       setCursor(line);
     }
@@ -1005,7 +1060,7 @@ export function FileSource({
               aria-keyshortcuts={cursor === number ? 'Home End PageUp PageDown Shift+ArrowUp Shift+ArrowDown' +
                 (hasComments && number <= complete ? ' C' : '') : undefined}
               tabIndex={cursor === number ? 0 : -1}
-              onClick={(event) => select(number, event.shiftKey)}
+              onClick={(event) => select(number, event.shiftKey, event.currentTarget)}
             >{number}</button>
           ) : (
             <span className="file-viewer-ln" aria-hidden="true">{number}</span>
@@ -1200,7 +1255,8 @@ export function FileSource({
           <SourceRows root={root} file={file} lines={lines} tokens={tokens}
             wrapLines={wrapLines} line={selection?.focus ?? jump} followingHit={!!highlight}
             blocked={!!suspended || editingComment} jump={symbolJump}>{rows}</SourceRows>
-          {highlight && <FileHighlights find={highlight} tokens={tokens} suspended={suspended} wrapLines={wrapLines} />}
+          {highlight && <FileHighlights find={highlight} tokens={tokens} suspended={suspended} wrapLines={wrapLines}
+            read={read} canFollow={() => !selection && !editingComment && !refreshing && currentSource?.() !== false} />}
         </div>
       </div>
       {(context || editingComment) && (

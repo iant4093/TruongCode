@@ -234,6 +234,73 @@ async function openReplyFolder(result: () => Promise<ReturnType<typeof treeListi
   return { code, label };
 }
 
+const folderReceipt = {
+  folder: 'src/views', entries: [{ name: 'panel.ts', directory: false }], next: null, selected: null,
+};
+
+function folderPageFixture(page: () => Promise<unknown>) {
+  const original = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation(async (command: string, args: unknown) => {
+    if (command === 'list_workspace_directory') return page();
+    if (command === 'cancel_workspace_file_search') return;
+    return original(command, args);
+  });
+}
+
+it.each(['omitted', 'empty'])('uses an exact page for an %s reply folder and reads no child', async kind => {
+  const empty = kind === 'empty';
+  folderPageFixture(async () => empty ? { ...folderReceipt, entries: [] } : folderReceipt);
+  const { code } = await openReplyFolder(async () => ({
+    ...treeListing(empty ? [] : ['src/other.rs', 'lib/source.rs'], !empty), git_ticket: snapshotTicket,
+  }));
+  expect(await localKey(code, 'Enter')).toBe(true);
+  await act(async () => { await vi.dynamicImportSettled(); });
+  const folder = container.querySelector(dockCell('src/views'));
+  expect(folder?.getAttribute('aria-expanded')).toBe('true');
+  expect(document.activeElement).toBe(folder);
+  expect(!!container.querySelector(dockCell('src/views/panel.ts'))).toBe(!empty);
+  if (empty) {
+    expect(container.querySelector('[data-files-truncated]')).toBeNull();
+    expect(container.querySelector('.files-notice')?.textContent).toContain('No visible entries in this folder.');
+  }
+  expect(directoryCalls()).toHaveLength(1);
+  expect(directoryCalls()[0]).toMatchObject({
+    expectedWorkspace: '/work/demo', listingTicket: snapshotTicket,
+    directory: { folder: 'src/views', focus: null, after: null },
+  });
+  expect(readCalls().map(([cmd]) => cmd)).toEqual(['list_workspace_tree']);
+  expect(loadFileTabs()).toEqual([]);
+});
+
+it.each(['filter', 'keyboard', 'watcher', 'permission'])('retires a reply folder page on %s before rendering', async reason => {
+  let finish!: (page: typeof folderReceipt) => void;
+  folderPageFixture(() => new Promise(resolve => { finish = resolve; }));
+  const { code } = await openReplyFolder(async () => ({ ...treeListing(['src/other.rs'], true), git_ticket: snapshotTicket }));
+  await act(async () => code.click());
+  await act(async () => { await vi.dynamicImportSettled(); });
+  expect(directoryCalls()).toHaveLength(1);
+  expect(container.querySelector('[data-files-tree]')?.getAttribute('aria-busy')).toBe('true');
+  if (reason === 'filter') {
+    const filter = container.querySelector<HTMLInputElement>('.files-filter input')!;
+    await act(async () => filter.focus());
+    await localInput(filter, 'views');
+  }
+  if (reason === 'keyboard') await localKey(document.activeElement as HTMLElement, 'ArrowDown');
+  if (reason === 'watcher') await changeSource('src/other.rs');
+  if (reason === 'permission') {
+    await act(async () => bridge.agent?.({ payload: { type: 'permission_requested', request: {
+      id: 'visible', action: 'read', target: 'src/other.rs', session_id: SESSION_ID,
+    } } }));
+  }
+  expect(bridge.invoke).toHaveBeenCalledWith('cancel_workspace_file_search', { request: directoryCalls()[0].request });
+  const focused = document.activeElement;
+  await act(async () => finish(folderReceipt));
+  expect(document.activeElement).toBe(focused);
+  expect(container.querySelector(dockCell('src/views'))).toBeNull();
+  expect(container.querySelector(dockCell('src'))?.getAttribute('aria-expanded')).toBe('false');
+  expect(bridge.read).not.toHaveBeenCalled();
+});
+
 it('opens nested reply folders from fresh listings, preserving unrelated branches and never reading a child', async () => {
   const { code, label } = await openReplyFolder(async () => treeListing(['src/views/index.ts', 'lib/名前/ui.ts']));
   expect(await localKey(code, 'Enter', { repeat: true })).toBe(false);
@@ -344,6 +411,126 @@ it('tree return reveals a current modal handoff only after deliberately requesti
   await dockClick('.source-snapshot [aria-label="Show file tree"]');
   expect(container.querySelector(dockCell(snapPath))?.getAttribute('tabindex')).toBe('0');
   expect(bridge.read).toHaveBeenCalledTimes(1);
+});
+
+const backToTree = '.source-snapshot [aria-label="Show file tree"]';
+const refreshTicket = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+
+async function openNativePreview(result: () => Promise<unknown>) {
+  const original = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation(async (cmd: string, args: unknown) => {
+    if (cmd === 'list_workspace_tree') return {
+      ...treeListing([snapPath, 'docs/old.md', 'lib/missing.ts']), git_ticket: snapshotTicket,
+    };
+    if (cmd === 'list_workspace_directory') return result();
+    if (cmd === 'cancel_workspace_file_search') return;
+    return original(cmd, args);
+  });
+  bridge.read.mockImplementation(async (path: string) => ({ ...source(path), copy_ticket: snapshotTicket }));
+  await mount('Source');
+  await dockClick('.dock-trigger[aria-label="Open Files tab"]');
+  for (const path of ['docs', 'lib', 'src']) await activate(dockCell(path));
+  await dockClick(eye(snapPath));
+  const back = container.querySelector<HTMLButtonElement>(backToTree)!;
+  await act(async () => back.focus());
+  expect(directoryCalls()).toEqual([]);
+  return back;
+}
+
+it.each(['viewer', 'tree'])('returns to an omitted %s source only after a fresh page, preserving verified branches', async origin => {
+  const firstPage = () => Promise.resolve({ ...branchPage, selected: 'lines.rs' });
+  if (origin === 'viewer') {
+    folderPageFixture(firstPage);
+    await displaySnapshot();
+  } else await openNativePreview(firstPage);
+  const before = loadFileTabs();
+  returnListing(async () => ({
+    ...treeListing(['docs/new.md', 'lib2/replaced.ts'], true), git_ticket: refreshTicket,
+  }));
+  await dockClick(backToTree);
+  expect(directoryCalls()).toHaveLength(1);
+  expect(directoryCalls()[0]).toMatchObject({
+    listingTicket: refreshTicket, expectedWorkspace: '/work/demo',
+    directory: { folder: 'src', after: null, focus: 'lines.rs' },
+  });
+  expect(container.querySelector(dockCell(snapPath))?.getAttribute('tabindex')).toBe('0');
+  expect(document.activeElement?.id).toBe('dock-tab-files');
+  expect(container.querySelector(dockCell('docs'))?.getAttribute('aria-expanded')).toBe(String(origin === 'tree'));
+  expect(container.querySelector(dockCell('docs/old.md'))).toBeNull();
+  expect(container.querySelector(dockCell('lib'))).toBeNull();
+  expect(container.querySelector(dockCell('lib2'))?.getAttribute('aria-expanded')).toBe('false');
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith(snapPath);
+  expect(loadFileTabs()).toEqual(before);
+  expect(readCalls().filter(([cmd]) => cmd === 'list_workspace_tree')).toHaveLength(origin === 'tree' ? 2 : 1);
+  expect(JSON.stringify(localStorage)).not.toContain(refreshTicket);
+});
+
+it.each(['missing parent', 'removed', 'no ticket', 'wrong folder', 'wrong source', 'listing failure'])(
+  'keeps a docked preview and its focus on a %s return, then verifies again on retry', async reason => {
+    const back = await openNativePreview(async () => {
+      if (reason === 'missing parent') throw new Error('private folder detail');
+      return { ...branchPage, folder: reason === 'wrong folder' ? 'other' : 'src',
+        selected: reason === 'wrong source' ? 'different.rs' : 'lines.rs' };
+    });
+    returnListing(async () => {
+      if (reason === 'listing failure') throw new Error('private folder detail');
+      return { ...treeListing(['docs/new.md'], reason !== 'removed'), git_ticket: reason === 'no ticket' ? '' : refreshTicket };
+    });
+    const before = loadFileTabs();
+    const view = container.querySelector<HTMLElement>('.source-snapshot .file-viewer-code-wrap')!;
+    view.scrollTop = 112;
+    await dockClick(backToTree);
+    expect(container.querySelector('.source-snapshot .file-viewer-code-wrap')).toBe(view);
+    expect(view.scrollTop).toBe(112);
+    expect(container.querySelector('[data-files-tree]')).toBeNull();
+    expect(document.activeElement).toBe(back);
+    expect(container.textContent).not.toContain('private folder detail');
+    expect(directoryCalls()).toHaveLength(['missing parent', 'wrong folder', 'wrong source'].includes(reason) ? 1 : 0);
+    expect(loadFileTabs()).toEqual(before);
+    returnListing(async () => treeListing([snapPath]));
+    await dockClick(backToTree);
+    expect(container.querySelector(dockCell(snapPath))?.getAttribute('tabindex')).toBe('0');
+    expect(bridge.read).toHaveBeenCalledExactlyOnceWith(snapPath);
+  },
+);
+
+it('can deliberately browse after a missing parent without closing the saved tab or retrying the old path', async () => {
+  await openNativePreview(async () => { throw new Error('folder was removed'); });
+  await activate('.dock-file-keep');
+  const saved = loadFileTabs();
+  expect(saved[0]?.paths).toContain(snapPath);
+  returnListing(async () => ({ ...treeListing(['docs/README.md'], true), git_ticket: refreshTicket }));
+  await dockClick(backToTree);
+  const fallback = '[aria-label="Browse files without locating the preview"]';
+  expect(container.querySelector(backToTree)).not.toBeNull();
+  expect(container.querySelector(dockCell('docs'))).toBeNull();
+  await act(async () => container.querySelector<HTMLElement>(fallback)!.focus());
+  await dockClick(fallback);
+  expect(container.querySelector(backToTree)).toBeNull();
+  expect(container.querySelector(dockCell('docs'))?.getAttribute('aria-expanded')).toBe('false');
+  expect(container.querySelector(dockCell('src'))).toBeNull();
+  expect(document.activeElement?.id).toBe('dock-tab-files');
+  expect(directoryCalls()).toHaveLength(1);
+  expect(loadFileTabs()).toEqual(saved);
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith(snapPath);
+});
+
+it.each(['keyboard', 'focus', 'watcher'])('ignores a superseded snapshot return after %s activity', async reason => {
+  let finish!: (page: unknown) => void;
+  const back = await openNativePreview(() => new Promise(resolve => { finish = resolve; }));
+  returnListing(async () => ({ ...treeListing(['README.md'], true), git_ticket: refreshTicket }));
+  await dockClick(backToTree);
+  expect(directoryCalls()).toHaveLength(1);
+  if (reason === 'watcher') await changeSource('docs/changed.md');
+  if (reason === 'keyboard') await localKey(back, 'ArrowDown');
+  if (reason === 'focus') await act(async () => container.querySelector<HTMLTextAreaElement>('.composer-input')!.focus());
+  expect(bridge.invoke).toHaveBeenCalledWith('cancel_workspace_file_search', { request: directoryCalls()[0].request });
+  const focused = document.activeElement;
+  await act(async () => finish({ ...branchPage, selected: 'lines.rs' }));
+  expect(document.activeElement).toBe(focused);
+  expect(container.querySelector(backToTree)).toBe(back);
+  expect(container.querySelector('[data-files-tree]')).toBeNull();
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith(snapPath);
 });
 
 it.each(['truncated', 'renamed', 'mismatch', 'watch', 'hidden', 'refresh', 'permission'] as const)(
@@ -2227,6 +2414,38 @@ it.each(['permission', 'watcher', 'keyboard'])('discards a pending file reveal a
   expect(container.querySelector(dockCell(snapPath))).toBeNull();
   expect(bridge.read).toHaveBeenCalledExactlyOnceWith(snapPath);
 });
+
+it.each(['valid', 'empty', 'foreign', 'hidden', 'denied', 'collision'])(
+  'verifies an omitted folder in a Markdown preview before leaving it on a %s answer', async result => {
+    const ok = result === 'valid' || result === 'empty';
+    folderPageFixture(async () => {
+      if (result === 'denied') throw new Error('host private');
+      if (result === 'hidden') return { ...folderReceipt, entries: [{ name: '.env', directory: false }] };
+      if (result === 'foreign') return { ...folderReceipt, folder: 'src/views2' };
+      return result === 'empty' ? { ...folderReceipt, entries: [] } : folderReceipt;
+    });
+    folderListing(async () => ({
+      ...treeListing([result === 'collision' ? 'src/views' : 'docs/guide.md'], true), git_ticket: snapshotTicket,
+    }));
+    const link = await openCodeGuide('See `../src/views/`');
+    const before = loadFileTabs();
+    await dockClick(codeLink);
+    expect(directoryCalls()).toHaveLength(result === 'collision' ? 0 : 1);
+    expect(bridge.read).toHaveBeenCalledExactlyOnceWith('docs/guide.md');
+    expect(loadFileTabs()).toEqual(before);
+    expect(container.textContent).not.toContain('host private');
+    if (ok) {
+      const folder = container.querySelector(dockCell('src/views'));
+      expect(folder?.getAttribute('aria-expanded')).toBe('true');
+      expect(document.activeElement).toBe(folder);
+      expect(container.querySelector(preview)).toBeNull();
+      expect(readCalls().filter(([cmd]) => cmd === 'list_workspace_tree')).toHaveLength(1);
+    } else {
+      expect(document.activeElement).toBe(link);
+      expect(container.querySelector(codeLink)).toBe(link);
+    }
+  },
+);
 
 it('hands the exact verified preview folder to Files once and keeps the Markdown tab open', async () => {
   folderListing(async () => treeListing(['src/views/panel.ts', 'src/sibling.ts']));

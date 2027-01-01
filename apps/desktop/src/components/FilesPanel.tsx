@@ -29,7 +29,7 @@ import type { FilesReviewTarget, OpenInEditor, WorkspaceDirectoryQuery, Workspac
 import { useWorkspaceDirectory } from '../lib/workspaceFileSearch';
 import { visibleWorkspacePath } from '../lib/visiblePath';
 import { filePathMenu, filePaths, matchesFileLabel } from '../lib/filePathCopy';
-import { listedTreeTarget, type TreeNavigation } from '../lib/fileNavigation';
+import { listedTreeTarget, omittedTreeQuery, verifiedTreePage, type TreeNavigation } from '../lib/fileNavigation';
 import { listWorkspaceTree } from '../contract';
 import { describeError, pluralize } from '../lib/format';
 import { workspaceBasename } from '../lib/view';
@@ -266,6 +266,7 @@ function WorkspaceFiles({
   const shown = useMemo(() => directoryExpansion(pages, expanded), [pages, expanded]);
   const rows = useMemo(() => visibleTreeRows(tree, shown), [tree, shown]);
   const more = nextDirectoryPage(pages, activeTreePath, shown);
+  const openPage = activeTreePath && shown.has(activeTreePath) ? pages.get(activeTreePath) : undefined;
 
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -295,10 +296,12 @@ function WorkspaceFiles({
   } | null>(null);
   const error = answer?.scope === scope ? failure : null;
   const listed = open && !parked && !loading && !filter.trim() && !error && answer?.request === request;
-  const listingTicket = listed && truncated ? answer?.snapshot?.git_ticket : undefined;
+  const browsable = truncated || pages.size > 0;
+  const listingTicket = listed && browsable ? answer?.snapshot?.git_ticket : undefined;
   const pending = listingTicket && job?.owner === copyListing ? job : null;
   const problem = listingTicket && failed?.owner === copyListing ? failed : null;
-  const currentTree = listed && !pending;
+  const locating = listed && returnPosition?.jump?.kind === 'directory' && jumpTick === watchTick;
+  const currentTree = listed && !pending && !locating;
   const mentions = useFileMention(currentTree ? prepareMention : undefined, 'files', workspacePath, rows);
   const disclose = open && !showGit && answer?.request === request && answer.shared && !error;
   const git = open && showGit && answer?.request === request ? answer.git : null;
@@ -321,9 +324,10 @@ function WorkspaceFiles({
     const position: DockTreePosition = {
       ...treePosition(path, rows, offset, folder => validTabPath(folder) && !!filePaths(workspacePath, folder)),
       ...(fromRow && roomy ? { beside: true } : {}),
+      ...(!truncated && !pages.size && !answer.snapshot?.git_ticket ? { unpaged: true } : {}),
     };
     preview(path, position);
-  }, [preview, filter, loading, error, request, answer, rows, workspacePath, roomy]);
+  }, [preview, filter, loading, error, request, answer, rows, workspacePath, roomy, truncated, pages]);
   // Page names are verified separately. Never add them to the Git snapshot.
   const pagePaths = useMemo(() => {
     const result = new Map<string, FileTreeRow['kind']>();
@@ -354,18 +358,19 @@ function WorkspaceFiles({
   // the file or folder. Refresh, filtering or an interruption
   // consumes the hint without retrying it against a later answer.
   const reveal = useRef<TreePosition | null>(null);
+  const canPreview = !!preview;
   useLayoutEffect(() => {
     if (!returnPosition) return;
     const discard = () => onPositionHandled?.(returnPosition);
     const jump = jumpTick !== undefined;
-    if (request !== firstRequest.current || (jump ? !open || jumpTick !== watchTick : !preview) ||
+    if (request !== firstRequest.current || (jump ? !open || jumpTick !== watchTick : !canPreview) ||
         filter || (error && answer?.request === request) || !windowVisible()) {
       discard();
       return;
     }
     if (loading || answer?.request !== request) return;
-    const incoming = jump ? treeNavigation?.incoming.get(returnPosition) : undefined;
-    if (jump) treeNavigation?.incoming.delete(returnPosition);
+    const incoming = treeNavigation?.incoming.get(returnPosition);
+    if (incoming) treeNavigation?.incoming.delete(returnPosition);
     if (jump && (document.activeElement?.id !== 'dock-tab-files' || !document.hasFocus())) {
       discard();
       return;
@@ -375,21 +380,34 @@ function WorkspaceFiles({
         !document.querySelector('[aria-modal="true"],dialog[open]')) {
       const verified = incoming?.listing === answer.snapshot && incoming?.page?.pages === pages
         ? incoming.page.folders : null;
-      const folders = jump ? verified ?? listedTreeTarget(returnPosition, workspacePath, { files, limit }) :
+      const folders = verified ?? (jump ? listedTreeTarget(returnPosition, workspacePath, { files, limit }) :
         restoreTreeFolders(returnPosition, files.filter(file => matchesFileLabel(file) && validTabPath(file.path) &&
-          filePaths(workspacePath, file.path)).map(file => file.path));
-      if (view && folders) {
-        reveal.current = returnPosition;
-        setExpanded(previous => jump ? new Set([...previous, ...folders]) : folders);
-        selectTreePath(returnPosition.path);
-      } else if (jump) {
-        onPositionHandled?.(returnPosition, true);
-        return;
+          filePaths(workspacePath, file.path)).map(file => file.path)));
+      const finish = (branch: ReadonlySet<string> | null) => {
+        if (view && branch) {
+          reveal.current = returnPosition;
+          setExpanded(previous => jump ? new Set([...previous, ...branch]) : branch);
+          selectTreePath(returnPosition.path);
+          discard();
+        } else if (jump) onPositionHandled?.(returnPosition, true);
+        else discard();
+      };
+      // Reply links enter Files before the listing arrives. Check one
+      // missing folder against that listing and yield to newer navigation.
+      if (view && !folders && !incoming && returnPosition.jump?.kind === 'directory' && answer.snapshot) {
+        const query = omittedTreeQuery(returnPosition, workspacePath, answer.snapshot);
+        if (query) return loadDirectory(workspacePath, query.ticket, query.directory, receipt => {
+          if (viewport.current !== view || liveRequest.current !== request || !canRestoreTree(panel.current) ||
+              document.activeElement?.id !== 'dock-tab-files') return discard();
+          const page = verifiedTreePage(returnPosition, workspacePath, query.directory, receipt);
+          if (page) setPages(page.pages);
+          finish(page?.folders ?? null);
+        });
       }
-    }
-    discard();
-  }, [returnPosition, onPositionHandled, request, preview, filter, error, loading, answer, files, limit,
-    workspacePath, selectTreePath, jumpTick, treeNavigation, open, watchTick, pages]);
+      finish(folders);
+    } else discard();
+  }, [returnPosition, onPositionHandled, request, canPreview, filter, error, loading, answer, files, limit,
+    workspacePath, selectTreePath, jumpTick, treeNavigation, open, watchTick, pages, loadDirectory]);
 
   useLayoutEffect(() => {
     const position = reveal.current;
@@ -445,7 +463,7 @@ function WorkspaceFiles({
       const priorTicket = showGit && ticket.current?.owner === scope ? ticket.current : null;
       const token = priorTicket?.value;
       try {
-        const handoff = returnPosition && jumpTick === watchTick && firstRequest.current === request
+        const handoff = returnPosition && (jumpTick === undefined || jumpTick === watchTick) && firstRequest.current === request
           ? treeNavigation?.incoming.get(returnPosition) : undefined;
         // A page from an already-mounted panel belongs to its current ticket.
         // Keep status opt-in intact and never reread Git to reveal that page.
@@ -909,7 +927,7 @@ function WorkspaceFiles({
 
   const refresh = () => setRefreshTick((tick) => tick + 1);
 
-  const folderAction = !listingTicket ? null : pending ? 'cancel'
+  const folderAction = !listingTicket || locating ? null : pending ? 'cancel'
     : problem && problem.purpose !== 'reveal' ? 'retry'
     : more?.next ? 'more' : !pages.has('') ? 'root' : null;
 
@@ -1075,19 +1093,20 @@ function WorkspaceFiles({
               <Loader2 size={16} className="spin" aria-hidden="true" />
               <p className="files-state-title">Loading files…</p>
             </div>
-          ) : tree.length === 0 && !truncated ? (
+          ) : tree.length === 0 && !truncated && !locating ? (
             <div className="files-state files-empty" role="status">
               <Folder size={18} strokeWidth={1.6} aria-hidden="true" />
               <p className="files-state-title">{FILES_EMPTY_LABEL}</p>
             </div>
           ) : (
             <>
-              {truncated && (
-                <div className="files-notice" data-files-truncated="true">
+              {(browsable || locating) && (
+                <div className="files-notice" data-files-truncated={truncated ? 'true' : undefined}>
                   <span role="status">
-                    {pending ? 'Loading folder…' : problem ? 'Folder unavailable. Refresh Files or try again.'
+                    {pending || locating ? 'Loading folder…' : problem ? 'Folder unavailable. Refresh Files or try again.'
                       : !listed ? 'Updating Files…' : !listingTicket ? 'Refresh Files to browse folders.'
                       : !pages.size ? truncatedTreeNotice(files.length)
+                      : openPage && !openPage.entries.length && !openPage.selected ? 'No visible entries in this folder.'
                       : !tree.length ? 'No visible entries.' : more?.next ? 'More items available.'
                       : 'Open a folder to see its contents.'}
                   </span>{' '}

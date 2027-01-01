@@ -5,6 +5,8 @@ import {
 } from './reviewLayout';
 import { clearTranscriptSelection } from './messageQuotesDom';
 import { emitToast } from './toastBus';
+import { windowVisible } from './visibility';
+import { getContextMenuRequest } from '../components/ContextMenu';
 
 const source = '.diff-text, .diff-nonl, .diff-hunk-head, .diff-raw';
 
@@ -36,6 +38,76 @@ export function reviewSelectionAnchor(pane: HTMLElement, wrapped: boolean) {
   caret.collapse(node === range.startContainer && selection.focusOffset === range.startOffset);
   const bounds = caret.getBoundingClientRect?.();
   if (bounds?.height) return { hit, bounds };
+}
+
+// Reveal an explicit destination immediately. For a live Find occurrence,
+// remember whether it was still in view before a resize or layout change.
+// An explicit scroll away must win until the user navigates again.
+export function positionReviewHit(
+  pane: HTMLElement, hit: HTMLElement, selection?: DOMRect,
+  follow?: { visible?: boolean; resize: RefObject<(() => void) | null> },
+) {
+  const panel = pane.closest<HTMLElement>('.review-panel');
+  const heading = pane.querySelector<HTMLElement>('.review-diff-head');
+  const bar = panel?.querySelector<HTMLElement>('.review-find-bar');
+  const lines = hit.closest<HTMLElement>('.diff-lines, .diff-hunk-head, .diff-raw');
+  const read = () => selection ?? hit.getClientRects()[0] ?? hit.getBoundingClientRect();
+  let live = true;
+  let previous: {
+    frame: HTMLElement; width: number; height: number; top: number; scale: number; lineWidth: number;
+  } | undefined;
+  const update = () => {
+    if (!live || !pane.isConnected || !pane.contains(hit)) return;
+    // Compact Review scrolls the entire panel under two sticky headers.
+    // Switching to that layout can also clamp the old scroller before
+    // the resize notification, so compare geometry on scroll as well.
+    const short = getComputedStyle(pane).overflowY === 'visible';
+    const frame = short ? panel : pane;
+    if (!frame) return;
+    const area = frame.getBoundingClientRect();
+    const scale = area.height / frame.offsetHeight || 1;
+    const top = (heading?.offsetHeight ?? 0) + (short ? bar?.offsetHeight ?? 0 : 0);
+    const start = area.top + top * scale;
+    const viewport = lines?.getBoundingClientRect() ?? area;
+    const resized = previous?.frame !== frame || previous.width !== area.width || previous.height !== area.height ||
+      previous.scale !== scale || previous.top !== top || previous.lineWidth !== viewport.width;
+    if (resized) previous = { frame, width: area.width, height: area.height, top, scale, lineWidth: viewport.width };
+    const explicit = follow?.visible === undefined;
+    const reveal = explicit || (resized && follow.visible && windowVisible() && !getContextMenuRequest() &&
+      !pane.closest('[hidden], [inert], [aria-hidden="true"]') && document.getSelection()?.isCollapsed !== false &&
+      !document.querySelector('[aria-modal="true"], dialog[open]'));
+    let bounds = read();
+    if (reveal) {
+      if ((explicit && hit.hasAttribute('data-review-current')) || bounds.top < start || bounds.bottom > area.bottom) {
+        frame.scrollTop += (bounds.top - start) / scale -
+          Math.max(0, frame.clientHeight - top - bounds.height / scale) / 2;
+      }
+      if (lines && lines.scrollWidth > lines.clientWidth && (bounds.left < viewport.left || bounds.right > viewport.right)) {
+        lines.scrollLeft += (bounds.left - viewport.left - Math.max(8, (viewport.width - bounds.width) / 2)) / scale;
+      }
+      if (follow) bounds = read();
+    }
+    if (follow) follow.visible = bounds.width > 0 && bounds.height > 0 && bounds.bottom > start &&
+      bounds.top < area.bottom && bounds.left < viewport.right && bounds.right > viewport.left;
+  };
+  update();
+  if (!follow || !panel) return;
+  // Share the layout observer for the pane. The scrolling parent and the
+  // sticky controls can also resize independently of the pane itself.
+  follow.resize.current = update;
+  const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(update);
+  for (const node of [panel, heading, bar, lines]) if (node) observer?.observe(node);
+  panel.addEventListener('scroll', update);
+  pane.addEventListener('scroll', update);
+  lines?.addEventListener('scroll', update);
+  return () => {
+    live = false;
+    follow.resize.current = null;
+    observer?.disconnect();
+    panel.removeEventListener('scroll', update);
+    pane.removeEventListener('scroll', update);
+    lines?.removeEventListener('scroll', update);
+  };
 }
 
 // Keep a real line near the top of a scrolled diff at its current height.
@@ -92,6 +164,7 @@ export function useReviewLayout(pane: RefObject<HTMLDivElement | null>, active: 
   const [preference, setPreference] = useState(readReviewLayout);
   const [wrap, setWrap] = useState(readReviewWrap);
   const pendingWrap = useRef(false);
+  const resizeHit = useRef<(() => void) | null>(null);
   const [band, setBand] = useState<ReviewWidth>('unknown');
   const split = !unifiedOnly && preference === 'split' && band === 'wide';
   const restore = useRef<ReturnType<typeof rememberWrapLine>>(undefined);
@@ -154,6 +227,7 @@ export function useReviewLayout(pane: RefObject<HTMLDivElement | null>, active: 
     let frame: number | null = null;
     const measure = (width: number) => {
       if (!live) return;
+      resizeHit.current?.();
       if (node.closest('.is-dock-resizing') || hasCodeSelection(node)) {
         deferred = width;
         return;
@@ -205,5 +279,5 @@ export function useReviewLayout(pane: RefObject<HTMLDivElement | null>, active: 
     changeWrap(!wrap);
     if (!saveReviewWrap(!wrap)) emitToast('info', 'Could not remember line wrapping. This view still changed.');
   };
-  return { pane, preferred: preference === 'split', split, toggle, wrapped: split || wrap, toggleWrap };
+  return { pane, resizeHit, preferred: preference === 'split', split, toggle, wrapped: split || wrap, toggleWrap };
 }

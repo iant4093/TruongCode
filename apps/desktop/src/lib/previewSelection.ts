@@ -17,11 +17,18 @@ type GridSelection = { text: string; confirm: boolean };
 // menu to guess which pane to select, or recover text from the raw file.
 export function usePreviewSelection(
   root: RefObject<HTMLElement | null>, owner: object, ready: () => boolean,
-  grid?: {
+  surface?: {
     read: (region: HTMLElement) => GridSelection | undefined;
     copied: (id: number) => void;
+  } | {
+    // A reading panel already handles its own Cmd/Ctrl+A. Its primary
+    // reply also owns native Edit commands when the panel has focus.
+    keyboard: 'panel';
+    focusContainer?: string;
   },
 ) {
+  const grid = surface && 'read' in surface ? surface : undefined;
+  const panel = surface && 'keyboard' in surface ? surface : undefined;
   const latest = useRef(ready);
   const live = useRef<object | null>(null);
   const menu = useRef(0);
@@ -42,7 +49,7 @@ export function usePreviewSelection(
 
   function selectAll(region: HTMLElement) {
     if (grid) region.setAttribute('data-grid-selected', '');
-    if (!selectElementText(region) && grid) region.removeAttribute('data-grid-selected');
+    if (!selectElementText(region, panel ? 'text' : 'contents') && grid) region.removeAttribute('data-grid-selected');
   }
 
   function capture(region: HTMLElement) {
@@ -170,7 +177,10 @@ export function usePreviewSelection(
     // The keyboard cell cursor and the Find match button are siblings
     // of the scrolling viewport. The filter stays a native text field.
     const host = (grid && region.closest<HTMLElement>('.file-preview-table-wrap')) || region;
-    const focused = () => host.contains(doc.activeElement) && !doc.activeElement?.closest(editor);
+    // The parent ref need not be attached when a new reply mounts.
+    const keyboard = (panel?.focusContainer && region.closest<HTMLElement>(panel.focusContainer)) || host;
+    const focused = () => (host.contains(doc.activeElement) || keyboard === doc.activeElement) &&
+      !doc.activeElement?.closest(editor);
     const inside = () => {
       const range = doc.getSelection();
       return range && !range.isCollapsed && region.contains(range.anchorNode) && region.contains(range.focusNode);
@@ -196,6 +206,10 @@ export function usePreviewSelection(
           !event.target.closest(editor + ',button,a[href]')) event.preventDefault();
     };
     const up = () => { pressed = false; };
+    const blur = () => {
+      up();
+      if (panel) clear();
+    };
     const select = () => {
       if (focused() && doc.hasFocus() && available(region)) selectAll(region);
     };
@@ -236,6 +250,7 @@ export function usePreviewSelection(
       const actions = !event.ctrlKey && !event.metaKey && !event.target.closest('a[href],button') &&
         ((event.key === 'ContextMenu' && !event.shiftKey) || (event.key === 'F10' && event.shiftKey));
       // Tables delegate the keyboard menu to the active Find result first.
+      if (selectAll && panel) return;
       if (!selectAll && (!actions || grid)) return;
       event.preventDefault();
       event.stopPropagation();
@@ -244,25 +259,25 @@ export function usePreviewSelection(
       else open(pointFromElement(event.target));
     };
     const stop = watchVisibility(clear);
-    host.addEventListener('keydown', key);
+    keyboard.addEventListener('keydown', key);
     region.addEventListener('mousedown', down);
     doc.addEventListener('mouseup', up, true);
     doc.addEventListener('selectstart', native, true);
     doc.addEventListener('copy', copy, true);
     if (grid) doc.addEventListener('selectionchange', changed);
-    window.addEventListener('blur', up);
+    window.addEventListener('blur', blur);
     return () => {
       live.current = null;
       changes.current?.disconnect();
       changes.current = null;
       stop();
-      host.removeEventListener('keydown', key);
+      keyboard.removeEventListener('keydown', key);
       region.removeEventListener('mousedown', down);
       doc.removeEventListener('mouseup', up, true);
       doc.removeEventListener('selectstart', native, true);
       doc.removeEventListener('copy', copy, true);
       if (grid) doc.removeEventListener('selectionchange', changed);
-      window.removeEventListener('blur', up);
+      window.removeEventListener('blur', blur);
       clear();
     };
   }, [root, owner]);

@@ -209,6 +209,150 @@ describe('Visual source references', () => {
     }
   });
 
+  it.each(['wrapped', 'column', 'manual', 'native', 'gutter', 'stale', 'replaced', 'passive'])(
+    'keeps the right Find location across a viewport change (%s)', async mode => {
+      const source = { ...file, content: 'prefix needle suffix' };
+      const find = { hits: searchFile([source.content], 'needle'), current: 0, passive: mode === 'passive' };
+      const wrapLines = mode !== 'column';
+      let owner = true;
+      let width = 450;
+      let top = 85;
+      let left = 210;
+      const view = () => new DOMRect(30, 28, width, 152);
+      const show = (withFind: boolean, readRevision = 1) => act(() => root.render(createElement(FileSource, {
+        file: source, context, wrapLines, currentSource: () => owner, readRevision, find: withFind ? find : undefined,
+      })));
+      show(false);
+      const frame = container.querySelector<HTMLElement>('.file-viewer-code-wrap')!;
+      frame.getBoundingClientRect = view;
+      line(1).getBoundingClientRect = () => new DOMRect(30, 90, 46, 20);
+      const hit = () => new DOMRect(left - frame.scrollLeft, top - frame.scrollTop, 36, 15);
+      const original = Object.getOwnPropertyDescriptor(Range.prototype, 'getBoundingClientRect');
+      Object.defineProperty(Range.prototype, 'getBoundingClientRect', { configurable: true, value: hit });
+      const listeners = new Set<() => void>();
+      vi.stubGlobal('ResizeObserver', class {
+        constructor(private callback: () => void) {}
+        observe(node: Element) { if (node === frame) listeners.add(this.callback); }
+        disconnect() { listeners.delete(this.callback); }
+      });
+      const resize = () => act(async () => {
+        for (const notify of listeners) notify();
+        await new Promise<void>(done => requestAnimationFrame(() => done()));
+      });
+      try {
+        show(true);
+        expect(listeners.size).toBe(1);
+        const stale = [...listeners][0]!;
+        const button = attach();
+        act(() => line(1).focus());
+        if (mode === 'manual') {
+          frame.scrollTop = 340;
+          await act(async () => {
+            frame.dispatchEvent(new Event('scroll'));
+            await new Promise<void>(done => requestAnimationFrame(() => done()));
+          });
+        } else if (mode === 'native') {
+          const text = document.createTreeWalker(container.querySelector('code')!, NodeFilter.SHOW_TEXT).nextNode()!;
+          const range = document.createRange();
+          range.setStart(text, 1);
+          range.setEnd(text, 4);
+          document.getSelection()!.removeAllRanges();
+          document.getSelection()!.addRange(range);
+        } else if (mode === 'gutter') {
+          act(() => line(1).click());
+        } else if (mode === 'stale') owner = false;
+        const focus = document.activeElement;
+        width = 186;
+        if (mode === 'column') left = 280;
+        else top = 620;
+        if (mode === 'replaced') {
+          show(true, 2);
+          expect(listeners.has(stale)).toBe(false);
+          stale();
+        }
+        await resize();
+        expect(document.activeElement).toBe(focus);
+        if (mode === 'replaced') {
+          expect(button.isConnected).toBe(false);
+          expect(attach().disabled).toBe(true);
+        } else expect(attach()).toBe(button);
+        if (mode === 'wrapped') {
+          expect(hit().top).toBeGreaterThan(view().top);
+          expect(hit().bottom).toBeLessThan(view().bottom);
+          expect(frame.scrollLeft).toBe(0);
+        } else if (mode === 'column') {
+          expect(hit().left).toBeGreaterThan(view().left + 46);
+          expect(hit().right).toBeLessThan(view().right);
+          expect(frame.scrollTop).toBe(0);
+        } else {
+          expect(frame.scrollTop).toBe(mode === 'manual' ? 340 : 0);
+          expect(frame.scrollLeft).toBe(0);
+          if (mode === 'native') expect(document.getSelection()?.toString()).toBe('ref');
+          if (mode === 'gutter') expect(line(1).getAttribute('aria-pressed')).toBe('true');
+        }
+        const offset = [frame.scrollTop, frame.scrollLeft];
+        top += 500;
+        await resize();
+        expect([frame.scrollTop, frame.scrollLeft]).toEqual(offset);
+        expect(add).not.toHaveBeenCalled();
+      } finally {
+        document.getSelection()?.removeAllRanges();
+        if (original) Object.defineProperty(Range.prototype, 'getBoundingClientRect', original);
+        else Reflect.deleteProperty(Range.prototype, 'getBoundingClientRect');
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it.each([38, 46])('reveals short source lines hidden by the %ipx sticky gutter only on deliberate movement', width => {
+    const source = { ...file, content: 'before\n' + 'x'.repeat(3600) + 'needle\nshort\nlast' };
+    render(source);
+    const view = new DOMRect(92, 36, 616, 190);
+    const frame = container.querySelector<HTMLElement>('.file-viewer-code-wrap')!;
+    frame.getBoundingClientRect = () => view;
+    const gutter = width * 1.2;
+    for (const n of [1, 2, 3, 4]) {
+      const button = line(n);
+      button.getBoundingClientRect = () => new DOMRect(view.left, view.top + 20 * n, gutter, 20);
+      button.nextElementSibling!.getBoundingClientRect = () =>
+        new DOMRect(view.left + gutter + 12 - frame.scrollLeft * 1.2, view.top + 20 * n, n === 2 ? 27000 : 54, 20);
+    }
+    const key = (n: number, key: string, init?: KeyboardEventInit) => act(() => {
+      line(n).dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init }));
+    });
+    frame.scrollTop = 42;
+    frame.scrollLeft = 22000;
+    act(() => line(2).focus());
+    expect(frame.scrollLeft).toBe(22000);
+    act(() => line(2).click());
+    expect(frame.scrollLeft).toBe(22000);
+    key(2, 'ArrowDown', { altKey: true });
+    expect(frame.scrollLeft).toBe(22000);
+    key(2, 'ArrowDown', { shiftKey: true });
+    expect(document.activeElement).toBe(line(3));
+    expect(line(2).getAttribute('aria-pressed')).toBe('true');
+    expect(line(3).getAttribute('aria-pressed')).toBe('true');
+    expect(frame.scrollLeft).toBe(0);
+    frame.scrollLeft = 20;
+    key(3, 'End');
+    expect(document.activeElement).toBe(line(4));
+    expect(frame.scrollLeft).toBe(20);
+    frame.scrollLeft = 22000;
+    key(4, 'Home');
+    expect(document.activeElement).toBe(line(1));
+    expect(frame.scrollLeft).toBe(0);
+    frame.scrollLeft = 22000;
+    act(() => line(4).click());
+    expect(frame.scrollLeft).toBe(0);
+    expect(frame.scrollTop).toBe(42);
+    // Empty or unmeasured text has no hidden column to reveal.
+    frame.scrollLeft = 90;
+    line(1).nextElementSibling!.getBoundingClientRect = () => new DOMRect();
+    act(() => line(1).click());
+    expect(frame.scrollLeft).toBe(90);
+    expect(add).not.toHaveBeenCalled();
+  });
+
   it.each([38, 46])('reveals a Find hit behind the %ipx gutter without moving a passive or visible match', width => {
     const source = { ...file, content: 'x'.repeat(100) + 'needle' + 'y'.repeat(100) };
     render(source);

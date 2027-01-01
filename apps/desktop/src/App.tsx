@@ -1091,7 +1091,7 @@ import { isTauri, openExternalUrl } from './lib/tauri';
 import { ownsPromptLink } from './lib/promptLinks';
 import { completePromptLink, oversizedPrompt } from './lib/promptLayout';
 import {
-  listedTreeTarget, omittedSourceQuery, replyFolder, sourceTreePage, type FileNavigation, type TreeNavigation,
+  listedTreeTarget, omittedTreeQuery, replyFolder, verifiedTreePage, type FileNavigation, type TreeNavigation,
 } from './lib/fileNavigation';
 import { useWorkspaceDirectory } from './lib/workspaceFileSearch';
 import { imageBudget } from './lib/markdownImage';
@@ -25506,7 +25506,8 @@ export function App() {
   ]);
   const verifySourceDirectory = useWorkspaceDirectory();
   useLayoutEffect(() => () => pendingViewerJump.current?.abort(), [
-    treeNavigation, state.fileViewerOpen, state.fileViewerFile, state.filesWatchTick, board.mode, board.modelId,
+    treeNavigation, state.fileViewerOpen, state.fileViewerFile, state.sourceSnapshot, state.sourceRead,
+    state.filesWatchTick, board.mode, board.modelId,
     state.accessModes, state.workspaceAccess, state.preferences.autoAcceptPermissions,
     currentPermission(board.permissions), snapshotAllowed(state),
   ]);
@@ -25573,7 +25574,7 @@ export function App() {
     }
   }
 
-  async function showInFiles(path: string, kind: 'file' | 'directory', visible: () => boolean) {
+  function showInFiles(path: string, kind: 'file' | 'directory', visible: () => boolean) {
     const origin = ref.current;
     const workspace = origin.board.workspacePath;
     const file = origin.fileViewerFile;
@@ -25589,14 +25590,35 @@ export function App() {
     }
     const position = { path, expanded: [], offset: null, jump: { kind, tick: origin.filesWatchTick + 1 } };
     const generation = fileViewerRequestRef.current;
+    void verifyTreeTarget(
+      position,
+      () => generation === fileViewerRequestRef.current && currentFileLink() && visible() && !changedSources.current.has(file),
+      () => closeFileViewer(false, undefined, position),
+    );
+  }
+
+  // Keep the current viewer or docked source in place until its exact path
+  // is verified. A return restores the tree's keyboard position and scroll
+  // offset. A viewer jump also transfers focus to the destination row.
+  async function verifyTreeTarget(
+    position: TreePosition, visible: () => boolean, commit: () => void, unavailable?: () => void,
+  ) {
+    const failed = (text: string, kind: ToastKind = 'info') => {
+      if (unavailable) unavailable();
+      else pushToast(kind, text);
+    };
+    const origin = ref.current;
+    const workspace = origin.board.workspacePath;
+    const item = position.jump?.kind === 'directory' ? 'folder' : 'file';
+    const target = position.jump ? position :
+      { ...position, jump: { kind: 'file' as const, tick: origin.filesWatchTick } };
     pendingViewerJump.current?.abort();
     const controller = new AbortController();
     pendingViewerJump.current = controller;
     const cancel = () => controller.abort();
     const options = { signal: controller.signal, capture: true };
-    const current = () => !controller.signal.aborted && generation === fileViewerRequestRef.current &&
-      currentFileLink() && visible() && snapshotAllowed(ref.current) && windowVisible() &&
-      !changedSources.current.has(file) && ref.current.filesWatchTick === origin.filesWatchTick &&
+    const current = () => !controller.signal.aborted && visible() && snapshotAllowed(ref.current) &&
+      windowVisible() && ref.current.filesWatchTick === origin.filesWatchTick && sameFileOwner(ref.current, origin) &&
       ref.current.board.agent === origin.board.agent && !getContextMenuRequest();
     for (const event of ['keydown', 'pointerdown', 'wheel', 'focusin']) document.addEventListener(event, cancel, options);
     window.addEventListener('blur', cancel, options);
@@ -25605,16 +25627,14 @@ export function App() {
     try {
       if (!current()) return;
       const check = treeNavigation.listed;
-      // Keep the document and its scroll position on screen until Files can
-      // actually show the target. Looking it up never reads file contents.
       const listing = check ? check() : await listWorkspaceTree(2000, workspace);
       if (!current() || treeNavigation.listed !== check) return;
-      if (listing && listedTreeTarget(position, workspace, listing)) {
+      if (listing && listedTreeTarget(target, workspace, listing)) {
         if (!check) treeNavigation.incoming.set(position, { listing });
       } else {
-        const query = listing && omittedSourceQuery(position, workspace, listing);
+        const query = listing && omittedTreeQuery(target, workspace, listing);
         if (!listing || !query) {
-          pushToast('info', `That ${item} is not in the current Files listing.`);
+          failed(`That ${item} is not in the current Files listing.`);
           return;
         }
         treeNavigation.cancelLookup = cancel;
@@ -25623,16 +25643,16 @@ export function App() {
           controller.signal.addEventListener('abort', () => { retire(); resolve(null); }, { once: true });
         });
         if (!current() || treeNavigation.listed !== check || (check && check() !== listing)) return;
-        const page = sourceTreePage(position, workspace, query.directory, receipt);
+        const page = verifiedTreePage(target, workspace, query.directory, receipt, listing);
         if (!page) {
-          pushToast('info', 'Could not verify the file in Files. Refresh Files and try again.');
+          failed(`Could not verify the ${item} in Files. Refresh Files and try again.`);
           return;
         }
         treeNavigation.incoming.set(position, { listing, page });
       }
-      closeFileViewer(false, undefined, position);
+      commit();
     } catch {
-      if (current()) pushToast('warning', `Could not check this ${item} in Files.`);
+      if (current()) failed(`Could not check this ${item} in Files.`, 'warning');
     } finally {
       cancel();
       if (treeNavigation.cancelLookup === cancel) delete treeNavigation.cancelLookup;
@@ -25683,6 +25703,13 @@ export function App() {
   function activeSnapshot() {
     return !!state.sourceSnapshot && activeFileDock() && !dockCoversWorkbench(ref.current.workspaceDock);
   }
+  const browseNotice = useRef<number | null>(null);
+  function clearBrowseNotice() {
+    const id = browseNotice.current;
+    browseNotice.current = null;
+    if (id !== null) dismissToast(id);
+  }
+  useLayoutEffect(() => { clearBrowseNotice(); }, [state.sourceSnapshot, treeNavigation]);
   function showSnapshotTarget(line?: number, snapshotSelection?: SnapshotSelection) {
     if (!dockSource(state) || !activeFileDock() || dockCoversWorkbench(ref.current.workspaceDock)) return;
     if (sourceBelowReview(ref.current.workspaceDock) && (line === undefined || reviewCommentBlocksNavigation())) return;
@@ -25693,15 +25720,38 @@ export function App() {
       void loadFileViewer(path, line, undefined, { snapshotSelection });
       return;
     }
-    // A deliberate return, unlike revocation, requests the project tree.
-    update(s => {
-      const path = s.sourceSnapshot?.file.path ?? s.sourceRead?.path;
-      const treePosition = !s.treePosition?.beside && path && filePaths(s.board.workspacePath, path)
-        ? s.treePosition?.path === path ? s.treePosition : { path, expanded: [], offset: null }
+    const path = state.sourceSnapshot?.file.path ?? state.sourceRead?.path;
+    const position: DockTreePosition | undefined =
+      !state.treePosition?.beside && path && filePaths(state.board.workspacePath, path)
+        ? state.treePosition?.path === path ? state.treePosition : { path, expanded: [], offset: null }
         : undefined;
-      return { ...s, sourceSnapshot: undefined, sourceRead: undefined, treePosition, workspaceDock: { ...s.workspaceDock } };
+    const show = (treePosition?: DockTreePosition) => {
+      update(s => ({
+        ...s, sourceSnapshot: undefined, sourceRead: undefined, treePosition, workspaceDock: { ...s.workspaceDock },
+      }));
+      document.getElementById('dock-tab-files')?.focus({ preventScroll: true });
+    };
+    clearBrowseNotice();
+    if (!state.sourceSnapshot || !position || position.unpaged) return show(position);
+    const current = () => activeSnapshot() && ref.current.treePosition === state.treePosition &&
+      !editingSourceComment() && !reviewCommentBlocksNavigation();
+    void verifyTreeTarget(position, current, () => show(position), () => {
+      // A moved file should not trap a user in the preview or force them to
+      // close a saved tab. Browsing starts over, with no stale selection.
+      const id = pushToast('info', 'Could not locate this file in the project.', {
+        action: {
+          label: 'Browse files',
+          ariaLabel: 'Browse files without locating the preview',
+          onClick: () => {
+            if (browseNotice.current !== id || !ref.current.toasts.some(t => t.id === id) ||
+                !current() || !windowVisible() || !document.hasFocus()) return;
+            clearBrowseNotice();
+            show();
+          },
+        },
+      });
+      browseNotice.current = id;
     });
-    document.getElementById('dock-tab-files')?.focus({ preventScroll: true });
   }
 
   useLayoutEffect(() => {
@@ -25722,12 +25772,14 @@ export function App() {
       tab.focus({ preventScroll: true });
       tab.addEventListener('blur', cancel);
       window.addEventListener('blur', cancel);
+      document.addEventListener('keydown', cancel, true);
       document.addEventListener('pointerdown', cancel, true);
       document.addEventListener('wheel', cancel, true);
       const stop = watchVisibility(cancel);
       return () => {
         tab.removeEventListener('blur', cancel);
         window.removeEventListener('blur', cancel);
+        document.removeEventListener('keydown', cancel, true);
         document.removeEventListener('pointerdown', cancel, true);
         document.removeEventListener('wheel', cancel, true);
         stop();

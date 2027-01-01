@@ -18,6 +18,7 @@ import {
   treePosition,
   toggleExpanded,
   truncatedTreeNotice,
+  verifiedDirectoryBranch,
   visibleTreeRows,
   type FileTreeRow,
 } from '../lib/fileTree';
@@ -111,6 +112,17 @@ describe('refreshing visible folder rows', () => {
 
 describe('returning to a freshly listed file tree', () => {
   const path = 'src/components/ui/Icon.tsx';
+
+  it('bounds a directly verified empty directory just like the branch to a listed child', () => {
+    const path = 'src/views/shared';
+    expect(verifiedDirectoryBranch(path)).toEqual(new Set(['src', 'src/views', path]));
+    expect(verifiedDirectoryBranch('')).toBeNull();
+    expect(verifiedDirectoryBranch('a/'.repeat(128) + 'b')).toBeNull();
+    const tooManyUnits = ('folder-name/'.repeat(56) + 'last');
+    expect(verifiedDirectoryBranch(tooManyUnits)).toBeNull();
+    const position = { path: tooManyUnits, expanded: [], offset: null, jump: { kind: 'directory' as const, tick: 1 } };
+    expect(restoreTreeFolders(position, [tooManyUnits + '/child'])).toBeNull();
+  });
 
   it('requires a fresh exact child path for a folder and rejects file collisions and repeated answers', () => {
     const folder = { path: 'src/components', expanded: [], offset: null, jump: { kind: 'directory' as const, tick: 1 } };

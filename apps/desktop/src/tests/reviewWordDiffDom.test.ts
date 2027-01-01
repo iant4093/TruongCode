@@ -529,6 +529,52 @@ describe('Responsive split Review', () => {
     expect(byTestId('review-quote-action').disabled).toBe(true);
   });
 
+  it('keeps the first occurrence in either direction across the split threshold before any Find step', async () => {
+    // Split visits the two hits on the new side of row 2 first. Unified
+    // starts with the deletion on row 3 instead.
+    const diff = WORD_DIFF.replace('-  return value;', '-  return 2;')
+      .replace('+  let count = 2;', '+  let count = 2 + 2;');
+    vi.mocked(reviewChanges).mockResolvedValue(makeReview([reviewFile(COUNTER_PATH, diff)]));
+    localStorage.setItem(REVIEW_LAYOUT_KEY, 'split');
+    await renderPanel();
+    resize(900);
+    act(() => q<HTMLButtonElement>('button[aria-label="Find in changes"]').click());
+    const field = q<HTMLInputElement>('.review-find-bar input');
+    const search = (value: string) => act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, value);
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const expectHit = (rank: number, row: string, occurrence: number) => {
+      expect(q('.review-find-bar [role="status"]').textContent).toBe(rank + ' of 3, src/counter.ts · ' + row);
+      const mark = q('[data-review-current]');
+      expect(mark).toBe(mark.closest('.diff-text')!.querySelectorAll('.review-find-match')[occurrence]);
+      expect(document.activeElement).toBe(field);
+    };
+    search('2');
+    expectHit(1, 'After line 2', 0);
+    resize(679);
+    expectHit(2, 'After line 2', 0);
+    resize(682);
+    expectHit(1, 'After line 2', 0);
+    resize(500);
+    act(() => q<HTMLButtonElement>('.review-find-bar [aria-label="Next match"]').click());
+    expectHit(3, 'After line 2', 1);
+    resize(900);
+    expectHit(2, 'After line 2', 1);
+    resize(500);
+    search('missing');
+    expect(qa('[data-review-current]')).toHaveLength(0);
+    search('2');
+    expectHit(1, 'Before line 3', 0);
+    resize(682);
+    expectHit(3, 'Before line 3', 0);
+    resize(679);
+    expectHit(1, 'Before line 3', 0);
+    act(() => q<HTMLButtonElement>('.review-wrap').click());
+    expectHit(1, 'Before line 3', 0);
+    expect(reviewChanges).toHaveBeenCalledOnce();
+  });
+
   it('tracks a Find occurrence across reflow, with one context result and exact split copy and quote text', async () => {
     await renderPanel();
     resize(900);
