@@ -1381,7 +1381,7 @@ impl Host {
         if fresh_mini {
             state.debug.startup_started = super::terminal::take_startup();
         }
-        state.paused_goal = goal_host::paused(&runtime, &session);
+        state.saved_goal = goal_host::saved(&runtime, &session);
         state.set_active_agent(agent.clone());
         // Reconstruct recents from a bounded sample of primary chats in
         // this workspace. Workers and unknown models must not become targets.
@@ -7825,7 +7825,7 @@ impl Host {
             .begin_saved_session(session, messages, Some(&self.runtime.repository), || {
                 excerpt_host::reference_protection(&self.runtime, &self.secret_store).ok()
             });
-        self.state.paused_goal = goal_host::paused(&self.runtime, session);
+        self.state.saved_goal = goal_host::saved(&self.runtime, session);
         self.state.set_model(&self.runtime.model.id);
         self.state.set_active_agent(active_agent);
         self.refresh_agent_choices();

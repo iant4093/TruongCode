@@ -1231,3 +1231,35 @@ describe('palette search for international names', () => {
     expect(filterPaletteCommands(entries, '@session:00000000-0000-4000-8000-000000000000')).toEqual([]);
   });
 });
+
+describe('chat goal commands', () => {
+  const rows = (args: Partial<PaletteCommandInput>) =>
+    paletteCommands(commandInput(args)).filter(item => item.id.endsWith('-goal'));
+  it('offers actions only for an appropriate primary chat with a saved goal', () => {
+    const goal = { status: 'paused' as const };
+    expect(rows({})).toEqual([]);
+    for (const input of [{ goal: {} }, { goal, hasSession: false }, { goal, worker: true }]) {
+      expect(rows(input).map(item => item.id)).toEqual(['manage-goal']);
+    }
+    expect(rows({ goal }).map(item => item.id)).toEqual(['manage-goal', 'resume-goal', 'clear-goal']);
+    expect(rows({ goal: { status: 'complete' } }).map(item => item.id)).toEqual(['manage-goal', 'clear-goal']);
+    const active = rows({ goal: { status: 'running' }, busy: true });
+    expect(active.map(item => item.id)).toEqual(['manage-goal', 'pause-goal']);
+    expect(active[1]?.disabled).toBe(false);
+  });
+
+  it('routes exact goal queries to the review and respects separate access and owner blocks', () => {
+    for (const action of ['pause', 'resume', 'clear']) {
+      const list = rows({ goal: { status: action === 'pause' ? 'running' : 'paused' } });
+      expect(filterPaletteCommands(list, 'goal')[0]?.id).toBe('manage-goal');
+      for (const query of [action + ' goal', '/goal ' + action, 'goal.' + action, 'goal ' + action]) {
+        expect(filterPaletteCommands(list, query)[0]?.id, query).toBe(action + '-goal');
+      }
+    }
+    const goal = { status: 'paused' as const, changeBlocked: 'Use Ask' };
+    expect(rows({ goal }).map(item => item.disabledReason)).toEqual([undefined, 'Use Ask', 'Use Ask']);
+    expect(rows({ goal, busy: true }).slice(1).every(item => item.disabled)).toBe(true);
+    expect(rows({ goal: { status: 'running', blocked: 'Waiting' } })
+      .every(item => item.disabled && item.disabledReason === 'Waiting')).toBe(true);
+  });
+});

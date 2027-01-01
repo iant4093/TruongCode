@@ -400,3 +400,53 @@ it('drops a late first-chat preview after a palette dismissal and keeps the exis
   expect(calls('approve_goal')).toEqual([]);
   expect(calls('new_session')).toEqual([]);
 });
+
+async function goalActionInPalette(kind: string) {
+  await type(field(), parked);
+  await key(field(), 'k', { ctrlKey: true });
+  const input = host.querySelector<HTMLInputElement>('.palette-search-input')!;
+  await type(input, '/goal ' + kind);
+  const row = host.querySelector<HTMLElement>('.palette-row')!;
+  expect(row.textContent?.toLowerCase()).toContain(kind + ' goal');
+  expect(host.textContent).not.toContain('PRIVATE');
+  return row;
+}
+
+it.each(['resume', 'clear', 'pause'])('opens %s from Commands without submitting or consuming a draft', async (kind) => {
+  saved = progress;
+  if (kind === 'pause') {
+    instance = snapshot({ busy: true, running_session_id: SESSION_ID, running_session_ids: [SESSION_ID] });
+    active = nonce;
+  }
+  await mount();
+  const row = await goalActionInPalette(kind);
+  await act(async () => row.click());
+  const action = modal().querySelector<HTMLButtonElement>('[data-intent=' + kind + ']')!;
+  expect(action).toBeTruthy();
+  expect(document.activeElement).toBe(action);
+  const held = new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true });
+  await act(async () => { action.dispatchEvent(held); });
+  expect(held.defaultPrevented).toBe(true);
+  expect(calls('prepare_goal')).toEqual([]);
+  expect(calls('approve_goal')).toEqual([]);
+  expect(calls('pause_goal')).toEqual([]);
+  expect(calls('read_goal').length).toBeGreaterThan(1);
+  await key(action, 'Escape');
+  expect(modal()).toBeNull();
+  expect(field().value).toBe(parked);
+  checkPrivate();
+});
+
+it('rechecks a completed goal that disappeared while the command palette was open', async () => {
+  saved = { ...progress, complete: true };
+  await mount();
+  const row = await goalActionInPalette('clear');
+  saved = null;
+  await act(async () => row.click());
+  expect(modal().textContent).toContain('No goal is saved');
+  expect(modal().querySelector('[data-intent=clear]')).toBeNull();
+  expect(calls('prepare_goal')).toEqual([]);
+  expect(calls('approve_goal')).toEqual([]);
+  expect(field().value).toBe(parked);
+  checkPrivate();
+});

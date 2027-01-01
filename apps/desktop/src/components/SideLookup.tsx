@@ -7,6 +7,7 @@ import {
   asideFailure, lookupReply, lookupReview, reviewRates, type LookupPlan, type LookupReview, type SideExchange,
 } from '../lib/sideQuestion';
 import { watchVisibility, windowVisible } from '../lib/visibility';
+import { SideLiteral } from './SideLiteral';
 import { getContextMenuRequest } from './ContextMenu';
 
 export interface LookupView {
@@ -190,7 +191,7 @@ export function SideLookup({ view, target, current, onClose, onBack, onAnswer }:
     <>
       <header>
         <h3 id="aside-title">{proposal ? 'Review lookup' : 'Review side question'}</h3>
-        <button type="button" className="icon-button" aria-label="Close side question" onClick={onClose}>
+        <button type="button" tabIndex={0} className="icon-button" aria-label="Close side question" onClick={onClose}>
           <X size={16} aria-hidden="true" />
         </button>
       </header>
@@ -199,14 +200,15 @@ export function SideLookup({ view, target, current, onClose, onBack, onAnswer }:
         {text ? (
           <>
             <p ref={details}>{summary}</p>
-            <pre ref={literal} dir="ltr" aria-label={proposal ? 'Exact lookup and scope' : 'Exact text to send'}>{text}</pre>
+            <SideLiteral ref={literal} primary dir="ltr" label={proposal ? 'Exact lookup and scope' : 'Exact text to send'}
+              text={text} current={() => open() && phase === step.current} />
           </>
         ) : <p role="status">{phase.kind === 'preparing' ? 'Preparing the review…' : phase.kind === 'reading'
           ? 'Running the approved lookup…' : 'Waiting for an answer. Stopping may still incur a provider charge.'}</p>}
       </div>
       <footer>
-        <button type="button" className="button" onClick={() => cancel()}>{text ? 'Edit' : 'Stop'}</button>
-        {text && <button type="button" className="button button-primary" disabled={!ready}
+        <button type="button" tabIndex={0} className="button" onClick={() => cancel()}>{text ? 'Edit' : 'Stop'}</button>
+        {text && <button type="button" tabIndex={0} className="button button-primary" disabled={!ready}
           key={phase.kind === 'review' ? phase.review.review_id : proposal?.approval_id}
           onClick={confirm} onKeyDown={event => {
             if ((event.key === 'Enter' || event.key === ' ') && (event.repeat || event.nativeEvent.isComposing ||

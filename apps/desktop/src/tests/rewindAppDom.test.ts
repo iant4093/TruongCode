@@ -3,7 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../App';
-import type { AgentEvent, SessionRewindPreview, WorkspaceSnapshot } from '../contract';
+import type { AgentEvent, AsideTarget, SessionRewindPreview, WorkspaceSnapshot } from '../contract';
 import { PROMPT_HISTORY_STORAGE_KEY, draftStorageKey, loadDrafts, saveDrafts } from '../lib/drafts';
 import { PREFS_STORAGE_KEY } from '../lib/preferences';
 import { FOLLOWUPS_STORAGE_KEY, loadQueueStore, queueStorageKey, saveQueueStore } from '../lib/followups';
@@ -35,6 +35,7 @@ const queue = (id = SESSION_ID) => ({
 const original = Element.prototype.scrollIntoView;
 const prepare = vi.fn();
 const commit = vi.fn();
+const goalStatus = vi.fn();
 const checkUndo = vi.fn();
 const undo = vi.fn();
 const redo = vi.fn();
@@ -88,6 +89,7 @@ beforeEach(() => {
   ] });
   prepare.mockReset().mockResolvedValue(review());
   commit.mockReset().mockResolvedValue(snapshot());
+  goalStatus.mockReset().mockResolvedValue(null);
   checkUndo.mockReset().mockResolvedValue(review());
   undo.mockReset().mockResolvedValue({ snapshot: snapshot(), redo: inverse() });
   redo.mockReset().mockResolvedValue(board);
@@ -99,6 +101,7 @@ beforeEach(() => {
       case 'get_session_archives': return {};
       case 'bootstrap':
       case 'load_session': return board;
+      case 'read_goal': return goalStatus((args as { target: AsideTarget }).target);
       case 'prepare_session_rewind': return prepare(args);
       case 'rewind_session_to_message': return commit(args);
       case 'discard_session_rewind': return;
@@ -1161,4 +1164,66 @@ it('preserves a pending Redo even with a different saved request and empty draft
   expect(get(keepSwitch)).toBeNull();
   await key('Escape');
   expect(redoRelease).not.toHaveBeenCalled();
+});
+
+const goal = (target: AsideTarget, state: 'paused' | 'complete' | 'absent') => ({
+  session_id: target.chat.session_id, workspace: target.chat.workspace, created_at: target.created_at,
+  active_turn: null,
+  goal: state === 'absent' ? null : {
+    objective: 'Review my code', reason: 'User paused', revision: '12345678-1234-4234-8234-123456789012',
+    rounds: 2, stalls: 0, complete: state === 'complete',
+  },
+});
+
+it.each(['paused', 'complete'] as const)('refreshes a %s goal when rewind removes the initiating turn', async state => {
+  goalStatus.mockImplementationOnce(target => goal(target, state)).mockImplementation(target => goal(target, 'absent'));
+  await mount();
+  expect(get('.goal-indicator')?.textContent).toContain(state === 'paused' ? 'Paused' : 'Complete');
+  await open();
+  expect(goalStatus).toHaveBeenCalledTimes(1);
+  await click(confirm);
+  expect(commit).toHaveBeenCalledOnce();
+  expect(goalStatus).toHaveBeenCalledTimes(2);
+  expect(get('.goal-indicator')).toBeNull();
+});
+
+it('reads the saved status after both Undo and Redo and never starts a goal', async () => {
+  goalStatus.mockImplementationOnce(target => goal(target, 'complete'))
+    .mockImplementationOnce(target => goal(target, 'absent'))
+    .mockImplementation(target => goal(target, 'paused'));
+  await mount();
+  expect(get('.goal-indicator')?.textContent).toContain('Complete');
+  await undoHere();
+  expect(get('.goal-indicator')).toBeNull();
+  await click(redoAction);
+  await click(confirm);
+  expect(get('.goal-indicator')?.textContent).toContain('Paused');
+  expect(goalStatus).toHaveBeenCalledTimes(3);
+  expect(bridge.invoke.mock.calls.filter(([name]) => name.endsWith('_goal') && name !== 'read_goal')).toEqual([]);
+});
+
+it('ignores a late status read from before rewind without changing the newer display', async () => {
+  let release!: () => void;
+  goalStatus.mockImplementationOnce(target => new Promise(resolve => {
+    release = () => resolve(goal(target, 'complete'));
+  })).mockImplementation(target => goal(target, 'paused'));
+  await mount();
+  await open();
+  await click(confirm);
+  expect(get('.goal-indicator')?.textContent).toContain('Paused');
+  await act(async () => release());
+  expect(get('.goal-indicator')?.textContent).toContain('Paused');
+});
+
+it('does not change the goal after declining a rewind or a native refusal', async () => {
+  goalStatus.mockImplementation(target => goal(target, 'paused'));
+  commit.mockReset().mockRejectedValue('Blocked');
+  await mount();
+  await open();
+  await key('Escape');
+  await open();
+  await click(confirm);
+  expect(commit).toHaveBeenCalledOnce();
+  expect(goalStatus).toHaveBeenCalledOnce();
+  expect(get('.goal-indicator')?.textContent).toContain('Paused');
 });

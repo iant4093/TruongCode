@@ -1225,6 +1225,117 @@ mod reviewed_goals {
     }
 
     #[tokio::test]
+    async fn goal_request_prefix_across_tools_and_compaction() {
+        for compact in [false, true] {
+            let probe = ProbeTool::new("check");
+            let prelude = if compact {
+                vec![
+                    Script::ok(vec![
+                        text("before"),
+                        call_start("run", "check"),
+                        call_args("run", "{}"),
+                        usage(7000, 1000),
+                        done(),
+                    ]),
+                    reply("SUMMARY ONLY"),
+                    Script::ok(vec![
+                        call_start("again", "check"),
+                        call_args("again", "{}"),
+                        done(),
+                    ]),
+                ]
+            } else {
+                vec![]
+            };
+            let mut calls = prelude;
+            calls.extend([
+                reply("draft"),
+                reply(CONTINUE),
+                Script::ok(vec![
+                    call_start("one", "check"),
+                    call_args("one", "{}"),
+                    done(),
+                ]),
+                Script::ok(vec![
+                    call_start("two", "check"),
+                    call_args("two", "{}"),
+                    done(),
+                ]),
+                reply("checked"),
+                reply(FINISHED),
+            ]);
+            let mut model = model_with_context(10_000);
+            model.supports_caching = true;
+            let h = harness(
+                Options::new(calls)
+                    .with_model(model)
+                    .with_compaction_threshold(0.80)
+                    .with_tools(vec![probe.tool()]),
+            );
+            let goal = Approval::new(&h);
+            let outcome = h.runner.run_goal_turn(&goal).await.unwrap();
+            assert_eq!(outcome.reason, TurnStopReason::Completed);
+            assert!(goal.latest().complete);
+            assert_eq!(goal.latest().rounds, 2);
+            let requests = h.requests();
+            assert_eq!(requests.len(), if compact { 9 } else { 6 });
+            let workers = if compact {
+                vec![2, 3, 5, 6, 7]
+            } else {
+                vec![0, 2, 3, 4]
+            };
+            let mut prior: &[Message] = &[];
+            for i in workers {
+                let request = &requests[i];
+                let reminders = request
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == Role::User && text_of(m).contains("Continue the same"))
+                    .count();
+                let restore = usize::from(compact);
+                let resumed = usize::from(i >= if compact { 5 } else { 2 });
+                assert_eq!(reminders, restore + resumed);
+                assert!(
+                    request.messages.starts_with(prior),
+                    "compacted={compact}, step={i}"
+                );
+                assert_eq!(
+                    request
+                        .messages
+                        .iter()
+                        .filter(|row| row.role == Role::User && text_of(row).contains(OBJECTIVE))
+                        .count(),
+                    1
+                );
+                assert!(!request.system_prompt.contains(OBJECTIVE));
+                let last = request.messages.last().unwrap();
+                assert!(matches!(request.prompt_cache_breakpoints.last(),
+                    Some(opencode_core::provider::PromptCacheBreakpoint::Message{message_id,..}) if *message_id==last.id));
+                if matches!(last.role, Role::Tool) {
+                    assert!(matches!(
+                        request.messages[request.messages.len() - 2].role,
+                        Role::Assistant
+                    ));
+                }
+                prior = &request.messages;
+            }
+            let rows = h.messages(h.session_id);
+            assert_eq!(
+                rows.iter().filter(|m| m.role == Role::User).count(),
+                1 + usize::from(compact)
+            );
+            assert_eq!(rows.iter().filter(|m|m.role==Role::User && matches!(m.parts.as_slice(),[MessagePart::Text{text}] if text==OBJECTIVE)).count(),1);
+            assert_eq!(
+                rows.iter()
+                    .filter(|m| matches!(m.parts.as_slice(), [MessagePart::Compaction { .. }]))
+                    .count(),
+                usize::from(compact)
+            );
+            assert!(!format!("{rows:?}").contains("Continue the same"));
+            assert!(!format!("{requests:?}").contains("untrusted-suggestion"));
+        }
+    }
+    #[tokio::test]
     async fn goal_continues_in_one_turn_without_transcribing_or_obeying_the_reviewer() {
         let probe = ProbeTool::new("check");
         let h = harness(

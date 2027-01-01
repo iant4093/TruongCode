@@ -9,17 +9,14 @@ use uuid::Uuid;
 use super::{BackgroundShells, Host, NoticeKind, Overlay, SessionRecord, TurnSource};
 use crate::{
     runtime::goal::{ApprovedGoal, GoalReview, GoalStatus},
-    tui::goal::{command, Action, Badge, Menu, Phase, Run, DIRECT, IDLE, STALE},
+    tui::goal::{command, Action, Badge, Menu, Phase, Run, Saved, DIRECT, IDLE, STALE},
 };
 
 type Result<T> = std::result::Result<T, &'static str>;
 
 // Read only on session entry, never from the render loop. Do not keep
 // the saved objective or reason in the footer, even when safe to show.
-pub(super) fn paused(
-    runtime: &crate::runtime::Runtime,
-    owner: &SessionRecord,
-) -> Option<(Uuid, Uuid)> {
+pub(super) fn saved(runtime: &crate::runtime::Runtime, owner: &SessionRecord) -> Option<Saved> {
     if owner.parent_id.is_some() || owner.workspace_path != runtime.workspace_key {
         return None;
     }
@@ -28,8 +25,11 @@ pub(super) fn paused(
         .session_goal(owner)
         .ok()
         .flatten()
-        .filter(|saved| !saved.complete)
-        .map(|saved| (owner.id, saved.revision))
+        .map(|goal| Saved {
+            session: owner.id,
+            revision: goal.revision,
+            complete: goal.complete,
+        })
 }
 
 impl Host {
@@ -164,7 +164,7 @@ impl Host {
                         &self.secret_store,
                         &owner,
                     )?;
-                    self.state.paused_goal = None;
+                    self.state.saved_goal = None;
                     self.state.consume_goal_slash(menu.source);
                     self.state.push_notice(
                         NoticeKind::Info,
@@ -189,10 +189,11 @@ impl Host {
                 .is_none_or(|run| saved.objective == *run.objective)
         });
         if menu.active.is_none() {
-            self.state.paused_goal = status
-                .as_ref()
-                .filter(|saved| !saved.complete)
-                .map(|saved| (owner.id, saved.revision));
+            self.state.saved_goal = status.as_ref().map(|goal| Saved {
+                session: owner.id,
+                revision: goal.revision,
+                complete: goal.complete,
+            });
         }
         if menu.status.is_some() && menu.status != status {
             return Err(STALE);
@@ -202,9 +203,8 @@ impl Host {
             Action::Open if menu.status.is_none() && menu.active.is_none() => Phase::Edit,
             Action::Open => Phase::Status,
             // A stale footer must never open an editor or another goal.
-            Action::Inspect(Badge::Paused(revision))
-                if menu.active.is_none()
-                    && self.state.paused_goal == Some((owner.id, revision)) =>
+            Action::Inspect(Badge::Saved(saved))
+                if menu.active.is_none() && self.state.saved_goal == Some(saved) =>
             {
                 Phase::Status
             }
@@ -292,10 +292,11 @@ impl Host {
                 .ok()
                 .flatten()
         });
-        self.state.paused_goal = status
-            .as_ref()
-            .filter(|saved| !saved.complete)
-            .map(|saved| (self.session_id, saved.revision));
+        self.state.saved_goal = status.as_ref().map(|goal| Saved {
+            session: self.session_id,
+            revision: goal.revision,
+            complete: goal.complete,
+        });
         if run.committed.get().is_none() {
             return;
         }

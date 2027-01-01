@@ -5,6 +5,8 @@ import {
   type AsideKey, type AsideSummary, type AsideTarget, type AsideThread, type SavedAside,
 } from '../contract';
 import { savedRevision, validAsideList, validSavedAside, type SideExchange } from '../lib/sideQuestion';
+import { SideLiteral } from './SideLiteral';
+import { SidePrompt } from './SidePrompt';
 import { getContextMenuRequest } from './ContextMenu';
 
 type Receipt = Extract<AsideThread, { kind: 'follow' }>;
@@ -205,7 +207,7 @@ export function SavedSideQuestions({ view, target, current, back, onBack, onClos
     <>
       <header>
         <h3 id="aside-title">{title}</h3>
-        <button type="button" className="icon-button" disabled={writing} onClick={onClose} aria-label="Close side question">
+        <button type="button" tabIndex={0} className="icon-button" disabled={writing} onClick={onClose} aria-label="Close side question">
           <X size={16} aria-hidden="true" />
         </button>
       </header>
@@ -223,8 +225,10 @@ export function SavedSideQuestions({ view, target, current, back, onBack, onClos
               {save.pairs.map((pair, i) => (
                 <li key={i}>
                   <strong>Question {i + 1}</strong>
-                  <p className="aside-prompt">{pair.question}</p>
-                  <pre aria-label={'Answer ' + (i + 1)}>{pair.answer}</pre>
+                  <SidePrompt text={pair.question} review label={'Question ' + (i + 1)}
+                    current={() => owns() && !work.current} />
+                  <SideLiteral primary={i === 0} label={'Answer ' + (i + 1)} text={pair.answer}
+                    current={() => owns() && !work.current} />
                 </li>
               ))}
             </ol>
@@ -234,7 +238,8 @@ export function SavedSideQuestions({ view, target, current, back, onBack, onClos
             <p>{review.action === 'delete'
               ? 'Permanently remove this local side conversation from this chat? This cannot be undone.'
               : 'Opening this conversation will discard the current side question draft.'}</p>
-            <p className="aside-prompt">{review.row.first_question ?? 'Question hidden'}</p>
+            {review.row.first_question === null ? <p>Question hidden</p> :
+              <SidePrompt review text={review.row.first_question} current={() => owns() && !work.current} />}
             <p>Saved question {rows.indexOf(review.row) + 1} · {details(review.row)}</p>
           </>
         ) : rows.length ? (
@@ -250,12 +255,12 @@ export function SavedSideQuestions({ view, target, current, back, onBack, onClos
                   event.stopPropagation();
                   if (!event.repeat && event.target === document.activeElement) choose('delete', row);
                 }}>
-                  <button type="button" className="button aside-saved-open" disabled={!row.count}
+                  <button type="button" tabIndex={0} className="button aside-saved-open" disabled={!row.count}
                     data-saved-row={row.count ? '' : undefined} onClick={() => choose('open', row)}>
-                    <span>{row.first_question ?? 'Question hidden'}</span>
+                    <span dir="auto">{row.first_question ?? 'Question hidden'}</span>
                     <small>{i + 1} · {details(row)}</small>
                   </button>
-                  <button type="button" className="icon-button" data-saved-row={!row.count ? '' : undefined}
+                  <button type="button" tabIndex={0} className="icon-button" data-saved-row={!row.count ? '' : undefined}
                     aria-label={'Delete saved question ' + (i + 1)} aria-keyshortcuts="Control+D"
                     title="Review deletion (Ctrl+D)" onClick={() => choose('delete', row)}>
                     <Trash2 size={15} aria-hidden="true" />
@@ -267,16 +272,16 @@ export function SavedSideQuestions({ view, target, current, back, onBack, onClos
         ) : !message && <p>No saved questions for this chat.</p>}
       </div>
       <footer>
-        {!busy && !review && !save && <button type="button" className="button" onClick={list}>Refresh</button>}
-        <button type="button" className="button" disabled={writing} onClick={leave}>
+        {!busy && !review && !save && <button type="button" tabIndex={0} className="button" onClick={list}>Refresh</button>}
+        <button type="button" tabIndex={0} className="button" disabled={writing} onClick={leave}>
           {review || save || busy === 'opening' ? 'Cancel' : 'Back'}
         </button>
-        {save && !busy && <button type="button" className="button button-primary" disabled={!ready} onClick={keep}>
+        {save && !busy && <button type="button" tabIndex={0} className="button button-primary" disabled={!ready} onClick={keep}>
           {!ready ? 'Scroll to review' : save.previous ? 'Replace saved copy' : 'Save locally'}
         </button>}
         {review && !busy && (review.action === 'delete' ?
-          <button type="button" className="button button-danger" onClick={() => remove(review.row)}>Delete copy</button> :
-          <button type="button" className="button button-primary" onClick={() => open(review.row)}>Discard and open</button>)}
+          <button type="button" tabIndex={0} className="button button-danger" onClick={() => remove(review.row)}>Delete copy</button> :
+          <button type="button" tabIndex={0} className="button button-primary" onClick={() => open(review.row)}>Discard and open</button>)}
       </footer>
     </>
   );

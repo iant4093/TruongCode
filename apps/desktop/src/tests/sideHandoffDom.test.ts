@@ -2,6 +2,7 @@
 import { act, createElement, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { getContextMenuRequest, hideContextMenu } from '../components/ContextMenu';
 import { SideQuestionDialog } from '../components/SideQuestionDialog';
 import { DRAFTS_STORAGE_KEY } from '../lib/drafts';
 import { asideTarget, type SideQuestion } from '../lib/sideQuestion';
@@ -52,6 +53,8 @@ beforeEach(async () => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  hideContextMenu();
+  document.getSelection()?.removeAllRanges();
   vi.unstubAllGlobals();
   expect(native.askAside).toHaveBeenCalledTimes(1);
 });
@@ -126,3 +129,30 @@ it.each(['owner', 'body', 'hidden', 'focus', 'storage', 'hide', 'back', 'error']
     if (change !== 'owner' && change !== 'back') expect(host.querySelector('[role=alert]')).not.toBeNull();
   },
 );
+
+it('keeps draft text focusable without authorizing insertion and retires the open menu on window blur', async () => {
+  await click('Review chat draft');
+  const literal = host.querySelector<HTMLPreElement>('[aria-label="Exact chat draft"]')!;
+  expect(literal.tabIndex).toBe(0);
+  expect(literal.childNodes).toHaveLength(1);
+  expect(literal.firstChild).toBeInstanceOf(Text);
+  expect(literal.textContent).toBe(text);
+  expect(literal.getAttribute('dir')).toBe('ltr');
+  for (const control of host.querySelectorAll('button')) expect(control.getAttribute('tabindex')).toBe('0');
+  literal.focus();
+  document.getSelection()!.selectAllChildren(literal);
+  literal.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  const prior = getContextMenuRequest()!;
+  expect(prior.anchor).toBe(literal);
+  expect(prior.textActions!.selectAll).toBe('generic-select-all');
+  await act(async () => window.dispatchEvent(new Event('blur')));
+  expect(getContextMenuRequest()).toBeNull();
+  expect(document.getSelection()?.isCollapsed).toBe(true);
+  expect(prior.textActions!.nativeCopy()).toBeUndefined();
+  expect(literal.isConnected).toBe(false);
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('no longer current');
+  expect(native.asideHandoff).toHaveBeenCalledOnce();
+  expect(insert).not.toHaveBeenCalled();
+  await escape();
+  expect(host.querySelector('[data-aside=answer]')).toBeTruthy();
+});

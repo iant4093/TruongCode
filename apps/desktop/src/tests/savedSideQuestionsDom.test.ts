@@ -2,6 +2,7 @@
 import { act, createElement, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { getContextMenuRequest, hideContextMenu } from '../components/ContextMenu';
 import { SideQuestionDialog } from '../components/SideQuestionDialog';
 import type { AsideKey, AsideSummary, SavedAside } from '../contract';
 import { asideTarget, type SideQuestion } from '../lib/sideQuestion';
@@ -91,6 +92,8 @@ afterEach(() => {
     expect(JSON.stringify(fn.mock.calls)).not.toContain('PRIVATE');
   }
   panel.remove();
+  hideContextMenu();
+  document.getSelection()?.removeAllRanges();
   vi.unstubAllGlobals();
 });
 
@@ -411,4 +414,81 @@ it('jumps across six saved replies without opening another receipt, changing vie
   expect(host.open).toHaveBeenCalledOnce();
   expect(host.cancel).toHaveBeenCalledExactlyOnceWith(host.open.mock.calls[0][0]);
   for (const fn of [host.ask, host.keep, host.prepare, host.remove]) expect(fn).not.toHaveBeenCalled();
+});
+
+it('keeps save review selection on just one literal answer and discards menu intent on cancel', async () => {
+  host.ask.mockResolvedValueOnce('PRIVATE **exact**\n\n' + answer + '  ');
+  await click('Saved');
+  await open();
+  await click('Follow up');
+  await enter(question);
+  await click('Review request');
+  await click('Ask once');
+  await click('Review update');
+  const [first, second] = panel.querySelectorAll<HTMLPreElement>('.aside-save-pairs pre');
+  expect(first.tabIndex).toBe(0);
+  expect(second.tabIndex).toBe(0);
+  expect(second.childNodes).toHaveLength(1);
+  expect(second.querySelector('strong')).toBeNull();
+  expect(second.textContent).toBe('PRIVATE **exact**\n\n' + answer + '  ');
+  for (const control of panel.querySelectorAll('button')) expect(control.getAttribute('tabindex')).toBe('0');
+  const selected = document.getSelection()!;
+  selected.selectAllChildren(first);
+  second.focus();
+  second.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  const request = getContextMenuRequest()!;
+  expect(request.anchor).toBe(second);
+  expect(request.sections[0].items[0].enabled).toBe(false);
+  hideContextMenu();
+  await act(async () => request.sections[0].items[1].onSelect());
+  expect(document.activeElement).toBe(second);
+  expect(selected.toString()).toBe(second.textContent);
+  expect(selected.toString()).not.toContain(pair.answer);
+  second.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  const old = getContextMenuRequest()!;
+  hideContextMenu();
+  expect(old.textActions!.nativeCopy()).toBe(second.textContent);
+  await escape();
+  expect(selected.isCollapsed).toBe(true);
+  expect(old.textActions!.nativeCopy()).toBeUndefined();
+  expect(panel.querySelector('[data-aside=answer]')).toBeTruthy();
+  expect(host.keep).not.toHaveBeenCalled();
+  expect(host.remove).not.toHaveBeenCalled();
+});
+
+it('keeps each visible saved question independently selectable without introducing a save action', async () => {
+  const source = '  أين المشروع؟ \n<strong>PRIVATE</strong>  ';
+  host.list.mockResolvedValueOnce([{ ...row, first_question: source }]);
+  host.open.mockResolvedValueOnce({ ...opened, exchanges: [{ ...pair, question: source }] });
+  await click('Saved');
+  expect(first().querySelector('span')!.dir).toBe('auto');
+  await open();
+  const visible = panel.querySelector<HTMLElement>('.aside-prompt')!;
+  expect(visible.dir).toBe('auto');
+  expect(visible.textContent).toBe(source);
+  expect(visible.querySelector('strong')).toBeNull();
+  await click('Follow up');
+  await enter(question);
+  host.prepare.mockResolvedValueOnce(preview([{ ...pair, question: source }]));
+  await click('Review request');
+  await click('Ask once');
+  await click('Review update');
+  const rows = panel.querySelectorAll<HTMLElement>('.aside-save-pairs .aside-prompt');
+  expect(Array.from(rows, node => node.textContent)).toEqual([source, question]);
+  expect(panel.querySelector('[aria-label="Copy question"]')).toBeNull();
+  for (const row of rows) {
+    expect(row.dir).toBe('auto');
+    expect(row.tabIndex).toBe(-1);
+    row.focus();
+    document.getSelection()!.selectAllChildren(row);
+    row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    const menu = getContextMenuRequest()!;
+    expect(menu.anchor).toBe(row);
+    hideContextMenu();
+    expect(menu.textActions!.nativeCopy()).toBe(row.textContent);
+  }
+  await escape();
+  expect(document.getSelection()!.isCollapsed).toBe(true);
+  expect(host.keep).not.toHaveBeenCalled();
+  expect(host.remove).not.toHaveBeenCalled();
 });

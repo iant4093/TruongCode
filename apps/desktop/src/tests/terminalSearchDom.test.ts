@@ -14,6 +14,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TerminalShellInfo } from '../contract';
 import { TerminalPanel, type TerminalPanelProps } from '../components/TerminalPanel';
+import { ContextMenuHost, getContextMenuRequest, hideContextMenu } from '../components/ContextMenu';
 import { liveTerminalPanes } from '../lib/updateReview';
 import { terminalSearchDecorations } from '../lib/terminalSearch';
 import { effectiveKeymap } from '../lib/keymap';
@@ -519,6 +520,140 @@ describe('keyboard selection inside xterm', () => {
   });
 });
 
+describe('terminal control key repeats', () => {
+  it.each(['Enter', ' ', 'Escape'])('keeps held %j out of a different field and accepts the next press after blur', async key => {
+    render();
+    await flush();
+    const shell = attachFindInput();
+    await openSearchViaButton();
+    const field = searchInput()!;
+    const held = { key, repeat: true };
+    expect(dispatchKey(field, { ...held, isComposing: true }).defaultPrevented).toBe(false);
+    expect(dispatchKey(field, { ...held, keyCode: 229 }).defaultPrevented).toBe(false);
+    expect(document.activeElement).toBe(field);
+    dispatchKey(field, { key });
+    if (key !== 'Escape') {
+      const event = dispatchKey(field, held);
+      if (key === ' ') expect(event.defaultPrevented).toBe(false);
+      expect(document.activeElement).toBe(field);
+      pressInput({ key: 'Escape' });
+    }
+    expect(searchInput()).toBeNull();
+    expect(shell.press(held).defaultPrevented).toBe(true);
+    expect(shell.sent).not.toHaveBeenCalled();
+    // No keyup arrived. The very next press and its repeats are normal.
+    shell.press({ key });
+    shell.press(held);
+    expect(shell.sent.mock.calls).toEqual([[key], [key]]);
+    act(() => shell.field.blur());
+    expect(shell.press(held).defaultPrevented).toBe(true);
+    shell.press({ key });
+    shell.field.dispatchEvent(new KeyboardEvent('keyup', { key, bubbles: true }));
+    expect(shell.press(held).defaultPrevented).toBe(true);
+    expect(shell.sent.mock.calls).toEqual([[key], [key], [key]]);
+  });
+
+  it('keeps the rename confirmation from activating a tab or writing into its terminal', async () => {
+    render();
+    await flush();
+    const shell = attachFindInput();
+    const tab = tabButtons()[0];
+    act(() => tab.focus());
+    dispatchKey(tab, { key: 'F2' });
+    const editor = container.querySelector<HTMLInputElement>('.terminal-name input')!;
+    dispatchKey(editor, { key: 'Enter', code: 'NumpadEnter' });
+    const held = { key: 'Enter', code: 'NumpadEnter', repeat: true };
+    expect(document.activeElement).toBe(tabButtons()[0]);
+    expect(dispatchKey(document.activeElement!, held).defaultPrevented).toBe(true);
+    expect(shell.press(held).defaultPrevented).toBe(true);
+    expect(shell.sent).not.toHaveBeenCalled();
+    shell.press({ key: 'Enter' });
+    expect(shell.sent.mock.calls).toEqual([['Enter']]);
+  });
+});
+
+describe.each([false, true])('terminal pane navigation from a live input (Mac %s)', mac => {
+  const keymap = effectiveKeymap({}, mac);
+  const right = { key: '}', code: 'BracketRight', ctrlKey: !mac, metaKey: mac, shiftKey: true };
+  const left = { ...right, key: '{', code: 'BracketLeft' };
+  const selected = () => tabButtons().findIndex(node => node.getAttribute('aria-selected') === 'true');
+
+  it('wraps in strip order and never carries held brackets into another PTY', async () => {
+    render({ keymap });
+    await flush();
+    const a = attachFindInput();
+    expect(a.press(right).defaultPrevented).toBe(false);
+    expect(a.sent).toHaveBeenCalledWith('}');
+    a.sent.mockClear();
+    clickTestId('terminal-new-tab');
+    await flush();
+    const b = attachFindInput(1);
+    const before = terminal(0).focusCalls;
+    expect(b.press(right).defaultPrevented).toBe(true);
+    expect(selected()).toBe(0);
+    expect(terminal(0).focusCalls).toBeGreaterThan(before);
+    expect(b.sent).not.toHaveBeenCalled();
+    expect(a.press({ ...right, repeat: true }).defaultPrevented).toBe(true);
+    expect(a.press({ key: ']', code: 'BracketRight', repeat: true }).defaultPrevented).toBe(true);
+    expect(selected()).toBe(0);
+    expect(a.sent).not.toHaveBeenCalled();
+    a.press({ key: ']', code: 'BracketRight' });
+    expect(a.sent.mock.calls).toEqual([[']']]);
+    expect(a.press(left).defaultPrevented).toBe(true);
+    expect(selected()).toBe(1);
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(2);
+    expect(contractMock.closeTerminal).not.toHaveBeenCalled();
+  });
+
+  it('preserves application input and only navigates from the current, uncovered normal shell', async () => {
+    render({ keymap });
+    await flush();
+    clickTestId('terminal-new-tab');
+    await flush();
+    const b = attachFindInput(1);
+    terminal(1).switchBuffer('alternate');
+    expect(b.press(right).defaultPrevented).toBe(false);
+    terminal(1).switchBuffer('normal');
+    terminal(1).modes.mouseTrackingMode = 'vt200';
+    expect(b.press(right).defaultPrevented).toBe(false);
+    terminal(1).modes.mouseTrackingMode = 'none';
+    expect(b.sent.mock.calls).toEqual([['}'], ['}']]);
+    act(() => b.field.blur());
+    expect(dispatchKey(b.field, right).defaultPrevented).toBe(false);
+    expect(selected()).toBe(1);
+    const overlay = document.body.appendChild(document.createElement('div'));
+    try {
+      overlay.setAttribute('aria-modal', 'true');
+      expect(b.press(right).defaultPrevented).toBe(true);
+      expect(selected()).toBe(1);
+    } finally { overlay.remove(); }
+    render({ keymap, pasteBlocked: true });
+    b.press(right);
+    expect(selected()).toBe(1);
+    render({ keymap, projectChanging: true });
+    b.press(right);
+    expect(selected()).toBe(1);
+    render({ keymap });
+    expect(b.press(right).defaultPrevented).toBe(true);
+    expect(selected()).toBe(0);
+  });
+
+  it('selects an exited tab on its visible button without restarting or closing it', async () => {
+    render({ keymap });
+    await flush();
+    clickTestId('terminal-new-tab');
+    await flush();
+    const b = attachFindInput(1);
+    act(() => listeners.exit?.({ id: 'term-1', code: 0, signal: null }));
+    expect(b.press(right).defaultPrevented).toBe(true);
+    expect(selected()).toBe(0);
+    expect(document.activeElement).toBe(tabButtons()[0]);
+    expect(b.sent).not.toHaveBeenCalled();
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(2);
+    expect(contractMock.closeTerminal).not.toHaveBeenCalled();
+  });
+});
+
 describe('xterm key encoding and workbench focus', () => {
   const enter = { key: 'Enter', code: 'Enter', keyCode: 13 };
   const shifted = { ...enter, shiftKey: true };
@@ -563,6 +698,32 @@ describe('xterm key encoding and workbench focus', () => {
     act(() => field.focus());
     return field;
   }
+
+  it.each(['new', 'activate', 'close'])('blocks held Enter after %s without suppressing deliberate PTY input', async action => {
+    render();
+    await flush();
+    if (action !== 'new') {
+      clickTestId('terminal-new-tab');
+      await flush();
+    }
+    const button = action === 'activate' ? tabButtons()[0] : action === 'close'
+      ? container.querySelector<HTMLButtonElement>('.terminal-tab.is-active .terminal-tab-close')!
+      : byTestId<HTMLButtonElement>('terminal-new-tab')!;
+    act(() => button.focus());
+    expect(dispatchKey(button, enter).defaultPrevented).toBe(false);
+    expect(dispatchKey(button, { ...enter, repeat: true }).defaultPrevented).toBe(true);
+    act(() => button.click());
+    await flush();
+    const next = input(action === 'new' ? 1 : 0);
+    dispatchKey(next, { ...enter, repeat: true });
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(2);
+    expect(contractMock.closeTerminal).toHaveBeenCalledTimes(action === 'close' ? 1 : 0);
+    dispatchKey(next, enter);
+    dispatchKey(next, { ...enter, repeat: true });
+    const id = action === 'new' ? 'term-2' : 'term-1';
+    expect(contractMock.writeTerminal.mock.calls).toEqual([[id, '\r'], [id, '\r']]);
+  });
 
   const f6 = { key: 'F6', code: 'F6', keyCode: 117 };
   function regions() {
@@ -1711,6 +1872,86 @@ describe('TerminalPanel — T103 terminal search', () => {
     await flush();
     expect(byTestId('terminal-search')).toBeNull();
     expect(terminal().focusCalls).toBeGreaterThan(focusBefore);
+  });
+
+  it('hands focus to the new terminal only after attach, retaining typed Find and its flags', async () => {
+    render();
+    await flush();
+    await openSearchViaButton();
+    typeQuery('private text');
+    clickTestId('terminal-search-case');
+    let release!: () => void;
+    contractMock.attachTerminal.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+    clickTestId('terminal-new-tab');
+    await flush();
+    expect(searchInput()?.value).toBe('private text');
+    expect(document.activeElement).toBe(searchInput());
+    expect(terminal(1).focusCalls).toBe(0);
+    release();
+    await flush();
+    expect(searchInput()).toBeNull();
+    expect(terminal(1).focusCalls).toBe(1);
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+    expect(JSON.stringify(localStorage)).not.toContain('private text');
+    await openSearchViaButton();
+    expect(searchInput()?.value).toBe('private text');
+    expect(byTestId('terminal-search-case')?.getAttribute('aria-pressed')).toBe('true');
+    expect(document.activeElement).toBe(searchInput());
+  });
+
+  it.each(['edit', 'caret', 'pointer', 'blur', 'tab', 'chat', 'exit', 'blocked', 'composition'])(
+    'leaves Find and current focus alone after %s during New Terminal', async change => {
+      render();
+      await flush();
+      await openSearchViaButton();
+      typeQuery('original');
+      let release!: () => void;
+      contractMock.attachTerminal.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+      clickTestId('terminal-new-tab');
+      await flush();
+      const field = searchInput()!;
+      expect(document.activeElement).toBe(field);
+      switch (change) {
+        case 'edit': typeQuery('later'); break;
+        case 'caret': pressInput({ key: 'ArrowLeft' }); break;
+        case 'pointer': field.dispatchEvent(new Event('pointerdown', { bubbles: true })); break;
+        case 'blur': tabButtons()[0].focus(); break;
+        case 'tab': act(() => tabButtons()[0].click()); act(() => tabButtons()[1].click()); break;
+        case 'chat': render({ chat: { sessionId: 'other', createdAt: 57, parentId: null } }); break;
+        case 'exit': act(() => listeners.exit?.({ id: 'term-2', code: 0, signal: null })); break;
+        case 'blocked': render({ pasteBlocked: true }); render(); break;
+        case 'composition': field.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); break;
+      }
+      const focus = document.activeElement;
+      release();
+      await flush();
+      expect(searchInput()).toBe(field);
+      expect(searchInput()?.value).toBe(change === 'edit' ? 'later' : 'original');
+      expect(document.activeElement).toBe(focus);
+      expect(terminal(1).focusCalls).toBe(0);
+      expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+      expect(contractMock.closeTerminal.mock.calls).toEqual(change === 'chat' ? [['term-2']] : []);
+    },
+  );
+
+  it('keeps Find open through a refused attach and retry', async () => {
+    render();
+    await flush();
+    await openSearchViaButton();
+    typeQuery('original');
+    contractMock.attachTerminal.mockRejectedValueOnce(new Error('start refused'));
+    clickTestId('terminal-new-tab');
+    await flush();
+    expect(searchInput()?.value).toBe('original');
+    expect(document.activeElement).toBe(searchInput());
+    expect(byTestId('terminal-error-overlay')?.textContent).toContain('start refused');
+    clickTestId('terminal-retry-button');
+    await flush();
+    expect(contractMock.attachTerminal).toHaveBeenCalledTimes(3);
+    expect(searchInput()?.value).toBe('original');
+    expect(document.activeElement).toBe(searchInput());
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+    expect(contractMock.closeTerminal.mock.calls).toEqual([['term-2']]);
   });
 
   it('re-targets the active tab on tab switch, ignores inactive addon events, and closes when the last tab closes', async () => {
@@ -3632,6 +3873,84 @@ describe('side-by-side terminal ownership', () => {
     expect(pane(1).dataset.side).toBeUndefined();
     expect(old.disposed).toBe(true);
     expect(terminal(2).disposed).toBe(false);
+  });
+});
+
+describe('terminal tab menu actions', () => {
+  let menuRoot: Root;
+  beforeEach(async () => {
+    menuRoot = createRoot(document.createElement('div'));
+    act(() => menuRoot.render(createElement(ContextMenuHost, {})));
+    render();
+    await flush();
+    clickTestId('terminal-new-tab');
+    await flush();
+  });
+  afterEach(() => act(() => {
+    hideContextMenu();
+    menuRoot.unmount();
+  }));
+
+  function open(index: number) {
+    const target = tabButtons()[index];
+    act(() => target.focus());
+    expect(dispatchKey(target, { key: 'F10', shiftKey: true }).defaultPrevented).toBe(true);
+    const request = getContextMenuRequest()!;
+    expect(request.anchor).toBe(target);
+    expect(request.sections[0].items.map(item => item.id)).toEqual(['terminal-rename', 'terminal-close']);
+    return request.sections[0].items;
+  }
+
+  it.each(['exit', 'reorder', 'chat', 'hidden', 'blocked', 'switch', 'exit before render'])(
+    'rejects stale Rename and Close after %s', async change => {
+      const actions = open(0);
+      switch (change) {
+        case 'exit': act(() => listeners.exit?.({ id: 'term-1', code: 0, signal: null })); break;
+        case 'reorder':
+          dispatchKey(tabButtons()[0], { key: 'ArrowRight', altKey: true });
+          expect(tabButtons()[1].textContent).toBe('Terminal 1');
+          break;
+        case 'chat': render({ chat: { sessionId: 'other', createdAt: 34, parentId: null } }); break;
+        case 'hidden': render({ visible: false }); render(); break;
+        case 'blocked': render({ pasteBlocked: true }); render(); break;
+        case 'switch': act(() => tabButtons()[0].click()); break;
+        case 'exit before render':
+          act(() => {
+            listeners.exit?.({ id: 'term-1', code: 0, signal: null });
+            hideContextMenu();
+            actions[1].onSelect();
+          });
+          break;
+      }
+      await flush();
+      expect(getContextMenuRequest()).toBeNull();
+      act(() => { actions[0].onSelect(); actions[1].onSelect(); });
+      expect(container.querySelector('.terminal-name')).toBeNull();
+      expect(tabButtons()).toHaveLength(2);
+      expect(contractMock.closeTerminal).not.toHaveBeenCalled();
+      expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+      expect(contractMock.openTerminal).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('closes only the selected shell and blocks held Enter across the focus transfer', async () => {
+    const next = attachFindInput();
+    const actions = open(1);
+    dispatchKey(document.activeElement!, { key: 'ArrowDown' });
+    const close = document.activeElement as HTMLButtonElement;
+    expect(close.dataset.menuItem).toBe('terminal-close');
+    act(() => close.click());
+    await flush();
+    act(() => { actions[1].onSelect(); });
+    expect(contractMock.closeTerminal.mock.calls).toEqual([['term-2']]);
+    expect(tabButtons()).toHaveLength(1);
+    expect(tabButtons()[0].textContent).toBe('Terminal 1');
+    expect(tabButtons()[0].getAttribute('aria-selected')).toBe('true');
+    expect(next.press({ key: 'Enter', repeat: true }).defaultPrevented).toBe(true);
+    expect(next.sent).not.toHaveBeenCalled();
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+    next.press({ key: 'Enter' });
+    expect(next.sent.mock.calls).toEqual([['Enter']]);
   });
 });
 

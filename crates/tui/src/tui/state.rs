@@ -3031,8 +3031,8 @@ pub struct AppState {
     /// Only prompts submitted here establish a stable prefix for /btw.
     pub(super) aside_turn: Option<super::aside::Turn>,
     pub(super) goal_run: Option<Box<super::goal::Run>>,
-    /// Session and saved revision only. The host reloads protected text on demand.
-    pub(super) paused_goal: Option<(Uuid, Uuid)>,
+    /// The host reloads the objective and reason only on explicit inspection.
+    pub(super) saved_goal: Option<super::goal::Saved>,
     pub(super) goal_hint: Option<super::goal::Hint>,
     pub(super) reply_groups: super::mini::summary::ReplyGroups,
     pub(super) mini_turn: Option<super::mini::summary::Measurement>,
@@ -3454,7 +3454,7 @@ impl AppState {
             live_tab_job: None,
             aside_turn: None,
             goal_run: None,
-            paused_goal: None,
+            saved_goal: None,
             goal_hint: None,
             reply_groups: Default::default(),
             mini_turn: None,
@@ -4054,7 +4054,7 @@ impl AppState {
         self.live_tab_job = None;
         self.aside_turn = None;
         self.goal_run = None;
-        self.paused_goal = None;
+        self.saved_goal = None;
         self.reply_groups = Default::default();
         self.session_id = Some(session.id);
         self.local_scope = None;

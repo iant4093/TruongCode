@@ -520,6 +520,7 @@ fn failed_goal_or_prompt_writes_roll_back_both_records_and_keep_the_review() {
     for operation in [
         "UPDATE ON session_goals",
         "INSERT ON message_parts",
+        "INSERT ON session_goal_prompts",
         "DELETE ON chat_window_reviews",
     ] {
         raw.execute_batch(&format!(
@@ -571,4 +572,283 @@ fn competing_goal_prompts_save_only_the_winning_objective_and_message() {
     });
     assert_eq!(db.session_goal(&owner).unwrap(), Some(saved));
     assert_eq!(peer.load_messages(owner.id).unwrap(), [prompt]);
+}
+
+fn start_bound(db: &SqliteRepository, owner: &SessionRecord) -> (SessionGoal, Message) {
+    let start = goal();
+    let message = prompt(owner, &start);
+    let stamp = db.review_prompt(owner).unwrap().unwrap();
+    assert!(db
+        .append_goal_prompt(owner, stamp, None, &start, &message)
+        .unwrap());
+    (start, message)
+}
+
+#[test]
+fn rewind_clears_only_the_exact_kickoff_of_a_paused_or_completed_goal() {
+    for bound in [true, false] {
+        for complete in [false, true] {
+            for at in 0..3 {
+                let db = SqliteRepository::open_in_memory().unwrap();
+                let owner = chat(&db);
+                let first = Message::text(owner.id, Role::User, "Earlier", 11);
+                db.append_message(&first).unwrap();
+                let owner = db.get_session(owner.id).unwrap().unwrap();
+                let (initial, kickoff) = if bound {
+                    start_bound(&db, &owner)
+                } else {
+                    let first = save(&db, &owner);
+                    let duplicate = prompt(&owner, &first);
+                    db.append_message(&duplicate).unwrap();
+                    (first, duplicate)
+                };
+                let progress = SessionGoal {
+                    revision: Uuid::new_v4(),
+                    rounds: 2,
+                    complete,
+                    ..initial.clone()
+                };
+                let owner = db.get_session(owner.id).unwrap().unwrap();
+                assert!(db
+                    .save_goal_progress(&owner, initial.revision, &progress)
+                    .unwrap());
+                let duplicate = prompt(&owner, &progress);
+                db.append_message(&duplicate).unwrap();
+                let boundary = [first.id, kickoff.id, duplicate.id][at];
+                let plan = db.plan_rewind_to_message(owner.id, boundary).unwrap();
+                let result = db.apply_rewind(&plan).unwrap();
+                assert_eq!(db.load_messages(owner.id).unwrap().len(), at);
+                let expected = (!bound || at == 2).then_some(&progress);
+                assert_eq!(db.session_goal(&result.session).unwrap().as_ref(), expected);
+                assert_eq!(
+                    db.session_goal_snapshot(owner.id)
+                        .unwrap()
+                        .unwrap()
+                        .1
+                        .as_ref(),
+                    expected
+                );
+                if expected.is_none() {
+                    let stale = SessionGoal {
+                        revision: Uuid::new_v4(),
+                        ..progress.clone()
+                    };
+                    assert!(!db
+                        .save_goal_progress(&result.session, progress.revision, &stale)
+                        .unwrap());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn identical_standalone_replacement_is_independent_and_a_changed_objective_is_not_progress() {
+    let db = SqliteRepository::open_in_memory().unwrap();
+    let owner = chat(&db);
+    let (initial, kickoff) = start_bound(&db, &owner);
+    let changed = SessionGoal {
+        objective: "Different".into(),
+        ..goal()
+    };
+    assert!(!db
+        .save_goal_progress(&owner, initial.revision, &changed)
+        .unwrap());
+    let replacement = goal();
+    assert!(db
+        .compare_exchange_goal(&owner, Some(initial.revision), Some(&replacement))
+        .unwrap());
+    assert!(!db
+        .save_goal_progress(&owner, initial.revision, &goal())
+        .unwrap());
+    let removed = db
+        .apply_rewind(&db.plan_rewind_to_message(owner.id, kickoff.id).unwrap())
+        .unwrap();
+    assert_eq!(
+        db.session_goal(&removed.session).unwrap(),
+        Some(replacement.clone())
+    );
+    assert!(db
+        .compare_exchange_goal(&removed.session, Some(replacement.revision), None)
+        .unwrap());
+    db.append_message(&kickoff).unwrap();
+    assert_eq!(db.session_goal(&owner).unwrap(), None);
+}
+
+#[test]
+fn an_exact_replay_requires_the_same_message_owner_position_time_and_content() {
+    for mutation in 0..8 {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let owner = chat(&db);
+        let (initial, mut kickoff) = start_bound(&db, &owner);
+        let plan = db.plan_rewind_to_message(owner.id, kickoff.id).unwrap();
+        db.apply_rewind(&plan).unwrap();
+        assert_eq!(db.session_goal(&owner).unwrap(), None);
+        match mutation {
+            0 => {}
+            1 => kickoff.id = Uuid::new_v4(),
+            2 => kickoff.created_at += 1,
+            3 => kickoff.session_id = chat(&db).id,
+            4 => {
+                kickoff.parts = vec![MessagePart::Text {
+                    text: "Edited".into(),
+                }]
+            }
+            5 => kickoff.parts.push(MessagePart::Text {
+                text: "More".into(),
+            }),
+            6 => kickoff.role = Role::Assistant,
+            _ => {
+                db.append_message(&Message::text(owner.id, Role::User, "Other", 1))
+                    .unwrap();
+            }
+        }
+        db.append_message(&kickoff).unwrap();
+        if mutation == 0 {
+            let saved = db.session_goal(&owner).unwrap().unwrap();
+            assert_ne!(saved.revision, initial.revision);
+            assert_eq!(saved.objective, initial.objective);
+            assert!(!db
+                .save_goal_progress(&owner, initial.revision, &goal())
+                .unwrap());
+        } else {
+            assert_eq!(db.session_goal(&owner).unwrap(), None);
+            if mutation == 3 {
+                assert_eq!(
+                    db.session_goal_snapshot(kickoff.session_id)
+                        .unwrap()
+                        .unwrap()
+                        .1,
+                    None
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn failure_to_unlink_the_objective_rolls_back_the_rewind_and_keeps_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("progress.db");
+    let db = SqliteRepository::open(&file).unwrap();
+    let owner = chat(&db);
+    let (initial, kickoff) = start_bound(&db, &owner);
+    let raw = Connection::open(&file).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER block_goal BEFORE DELETE ON session_goals
+        BEGIN SELECT RAISE(IGNORE); END;",
+    )
+    .unwrap();
+    let plan = db.plan_rewind_to_message(owner.id, kickoff.id).unwrap();
+    assert!(db.apply_rewind(&plan).is_err());
+    assert_eq!(db.session_goal(&owner).unwrap(), Some(initial.clone()));
+    assert_eq!(db.load_messages(owner.id).unwrap(), [kickoff]);
+    raw.execute_batch("DROP TRIGGER block_goal;").unwrap();
+    db.apply_rewind(&plan).unwrap();
+    assert_eq!(db.session_goal(&owner).unwrap(), None);
+    let fingerprint: Vec<u8> = raw
+        .query_row("SELECT fingerprint FROM session_goal_rewinds", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(fingerprint.len(), 32);
+    assert_eq!(
+        raw.query_row("SELECT count(*) FROM session_goals", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert!(db.delete_session(owner.id).unwrap());
+    assert_eq!(
+        raw.query_row("SELECT count(*) FROM session_goal_rewinds", [], |row| row
+            .get::<_, i64>(
+            0
+        ))
+        .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn reused_position_and_delayed_edits_do_not_resurrect_discarded_progress() {
+    for replace_id in [false, true] {
+        let db = SqliteRepository::open_in_memory().unwrap();
+        let owner = chat(&db);
+        let (_, kickoff) = start_bound(&db, &owner);
+        let rewind = |message| {
+            let plan = db.plan_rewind_to_message(owner.id, message).unwrap();
+            db.apply_rewind(&plan).unwrap();
+        };
+        rewind(kickoff.id);
+        let mut alternate = kickoff.clone();
+        if replace_id {
+            alternate.id = Uuid::new_v4();
+        }
+        alternate.parts = vec![MessagePart::Text {
+            text: "Alternate branch".into(),
+        }];
+        db.append_message(&alternate).unwrap();
+        assert_eq!(db.session_goal(&owner).unwrap(), None);
+        alternate.parts = kickoff.parts.clone();
+        db.save_message(&alternate).unwrap();
+        db.append_message(&Message::text(owner.id, Role::User, "More", 2))
+            .unwrap();
+        assert_eq!(db.session_goal(&owner).unwrap(), None);
+        rewind(alternate.id);
+        db.append_message(&kickoff).unwrap();
+        assert_eq!(db.session_goal(&owner).unwrap(), None);
+    }
+}
+
+#[test]
+fn progress_and_recovery_receipts_are_atomic_with_the_transcript() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("failed-writes.db");
+    let db = SqliteRepository::open(&path).unwrap();
+    let owner = chat(&db);
+    let (initial, kickoff) = start_bound(&db, &owner);
+    let raw = Connection::open(&path).unwrap();
+    let block = |op: &str| {
+        raw.execute_batch(&format!(
+            "CREATE TRIGGER skip_write BEFORE {op} BEGIN SELECT RAISE(IGNORE); END;"
+        ))
+        .unwrap()
+    };
+    let unblock = || raw.execute_batch("DROP TRIGGER skip_write;").unwrap();
+    let next = SessionGoal {
+        revision: Uuid::new_v4(),
+        rounds: 6,
+        ..initial.clone()
+    };
+    block("INSERT ON session_goal_prompts");
+    assert!(db
+        .save_goal_progress(&owner, initial.revision, &next)
+        .is_err());
+    unblock();
+    assert_eq!(db.session_goal(&owner).unwrap(), Some(initial));
+    let plan = db.plan_rewind_to_message(owner.id, kickoff.id).unwrap();
+    block("INSERT ON session_goal_rewinds");
+    assert!(db.apply_rewind(&plan).is_err());
+    unblock();
+    assert_eq!(
+        db.load_messages(owner.id).unwrap(),
+        std::slice::from_ref(&kickoff)
+    );
+    db.apply_rewind(&plan).unwrap();
+    for op in [
+        "DELETE ON session_goal_rewinds",
+        "INSERT ON session_goals",
+        "INSERT ON session_goal_prompts",
+    ] {
+        block(op);
+        assert!(db.append_message(&kickoff).is_err(), "{op}");
+        unblock();
+        assert!(db.load_messages(owner.id).unwrap().is_empty());
+        assert_eq!(db.session_goal(&owner).unwrap(), None);
+    }
+    db.append_message(&kickoff).unwrap();
+    assert_eq!(
+        db.session_goal(&owner).unwrap().unwrap().objective,
+        next.objective
+    );
 }

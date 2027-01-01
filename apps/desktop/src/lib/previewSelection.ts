@@ -13,6 +13,25 @@ import { watchVisibility, windowVisible } from './visibility';
 const editor = 'input,textarea,select,[contenteditable]:not([contenteditable="false"])';
 type GridSelection = { text: string; confirm: boolean };
 
+// Chromium may report a scroll from immediately before a right click.
+// Only the outer panel can produce a harmless late event. A scroll
+// inside the preview, such as moving a wide table, always dismisses.
+function panelPosition(region: HTMLElement) {
+  const body = region.closest<HTMLElement>('.aside-body');
+  if (!body) return;
+  const rect = region.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return;
+  const { scrollTop, scrollLeft } = body;
+  const top = region.scrollTop;
+  const left = region.scrollLeft;
+  return (scroller: HTMLElement) => {
+    if (scroller !== body || !body.contains(region) || body.scrollTop !== scrollTop || body.scrollLeft !== scrollLeft ||
+        region.scrollTop !== top || region.scrollLeft !== left) return false;
+    const now = region.getBoundingClientRect();
+    return now.top === rect.top && now.left === rect.left && now.width === rect.width && now.height === rect.height;
+  };
+}
+
 // A rendered document is a separate selection surface. Never ask the page
 // menu to guess which pane to select, or recover text from the raw file.
 export function usePreviewSelection(
@@ -21,9 +40,10 @@ export function usePreviewSelection(
     read: (region: HTMLElement) => GridSelection | undefined;
     copied: (id: number) => void;
   } | {
-    // A reading panel already handles its own Cmd/Ctrl+A. Its primary
-    // reply also owns native Edit commands when the panel has focus.
-    keyboard: 'panel';
+    // Reading panels handle their own Cmd/Ctrl+A. Literal reviews own
+    // the command here. With either option, the primary region can also
+    // accept Edit commands while the surrounding panel itself has focus.
+    keyboard: 'panel' | 'review';
     focusContainer?: string;
   },
 ) {
@@ -143,11 +163,19 @@ export function usePreviewSelection(
       });
       else confirmGrid(region, selection);
     };
+    const position = panel && panelPosition(region);
     const id: number = menu.current = openGenericContextMenu(point, anchor ?? region, action, (item, options) => {
       popup = item.closest('[data-context-menu]');
       focus(item, options);
     }, sameTablePosition, {
       text: selection?.text ?? '',
+      samePreviewPosition: position ? (scroller, anchor) => anchor === region && position(scroller) &&
+        menu.current === id && getContextMenuRequest()?.id === id && mounted(region) && ready() && latest.current() : undefined,
+      // Escape returns to the same panel through the range-preserving
+      // focus path. Never restore after the menu or its owner changed.
+      restoreFocus: panel ? () => {
+        if (dispatch()) focus(region, { preventScroll: true });
+      } : undefined,
       nativeCopy: () => copy(true),
       copy: async () => {
         const value = copy();
@@ -210,14 +238,31 @@ export function usePreviewSelection(
       up();
       if (panel) clear();
     };
+    // A menu dismissed by a resize, scroll or window blur leaves BODY
+    // focused. Remember only its live dialog region, never the range.
+    // Refocus it on an explicit Select All unless another gesture took over.
+    const dialog = panel && region.closest('[role="dialog"][aria-modal="true"]');
+    let lostMenu = false;
+    const remember = (event: FocusEvent) => {
+      lostMenu = event.target instanceof Element && !!event.target.closest('[data-context-menu]') &&
+        getContextMenuRequest()?.id === menu.current;
+    };
+    const pointer = () => {
+      if (!lostMenu) return;
+      if (getContextMenuRequest()?.id === menu.current) pressed = true;
+      else lostMenu = false;
+    };
+    const resume = () => lostMenu && doc.activeElement === doc.body && doc.hasFocus() &&
+      dialog?.contains(region) && available(region);
     const select = () => {
+      if (resume()) region.focus({ preventScroll: true });
       if (focused() && doc.hasFocus() && available(region)) selectAll(region);
     };
     // Both desktop WebViews also deliver native Edit > Select All as a
     // cancelable selectstart on BODY, without a keyboard event.
     const native = (event: Event) => {
       if (pressed || !event.isTrusted || event.defaultPrevented || !event.cancelable ||
-          event.target !== doc.body || !focused()) return;
+          event.target !== doc.body || (!focused() && !resume())) return;
       event.preventDefault();
       select();
     };
@@ -243,14 +288,17 @@ export function usePreviewSelection(
       if (text) event.clipboardData?.setData('text/plain', text);
     };
     const key = (event: KeyboardEvent) => {
-      if (!focused() || event.target !== doc.activeElement || !(event.target instanceof HTMLElement) ||
+      const fromBody = event.target === doc.body && event.isTrusted && resume();
+      if ((!focused() && !fromBody) || event.target !== doc.activeElement || !(event.target instanceof HTMLElement) ||
           event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
           event.altKey || event.getModifierState('AltGraph')) return;
       const selectAll = event.ctrlKey !== event.metaKey && !event.shiftKey && event.key.toLowerCase() === 'a';
       const actions = !event.ctrlKey && !event.metaKey && !event.target.closest('a[href],button') &&
         ((event.key === 'ContextMenu' && !event.shiftKey) || (event.key === 'F10' && event.shiftKey));
+      if (panel?.keyboard === 'review' && !event.isTrusted) return;
+      if (fromBody && !selectAll) return;
+      if (!fromBody && selectAll && panel?.keyboard === 'panel') return;
       // Tables delegate the keyboard menu to the active Find result first.
-      if (selectAll && panel) return;
       if (!selectAll && (!actions || grid)) return;
       event.preventDefault();
       event.stopPropagation();
@@ -258,6 +306,12 @@ export function usePreviewSelection(
       if (selectAll) select();
       else open(pointFromElement(event.target));
     };
+    const bodyKey = (event: KeyboardEvent) => { if (event.target === doc.body) key(event); };
+    if (dialog) {
+      doc.addEventListener('focusin', remember, true);
+      doc.addEventListener('pointerdown', pointer, true);
+      doc.body.addEventListener('keydown', bodyKey);
+    }
     const stop = watchVisibility(clear);
     keyboard.addEventListener('keydown', key);
     region.addEventListener('mousedown', down);
@@ -271,6 +325,11 @@ export function usePreviewSelection(
       changes.current?.disconnect();
       changes.current = null;
       stop();
+      if (dialog) {
+        doc.removeEventListener('focusin', remember, true);
+        doc.removeEventListener('pointerdown', pointer, true);
+        doc.body.removeEventListener('keydown', bodyKey);
+      }
       keyboard.removeEventListener('keydown', key);
       region.removeEventListener('mousedown', down);
       doc.removeEventListener('mouseup', up, true);

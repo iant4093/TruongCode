@@ -80,6 +80,7 @@ mod workers;
 pub use approvals::{ApprovalReview, ReadOnlyApprovals};
 pub use chat_window::{ChatWindowHistory, ChatWindowMessage};
 pub use export_shape::SessionShapeMessage;
+pub(crate) use goals::restore_goal_progress;
 pub use goals::SessionGoal;
 pub use move_session::SessionMoveReview;
 pub use recording_export::SessionExportHistory;
@@ -1691,7 +1692,8 @@ pub(crate) fn insert_message_row(
             message.created_at,
         ],
     )?;
-    insert_parts(transaction, message.id, &message.parts)
+    insert_parts(transaction, message.id, &message.parts)?;
+    restore_goal_progress(transaction, message.session_id, Some(seq))
 }
 
 pub(crate) fn replace_parts(

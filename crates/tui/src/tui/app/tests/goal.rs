@@ -259,6 +259,7 @@ async fn paused_goal_requires_fresh_resume_and_clear_approval_without_touching_t
     assert!(done.complete);
     assert_eq!(done.rounds, 1);
     assert_eq!(done.objective, OBJECTIVE);
+    assert!(draw(&mut host).contains("◎ goal complete"));
     let history = committed(&host);
 
     palette(&mut host).await;

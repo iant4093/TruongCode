@@ -32,26 +32,63 @@ export function reviewSelectionAnchor(pane: HTMLElement, wrapped: boolean) {
   const range = selection.getRangeAt(0);
   if (!wrapped && !hit.matches('.diff-raw') && hit.contains(range.commonAncestorContainer)) {
     const bounds = range.getBoundingClientRect?.();
-    if (bounds?.height && bounds.width <= pane.getBoundingClientRect().width) return { hit, bounds };
+    if (bounds?.height && bounds.width <= pane.getBoundingClientRect().width) return { hit, bounds, range };
   }
   const caret = range.cloneRange();
   caret.collapse(node === range.startContainer && selection.focusOffset === range.startOffset);
   const bounds = caret.getBoundingClientRect?.();
-  if (bounds?.height) return { hit, bounds };
+  if (bounds?.height) return { hit, bounds, range: caret };
 }
 
-// Reveal an explicit destination immediately. For a live Find occurrence,
+interface ReviewViewport {
+  visible?: boolean;
+  resize?: () => void;
+  endpoint?: () => DOMRect | undefined;
+}
+
+// Sample a single collapsed range even for a selection spanning a large
+// patch. Never move the native range, reverse its direction or change focus.
+function trackReviewSelection(pane: HTMLElement, viewport: ReviewViewport) {
+  const doc = pane.ownerDocument;
+  const owner = doc.activeElement;
+  const path = pane.dataset.reviewPath;
+  if (owner !== doc.body && !pane.contains(owner)) return;
+  const selection = doc.getSelection();
+  const anchor = reviewSelectionAnchor(pane, true);
+  if (!selection || !anchor) return;
+  const { anchorNode, anchorOffset, focusNode, focusOffset } = selection;
+  viewport.visible = false;
+  viewport.endpoint = () => {
+    const live = doc.getSelection();
+    if (doc.activeElement !== owner || pane.dataset.reviewPath !== path || !live || live.rangeCount !== 1 ||
+        live.anchorNode !== anchorNode || live.focusNode !== focusNode ||
+        live.anchorOffset !== anchorOffset || live.focusOffset !== focusOffset) return;
+    const rect = anchor.range.getBoundingClientRect?.();
+    if (rect?.height) return rect;
+  };
+  const stop = positionReviewHit(pane, anchor.hit, undefined, viewport);
+  const release = () => {
+    doc.removeEventListener('focusin', release);
+    stop?.();
+    viewport.visible = undefined;
+    viewport.endpoint = undefined;
+  };
+  doc.addEventListener('focusin', release);
+  return release;
+}
+
+// Reveal an explicit destination immediately. For a live Find hit or selection,
 // remember whether it was still in view before a resize or layout change.
 // An explicit scroll away must win until the user navigates again.
 export function positionReviewHit(
   pane: HTMLElement, hit: HTMLElement, selection?: DOMRect,
-  follow?: { visible?: boolean; resize: RefObject<(() => void) | null> },
+  follow?: ReviewViewport,
 ) {
   const panel = pane.closest<HTMLElement>('.review-panel');
   const heading = pane.querySelector<HTMLElement>('.review-diff-head');
   const bar = panel?.querySelector<HTMLElement>('.review-find-bar');
   const lines = hit.closest<HTMLElement>('.diff-lines, .diff-hunk-head, .diff-raw');
-  const read = () => selection ?? hit.getClientRects()[0] ?? hit.getBoundingClientRect();
+  const read = follow?.endpoint ?? (() => selection ?? hit.getClientRects()[0] ?? hit.getBoundingClientRect());
   let live = true;
   let previous: {
     frame: HTMLElement; width: number; height: number; top: number; scale: number; lineWidth: number;
@@ -72,11 +109,15 @@ export function positionReviewHit(
     const resized = previous?.frame !== frame || previous.width !== area.width || previous.height !== area.height ||
       previous.scale !== scale || previous.top !== top || previous.lineWidth !== viewport.width;
     if (resized) previous = { frame, width: area.width, height: area.height, top, scale, lineWidth: viewport.width };
+    let bounds = read();
+    if (!bounds) {
+      if (follow) follow.visible = false;
+      return;
+    }
     const explicit = follow?.visible === undefined;
     const reveal = explicit || (resized && follow.visible && windowVisible() && !getContextMenuRequest() &&
-      !pane.closest('[hidden], [inert], [aria-hidden="true"]') && document.getSelection()?.isCollapsed !== false &&
-      !document.querySelector('[aria-modal="true"], dialog[open]'));
-    let bounds = read();
+      !pane.closest('[hidden], [inert], [aria-hidden="true"]') && !document.querySelector('[aria-modal="true"], dialog[open]') &&
+      (follow.endpoint !== undefined || document.getSelection()?.isCollapsed !== false));
     if (reveal) {
       if ((explicit && hit.hasAttribute('data-review-current')) || bounds.top < start || bounds.bottom > area.bottom) {
         frame.scrollTop += (bounds.top - start) / scale -
@@ -85,24 +126,25 @@ export function positionReviewHit(
       if (lines && lines.scrollWidth > lines.clientWidth && (bounds.left < viewport.left || bounds.right > viewport.right)) {
         lines.scrollLeft += (bounds.left - viewport.left - Math.max(8, (viewport.width - bounds.width) / 2)) / scale;
       }
-      if (follow) bounds = read();
+      if (follow) bounds = read() ?? bounds;
     }
-    if (follow) follow.visible = bounds.width > 0 && bounds.height > 0 && bounds.bottom > start &&
+    if (follow) follow.visible = (!!follow.endpoint || bounds.width > 0) && bounds.height > 0 && bounds.bottom > start &&
       bounds.top < area.bottom && bounds.left < viewport.right && bounds.right > viewport.left;
   };
   update();
   if (!follow || !panel) return;
   // Share the layout observer for the pane. The scrolling parent and the
   // sticky controls can also resize independently of the pane itself.
-  follow.resize.current = update;
+  follow.resize = update;
   const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(update);
   for (const node of [panel, heading, bar, lines]) if (node) observer?.observe(node);
   panel.addEventListener('scroll', update);
   pane.addEventListener('scroll', update);
   lines?.addEventListener('scroll', update);
   return () => {
+    if (!live) return;
     live = false;
-    follow.resize.current = null;
+    follow.resize = undefined;
     observer?.disconnect();
     panel.removeEventListener('scroll', update);
     pane.removeEventListener('scroll', update);
@@ -160,11 +202,14 @@ function rememberWrapLine(pane: HTMLDivElement | null) {
   }
 }
 
-export function useReviewLayout(pane: RefObject<HTMLDivElement | null>, active: boolean, unifiedOnly = false) {
+export function useReviewLayout(
+  pane: RefObject<HTMLDivElement | null>, active: boolean, unifiedOnly: boolean, revision: symbol,
+) {
   const [preference, setPreference] = useState(readReviewLayout);
   const [wrap, setWrap] = useState(readReviewWrap);
   const pendingWrap = useRef(false);
-  const resizeHit = useRef<(() => void) | null>(null);
+  const findViewport = useRef<ReviewViewport>({});
+  const selectionViewport = useRef<ReviewViewport>({});
   const [band, setBand] = useState<ReviewWidth>('unknown');
   const split = !unifiedOnly && preference === 'split' && band === 'wide';
   const restore = useRef<ReturnType<typeof rememberWrapLine>>(undefined);
@@ -185,12 +230,33 @@ export function useReviewLayout(pane: RefObject<HTMLDivElement | null>, active: 
         changeWrap(readReviewWrap());
       }
     };
+    let stopSelection: (() => void) | undefined;
+    const clearSelectionTracking = () => {
+      stopSelection?.();
+      stopSelection = undefined;
+    };
+    const selectionChanged = () => {
+      clearSelectionTracking();
+      applyWrap();
+      if (active && pane.current && !drag?.isConnected) {
+        stopSelection = trackReviewSelection(pane.current, selectionViewport.current);
+      }
+    };
     const down = (event: PointerEvent) => {
       if (event.button === 0 && event.target instanceof Element && pane.current?.contains(event.target)) {
         drag = event.target.closest(source);
+        if (drag) clearSelectionTracking();
       }
     };
-    const release = () => { drag = null; applyWrap(); };
+    const release = (event: Event) => {
+      const wasDragging = !!drag;
+      drag = null;
+      if (wasDragging && event.type === 'pointerup') selectionChanged();
+      else {
+        if (event.type !== 'pointerup') clearSelectionTracking();
+        applyWrap();
+      }
+    };
     const read = (event: StorageEvent) => {
       if (event.key === REVIEW_WRAP_KEY || event.key === null) {
         // Don't move code under a drag in this window.
@@ -202,22 +268,23 @@ export function useReviewLayout(pane: RefObject<HTMLDivElement | null>, active: 
         setPreference(readReviewLayout());
       }
     };
-    applyWrap();
+    selectionChanged();
     window.addEventListener('storage', read);
     window.addEventListener('pointerdown', down, true);
     window.addEventListener('pointerup', release, true);
     window.addEventListener('pointercancel', release, true);
     window.addEventListener('blur', release);
-    document.addEventListener('selectionchange', applyWrap);
+    document.addEventListener('selectionchange', selectionChanged);
     return () => {
       window.removeEventListener('storage', read);
       window.removeEventListener('pointerdown', down, true);
       window.removeEventListener('pointerup', release, true);
       window.removeEventListener('pointercancel', release, true);
       window.removeEventListener('blur', release);
-      document.removeEventListener('selectionchange', applyWrap);
+      document.removeEventListener('selectionchange', selectionChanged);
+      clearSelectionTracking();
     };
-  }, [pane, wrap, split]);
+  }, [active, pane, wrap, split, revision]);
 
   useLayoutEffect(() => {
     const node = pane.current;
@@ -227,7 +294,8 @@ export function useReviewLayout(pane: RefObject<HTMLDivElement | null>, active: 
     let frame: number | null = null;
     const measure = (width: number) => {
       if (!live) return;
-      resizeHit.current?.();
+      findViewport.current.resize?.();
+      selectionViewport.current.resize?.();
       if (node.closest('.is-dock-resizing') || hasCodeSelection(node)) {
         deferred = width;
         return;
@@ -279,5 +347,8 @@ export function useReviewLayout(pane: RefObject<HTMLDivElement | null>, active: 
     changeWrap(!wrap);
     if (!saveReviewWrap(!wrap)) emitToast('info', 'Could not remember line wrapping. This view still changed.');
   };
-  return { pane, resizeHit, preferred: preference === 'split', split, toggle, wrapped: split || wrap, toggleWrap };
+  return {
+    pane, findViewport, selectionViewport, preferred: preference === 'split', split, toggle,
+    wrapped: split || wrap, toggleWrap,
+  };
 }

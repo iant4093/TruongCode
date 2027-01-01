@@ -429,6 +429,89 @@ describe('ReviewPanel diff navigation', () => {
     });
   });
 
+  describe('native Review selection during a resize', () => {
+    afterEach(() => { vi.unstubAllGlobals(); });
+
+    async function selectedRange(drag = false) {
+      await renderPanel();
+      const diff = pane();
+      diff.style.overflowY = 'auto';
+      diff.focus();
+      let height = 300;
+      Object.defineProperties(diff, { offsetHeight: { get: () => height }, clientHeight: { get: () => height } });
+      diff.getBoundingClientRect = () => new DOMRect(0, 0, 500, height);
+      const lines = diff.querySelector<HTMLElement>('.diff-lines')!;
+      lines.getBoundingClientRect = () => new DOMRect(0, 30, 500, 600);
+      const heading = diff.querySelector<HTMLElement>('.review-diff-head')!;
+      Object.defineProperty(heading, 'offsetHeight', { value: 30 });
+      const disconnect = vi.fn();
+      let notify: (() => void) | undefined;
+      vi.stubGlobal('ResizeObserver', class {
+        constructor(private readonly resize: () => void) {}
+        observe(node: HTMLElement) { if (node === heading) notify = this.resize; }
+        disconnect() { disconnect(); }
+      });
+      const text = document.createTreeWalker(lines.querySelector('.diff-text')!, NodeFilter.SHOW_TEXT, {
+        acceptNode: node => (node.textContent?.length ?? 0) >= 5 ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP,
+      }).nextNode()!;
+      if (drag) act(() => {
+        text.parentElement!.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+      });
+      const selection = document.getSelection()!;
+      selection.setBaseAndExtent(text, 5, text, 1);
+      const source = selection.getRangeAt(0);
+      const clone = source.cloneRange.bind(source);
+      source.cloneRange = () => {
+        const point = clone();
+        point.getBoundingClientRect = () => new DOMRect(100, 215 - diff.scrollTop, 0, 18);
+        return point;
+      };
+      act(() => { document.dispatchEvent(new Event('selectionchange')); });
+      const resize = (h: number) => {
+        height = h;
+        act(() => notify?.());
+      };
+      return { diff, resize, text, selection, disconnect, observing: () => !!notify };
+    }
+
+    it('follows only the previously visible focus endpoint, respects a manual scroll and retires on file switch', async () => {
+      const { diff, resize, text, selection, disconnect } = await selectedRange();
+      expect(diff.scrollTop).toBe(0);
+      resize(160);
+      expect(diff.scrollTop).toBe(129);
+      expect(document.activeElement).toBe(diff);
+      expect(selection.anchorNode).toBe(text);
+      expect(selection.focusNode).toBe(text);
+      expect([selection.anchorOffset, selection.focusOffset]).toEqual([5, 1]);
+      diff.scrollTop = 0;
+      diff.dispatchEvent(new Event('scroll'));
+      resize(138);
+      expect(diff.scrollTop).toBe(0);
+      act(() => next().click());
+      expect(disconnect).toHaveBeenCalled();
+      diff.scrollTop = 14;
+      resize(118);
+      expect(diff.scrollTop).toBe(14);
+    });
+
+    it('waits for pointer release and cancels when the selection or keyboard owner changes', async () => {
+      const { diff, resize, selection, disconnect, observing } = await selectedRange(true);
+      expect(observing()).toBe(false);
+      act(() => { window.dispatchEvent(new Event('pointerup')); });
+      expect(observing()).toBe(true);
+      next().focus();
+      expect(disconnect).toHaveBeenCalled();
+      resize(160);
+      expect(diff.scrollTop).toBe(0);
+      expect(document.activeElement).toBe(next());
+      selection.removeAllRanges();
+      act(() => { document.dispatchEvent(new Event('selectionchange')); });
+      expect(disconnect).toHaveBeenCalled();
+      resize(119);
+      expect(diff.scrollTop).toBe(0);
+    });
+  });
+
   it('remembers an explicit choice by path across closes and remounts without restoring filters or Find', async () => {
     const owner = { workspacePath: '/project', sessionCreatedAt: 14, fileMemory: new Map() };
     await renderPanel(owner);

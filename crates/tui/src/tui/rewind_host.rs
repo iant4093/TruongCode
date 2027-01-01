@@ -325,6 +325,7 @@ impl Host {
             .begin_retained_replay(session, replay, &self.runtime.repository, || {
                 super::excerpt_host::reference_protection(&self.runtime, &self.secret_store).ok()
             });
+        self.state.saved_goal = super::goal_host::saved(&self.runtime, session);
         self.state.set_model(&self.runtime.model.id);
         self.state.set_active_agent(self.active_agent.clone());
         self.refresh_agent_choices();

@@ -762,3 +762,216 @@ it('isolates the reply menu from the transcript and revokes its selection on per
   expect(find('[role=alertdialog] .permission-target').textContent).toBe('Review this request first');
   checkPrivate();
 });
+
+it.each(['request', 'save'])('closes the %s text menu before leaving the containing review on Escape', async stage => {
+  await mount();
+  await type(field(), parked);
+  await type(field(), '/btw ' + question);
+  await key(field(), 'Enter');
+  await click('Review request');
+  if (stage === 'save') {
+    await click('Ask once');
+    await act(async () => finish!('PRIVATE answer'));
+    await click('Review save');
+  }
+  const dialog = modal();
+  const literal = dialog.querySelector('pre')!;
+  literal.focus();
+  document.getSelection()!.selectAllChildren(literal);
+  await act(async () => {
+    literal.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 14, clientY: 80 }));
+  });
+  expect(getContextMenuRequest()?.anchor).toBe(literal);
+  await key(document.activeElement!, 'Escape');
+  expect(getContextMenuRequest()).toBeNull();
+  expect(document.activeElement).toBe(literal);
+  expect(modal()).toBe(dialog);
+  expect(calls('cancel_aside')).toHaveLength(0);
+  await key(literal, 'Escape');
+  if (stage === 'save') {
+    expect(modal().dataset.aside).toBe('answer');
+    expect(calls('cancel_aside')).toHaveLength(0);
+    await key(document.activeElement!, 'Escape');
+  }
+  expect(modal()).toBeNull();
+  expect(calls('prepare_aside')).toHaveLength(1);
+  expect(calls('ask_aside')).toHaveLength(stage === 'save' ? 1 : 0);
+  expect(calls('save_aside_thread')).toHaveLength(0);
+  expect(calls('cancel_aside')).toHaveLength(1);
+  expect(field().value).toBe(parked);
+  checkPrivate();
+});
+
+// JSDOM cannot generate trusted Edit commands. Invoke only the current
+// region's own handler with a private event, without sending clipboard input.
+it.each(['ctrlKey', 'metaKey', 'native'])('keeps %s Select All with the old review after the menu loses focus', async mode => {
+  await mount();
+  await type(field(), parked);
+  await type(field(), '/btw ' + question);
+  await key(field(), 'Enter');
+  const nativeSelection = mode === 'native';
+  const target = nativeSelection ? document : document.body;
+  const registrations = vi.spyOn(target, 'addEventListener');
+  const focused = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  try {
+    await click('Review request');
+    const handler = registrations.mock.calls.filter(([name]) => name === (nativeSelection ? 'selectstart' : 'keydown')).at(-1)?.[1];
+    if (typeof handler !== 'function') throw new Error('Missing review selection handler');
+    const request = modal().querySelector('pre')!;
+    const selection = document.getSelection()!;
+    const dismiss = async () => {
+      request.focus();
+      selection.selectAllChildren(request);
+      await act(async () => {
+        request.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      });
+      expect(document.activeElement?.closest('[data-context-menu]')).toBeTruthy();
+      await act(async () => window.dispatchEvent(new Event('blur')));
+      expect(selection.isCollapsed).toBe(true);
+      expect(getContextMenuRequest()).toBeNull();
+      expect(document.activeElement).toBe(document.body);
+    };
+    const select = (extra = {}) => {
+      const preventDefault = vi.fn();
+      const event: Partial<KeyboardEvent> = {
+        target: document.body, isTrusted: true, cancelable: true, preventDefault, stopPropagation: vi.fn(),
+        key: 'a', ctrlKey: mode === 'ctrlKey', metaKey: mode === 'metaKey', getModifierState: () => false, ...extra,
+      };
+      handler.call(target, event as KeyboardEvent);
+      return preventDefault.mock.calls.length;
+    };
+    await dismiss();
+    expect(select({ isTrusted: false })).toBe(0);
+    expect(select({ target: field() })).toBe(0);
+    focused.mockReturnValue(false);
+    expect(select()).toBe(0);
+    focused.mockReturnValue(true);
+    expect(select()).toBe(1);
+    expect(document.activeElement).toBe(request);
+    expect(selection.toString()).toBe(request.textContent);
+    await dismiss();
+    await click('Edit');
+    expect(request.isConnected).toBe(false);
+    expect(select()).toBe(0);
+    expect(selection.isCollapsed).toBe(true);
+    expect(calls('ask_aside')).toHaveLength(0);
+    checkPrivate();
+  } finally {
+    registrations.mockRestore();
+    focused.mockRestore();
+  }
+});
+
+it('isolates the prompt menu and dismisses it before the underlying answer with the editor intact', async () => {
+  await mount();
+  await type(field(), parked);
+  await type(field(), '/btw ' + question);
+  await key(field(), 'Enter');
+  await click('Review request');
+  await click('Ask once');
+  await act(async () => finish!('PRIVATE answer'));
+  const dialog = modal();
+  const prompt = dialog.querySelector<HTMLElement>('.aside-prompt')!;
+  const select = document.getSelection()!;
+  prompt.focus();
+  select.selectAllChildren(prompt);
+  await act(async () => {
+    prompt.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 15, clientY: 20 }));
+  });
+  expect(getContextMenuRequest()?.anchor).toBe(prompt);
+  await key(document.activeElement!, 'Escape');
+  expect(getContextMenuRequest()).toBeNull();
+  expect(document.activeElement).toBe(prompt);
+  expect(select.toString()).toBe(question);
+  expect(modal()).toBe(dialog);
+  await key(prompt, 'Escape');
+  expect(modal()).toBeNull();
+  expect(select.isCollapsed).toBe(true);
+  expect(field().value).toBe(parked);
+  expect(calls('ask_aside')).toHaveLength(1);
+  expect(calls('save_aside_thread')).toHaveLength(0);
+  checkPrivate();
+});
+
+it('keeps a newer answer menu and selection when the prior question menu retires', async () => {
+  await mount();
+  await type(field(), parked);
+  await type(field(), '/btw ' + question);
+  await key(field(), 'Enter');
+  await click('Review request');
+  await click('Ask once');
+  await act(async () => finish!('PRIVATE answer'));
+  const dialog = modal();
+  const prompt = dialog.querySelector<HTMLElement>('.aside-prompt')!;
+  const answer = dialog.querySelector<HTMLElement>('[data-side-answer]')!;
+  const select = document.getSelection()!;
+  const show = async (node: HTMLElement) => {
+    node.focus();
+    select.selectAllChildren(node);
+    await act(async () => {
+      node.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 15, clientY: 20 }));
+    });
+    expect(getContextMenuRequest()?.anchor).toBe(node);
+    return getContextMenuRequest()!;
+  };
+  const old = await show(prompt);
+  await act(async () => hideContextMenu());
+  const active = await show(answer);
+  const item = document.activeElement;
+  expect(item?.closest('[data-context-menu]')).toBeTruthy();
+  old.restoreFocus!();
+  expect(document.activeElement).toBe(item);
+  expect(getContextMenuRequest()).toBe(active);
+  expect(old.textActions!.nativeCopy()).toBeUndefined();
+  await key(item!, 'Escape');
+  old.restoreFocus!();
+  expect(document.activeElement).toBe(answer);
+  expect(select.toString()).toBe('PRIVATE answer');
+  expect(answer.contains(select.anchorNode)).toBe(true);
+  expect(getContextMenuRequest()).toBeNull();
+  expect(calls('ask_aside')).toHaveLength(1);
+  checkPrivate();
+});
+
+it.each(['panel', 'anchor', 'geometry', 'inside', 'wheel', 'hidden'])(
+  'keeps only a delayed panel scroll and dismisses a side selection menu on %s changes',
+  async change => {
+    await mount();
+    await type(field(), parked);
+    await type(field(), '/btw ' + question);
+    await key(field(), 'Enter');
+    await click('Review request');
+    await click('Ask once');
+    await act(async () => finish!('PRIVATE answer\n\n| Name | Entry |\n| --- | --- |\n| Code | Sample |'));
+    const dialog = modal();
+    const frame = dialog.querySelector<HTMLElement>('.aside-body')!;
+    const region = dialog.querySelector<HTMLElement>('[data-side-answer]')!;
+    const table = region.querySelector('table')!;
+    frame.scrollTop = 70;
+    const top = 82;
+    region.getBoundingClientRect = () => new DOMRect(15, top, 240, 180);
+    region.focus();
+    await act(async () => {
+      region.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 22, clientY: 89 }));
+    });
+    const request = getContextMenuRequest()!;
+    expect(request.anchor).toBe(region);
+    expect(document.activeElement?.closest('[data-context-menu]')).toBeTruthy();
+    await act(async () => frame.dispatchEvent(new Event('scroll')));
+    expect(getContextMenuRequest()).toBe(request);
+    if (change === 'panel') frame.scrollTop++;
+    if (change === 'anchor') region.scrollLeft++;
+    if (change === 'geometry') region.getBoundingClientRect = () => new DOMRect(15, top + 1, 240, 180);
+    if (change === 'hidden') region.hidden = true;
+    if (change === 'inside') table.scrollLeft = 10;
+    await act(async () => {
+      const target = change === 'inside' ? table : frame;
+      target.dispatchEvent(new Event(change === 'wheel' ? 'wheel' : 'scroll'));
+    });
+    expect(getContextMenuRequest()).toBeNull();
+    expect(request.textActions!.nativeCopy()).toBeUndefined();
+    expect(modal()).toBe(dialog);
+    expect(calls('ask_aside')).toHaveLength(1);
+    checkPrivate();
+  },
+);

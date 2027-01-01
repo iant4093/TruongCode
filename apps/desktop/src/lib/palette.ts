@@ -152,6 +152,9 @@ export type PaletteCommandId =
   | 'side-question'
   | 'show-working-plan'
   | 'manage-goal'
+  | 'clear-goal'
+  | 'pause-goal'
+  | 'resume-goal'
   | 'view-context-usage'
   | 'toggle-compaction'
   | 'collapse-group'
@@ -234,7 +237,11 @@ export interface PaletteCommandInput {
   backgroundShortcut?: boolean;
   sideQuestion?: { blocked?: string };
   workingPlan?: { blocked?: string };
-  goal?: { blocked?: string };
+  goal?: {
+    blocked?: string;
+    changeBlocked?: string;
+    status?: 'running' | 'paused' | 'complete';
+  };
   contextUsage?: { blocked?: string };
   compaction?: { open?: boolean; blocked?: string };
   pinnedTools?: { blocked?: string };
@@ -882,6 +889,21 @@ export function paletteCommands(input: PaletteCommandInput): PaletteCommand[] {
   if (input.goal) {
     add('manage-goal', 'Manage goal…', 'Review an objective, check progress, pause, resume or clear',
       ['/goal', 'objective', 'progress', 'resume', 'pause'], undefined, input.goal.blocked ?? locked);
+    if (!primaryOnly && input.goal.status) {
+      const blocked = input.goal.blocked ?? locked;
+      if (input.goal.status === 'running') {
+        add('pause-goal', 'Pause goal…', 'Check the running goal before pausing',
+          ['/goal pause', 'goal.pause', 'stop objective'], undefined, blocked);
+      } else {
+        const change = blocked ?? busyReason ?? input.goal.changeBlocked;
+        if (input.goal.status === 'paused') {
+          add('resume-goal', 'Resume goal…', 'Review a new budget for the paused goal',
+            ['/goal resume', 'goal.resume', 'continue objective'], undefined, change);
+        }
+        add('clear-goal', 'Clear goal…', 'Review removing the saved goal and keeping the chat',
+          ['/goal clear', 'goal.clear', 'dismiss', 'reached', 'remove objective'], undefined, change);
+      }
+    }
   }
   if (input.sideQuestion) {
     add('side-question', 'Ask a side question', 'Review a one-time request without adding it to this chat',
@@ -978,6 +1000,13 @@ export function filterPaletteCommands(
   const matches = matchLabel(query);
   const filtered = commands.filter(({ id, label, description, keywords }) =>
     matches([id, label, description, ...keywords].join(' ')));
+  // Prefer the named review without crowding out Manage for generic goal queries.
+  const action = /^(?:\/?goal[ .](clear|pause|resume)|(clear|pause|resume) goal)$/.exec(needle);
+  if (action) {
+    const id = (action[1] ?? action[2]) + '-goal';
+    const first = filtered.find(c => c.id === id);
+    if (first) return [first, ...filtered.filter(c => c !== first)];
+  }
   // The exact OpenCode command takes precedence over partial sidebar matches.
   if (needle === 'side') {
     return [...filtered.filter(c => c.id === 'toggle-dock'), ...filtered.filter(c => c.id !== 'toggle-dock')];

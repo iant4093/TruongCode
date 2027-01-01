@@ -1,5 +1,20 @@
 import { chordFromEvent, fixedTabIndex, paneTabAlias, type EffectiveKeymap } from './keymap';
 
+function tabStep(chord: string, keymap: EffectiveKeymap) {
+  const action = keymap.byChord[chord] ?? paneTabAlias(chord, keymap);
+  return action === 'nextTab' ? 1 : action === 'prevTab' ? -1 : null;
+}
+
+/** Inside a shell only the pane-specific bracket chords can switch tabs.
+ * Keep normal application shortcuts, layout text and leader mode out of it. */
+export function terminalPaneStep(event: KeyboardEvent, keymap: EffectiveKeymap) {
+  if (event.defaultPrevented || !event.shiftKey || event.altKey || event.getModifierState?.('AltGraph') ||
+      keymap.bindings.terminalLeader.length || !['[', ']', '{', '}'].includes(event.key)) return null;
+  const chord = chordFromEvent(event, keymap.isMac);
+  if (chord !== 'Mod+Shift+[' && chord !== 'Mod+Shift+]') return null;
+  return tabStep(chord, keymap);
+}
+
 /** Only for the tab buttons. An absent numbered position is still handled
  * by the strip. The terminal input and name editor never call this resolver. */
 export function terminalTabIndex(
@@ -12,9 +27,9 @@ export function terminalTabIndex(
   if (position !== null) return position === 8 ? count - 1 : position;
   const chord = chordFromEvent(event, keymap.isMac);
   if (!chord) return null;
-  const step = keymap.byChord[chord] ?? paneTabAlias(chord, keymap);
-  if (step !== 'nextTab' && step !== 'prevTab') return null;
-  return active < 0 || count < 1 ? -1 : (active + count + (step === 'nextTab' ? 1 : -1)) % count;
+  const step = tabStep(chord, keymap);
+  if (!step) return null;
+  return active < 0 || count < 1 ? -1 : (active + count + step) % count;
 }
 
 export function terminalTabShortcuts(index: number, count: number, keymap?: EffectiveKeymap) {

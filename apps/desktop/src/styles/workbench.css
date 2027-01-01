@@ -38680,7 +38680,17 @@ body > .chat-window-close {
   padding: 3px 7px;
   font-size: inherit;
 }
-.side-question .aside-prompt { white-space: pre-wrap; }
+.side-question .aside-prompt { white-space: break-spaces; overflow-wrap: anywhere; }
+.side-question .aside-prompt:focus-visible { outline: 1px solid var(--info-text); outline-offset: 2px; }
+.side-question .aside-prompt-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 6px;
+  margin-top: 8px;
+}
+.side-question .aside-prompt-row .aside-error { grid-column: 1 / -1; }
+.side-question .aside-prompt-row .icon-button { width: 24px; height: 24px; }
 .side-question .aside-transcript { margin-top: 12px; }
 .side-question .aside-transcript > ol { padding: 0; margin: 0; list-style: none; }
 .side-question .aside-transcript > ol > li { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border-subtle); }

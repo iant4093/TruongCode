@@ -598,7 +598,8 @@ export function ReviewPanel({
   // Read-only diffs share presentation only, never the live file's ref,
   // callback targets or comment and copy actions.
   const savedDiffRef = useRef<HTMLDivElement | null>(null);
-  const layout = useReviewLayout(open ? diffRef : savedDiffRef, open && phase === 'ready', !open);
+  const contentRevision = useMemo(() => Symbol(), [view, review, selectedPath, refreshKey, reloadKey]);
+  const layout = useReviewLayout(open ? diffRef : savedDiffRef, open && phase === 'ready', !open, contentRevision);
 
   useLayoutEffect(() => {
     if (fileMemory) retireReviewChoices(fileMemory, owner);
@@ -868,7 +869,7 @@ export function ReviewPanel({
   const readySelection = canOpenFile && !!selectedPath && !collapsedPaths.has(selectedPath) &&
     loadedFor.current?.refreshKey === refreshKey && loadedFor.current?.reloadKey === reloadKey;
   const selectionScope = useMemo(() => readySelection ? Symbol() : null,
-    [readySelection, view, review, selectedPath, layout.split, refreshKey, reloadKey]);
+    [readySelection, contentRevision, layout.split]);
   const selectionQuote = capture?.scope === selectionScope ? capture.quote : null;
   const selectionActivation = useReviewActivation(useMemo(() => Symbol(), [selectionScope, selectionQuote]));
 
@@ -1821,28 +1822,32 @@ export function ReviewPanel({
   const marks = match && match.row.file === selected ? match.marks : undefined;
   const overviewRevision = useMemo(() => Symbol(), [view, review, selected, displayDiff,
     layout.preferred, layout.split, layout.wrapped, marks, visibleThreads, showComments, expandedResolved]);
-  const lastDisplay = useRef<{ wrapped: boolean; split: boolean; visible?: boolean }>({
-    wrapped: layout.wrapped, split: layout.split,
-  });
+  const lastDisplay = useRef({ wrapped: layout.wrapped, split: layout.split });
   useLayoutEffect(() => {
     const pane = layout.pane.current;
     const previous = lastDisplay.current;
     const reflow = layout.wrapped !== previous.wrapped || layout.split !== previous.split;
-    const display = {
-      wrapped: layout.wrapped, split: layout.split, resize: layout.resizeHit, visible: reflow ? previous.visible : undefined,
-    };
-    lastDisplay.current = display;
+    lastDisplay.current = { wrapped: layout.wrapped, split: layout.split };
+    const display = layout.findViewport.current;
+    if (!reflow) display.visible = undefined;
     if (!pane || (open && selectedCollapsed) || (!reflow && (!open || !marks))) return;
-    // A display-only change keeps both the live range and comment caret.
+    // The selection owns a display change unless the user scrolled away.
+    // Keep watching Find too, so clearing the range needs no fresh search.
     const selection = reflow ? reviewSelectionAnchor(pane, layout.wrapped) : undefined;
+    if (selection) {
+      if (layout.selectionViewport.current.visible !== false) {
+        positionReviewHit(pane, selection.hit, selection.bounds);
+      }
+      if (!open || !marks) return;
+      display.visible = false;
+    }
     const editor = open ? textareaRef.current : null;
-    let hit = selection?.hit ?? null;
-    if (!hit && (!open || marks)) hit = pane.querySelector<HTMLElement>(open
-      ? '[data-review-anchor] [data-review-current]' : '[data-review-current]');
+    let hit = !open || marks ? pane.querySelector<HTMLElement>(open
+      ? '[data-review-anchor] [data-review-current]' : '[data-review-current]') : null;
     if (!hit && editor === document.activeElement && pane.contains(editor)) hit = editor;
     if (!hit) return;
-    return positionReviewHit(pane, hit, selection?.bounds, open && marks && !selection ? display : undefined);
-  }, [open, marks, selectedCollapsed, layout.wrapped, layout.split, layout.pane, layout.resizeHit]);
+    return positionReviewHit(pane, hit, undefined, open && marks ? display : undefined);
+  }, [open, marks, selectedCollapsed, layout.wrapped, layout.split, layout.pane, layout.findViewport, layout.selectionViewport]);
   const chooseFile = (path: string) => {
     if (pinnedComment) return;
     find.dismiss();

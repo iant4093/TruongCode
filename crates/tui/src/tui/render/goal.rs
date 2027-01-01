@@ -98,13 +98,24 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu, mouse: bool) -> Paint {
             } else if active {
                 ("Goal running · /goal", "P Pause · Esc Close")
             } else if complete {
-                ("Goal complete · /goal", "N New · C Clear · Esc Close")
+                (
+                    "Goal complete · /goal",
+                    if columns >= 32 {
+                        "N New · C Clear (X) · Esc Close"
+                    } else {
+                        "N New · C Clear · Esc Close"
+                    },
+                )
             } else if columns < 38 {
                 ("Goal paused · /goal", "R Resume · N New · C Clear")
             } else {
                 (
                     "Goal paused · /goal",
-                    "R Resume · N New · C Clear · Esc Close",
+                    if columns >= 43 {
+                        "R Resume · N New · C Clear (X) · Esc Close"
+                    } else {
+                        "R Resume · N New · C Clear · Esc Close"
+                    },
                 )
             }
         }

@@ -502,7 +502,7 @@ impl TurnGoal for ApprovedGoal {
         if !self.protected()
             || !self
                 .repo
-                .compare_exchange_goal(&owner, Some(previous.revision), Some(&next))
+                .save_goal_progress(&owner, previous.revision, &next)
                 .unwrap_or(false)
         {
             return false;

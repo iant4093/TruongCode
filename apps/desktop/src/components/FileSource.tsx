@@ -9,6 +9,7 @@ import { clusterAt, graphemes } from '../lib/grapheme';
 import {
   FLAT_SOURCE_LINES, SOURCE_GROUP_SIZE, SOURCE_RUN_SIZE, sourceGroup, sourceRow, sourceRunRange, sourceRuns,
 } from '../lib/sourceRanges';
+import { useSourceViewport } from '../lib/sourceViewport';
 import { reviewLanguageForPath, tokenizeLines } from '../lib/reviewHighlight';
 import { HighlightedLine, useCodeHighlight } from './CodeTokens';
 import { beginSyntaxPointer, useSyntaxPaint } from '../lib/syntaxPointer';
@@ -683,38 +684,6 @@ export function FileSource({
     (jump === referenceEnd ? 'Line ' + jump : 'Lines ' + jump + '–' + referenceEnd) + ' highlighted' +
     (referenceEnd === targetEnd ? '' : ' (requested through ' + targetEnd + ')');
   const previousFile = useRef(file);
-  // Jump once on opening. A subsequent disk refresh or a selection must
-  // never move keyboard focus back to this line or silently quote it.
-  useLayoutEffect(() => {
-    if (!jump) return;
-    const row = sourceRow(root.current, jump);
-    if (!row) return;
-    row.scrollIntoView?.({ block: 'center', inline: 'nearest' });
-    if (!passiveJump && (!context?.comments?.reveal || !document.activeElement?.closest('[data-source-reveal]'))) {
-      (row.querySelector('button') ?? row).focus({ preventScroll: true });
-    }
-  }, []);
-  // A symbol is a visual destination in this snapshot, never a quote,
-  // comment selection, path to follow or reason to re-read the file.
-  useLayoutEffect(() => {
-    if (!symbolJump || symbolJump.file !== file || suspended || editingComment || !symbolJump.current()) return;
-    const row = sourceRow(root.current, symbolJump.line);
-    if (!row) return;
-    if (symbolJump.clearSelection) {
-      // Only a confirmed definition move consumes the lookup selection.
-      // Never leave Add to chat armed on the previous symbol.
-      if (root.current && selectedSourceRange(root.current)) document.getSelection()?.removeAllRanges();
-      setSelection(null);
-    }
-    setFromOutline(true);
-    setRequestedLine(symbolJump.line);
-    setCursor(symbolJump.line);
-    setColumn(symbolJump.column <= (lines[symbolJump.line - 1]?.length ?? 0) ? symbolJump.column : undefined);
-    row.scrollIntoView?.({ block: 'center', inline: 'nearest' });
-    const button = row.querySelector('button');
-    if (!button) row.tabIndex = -1;
-    (button ?? row).focus({ preventScroll: true });
-  }, [symbolJump]);
   const start = selection ? Math.min(selection.anchor, selection.focus) : 0;
   const end = selection ? Math.max(selection.anchor, selection.focus) : 0;
   const label = start === end ? String(start) : start + '–' + end;
@@ -750,6 +719,41 @@ export function FileSource({
   function currentRead() {
     return activeRead.current?.id === read && activeRead.current.available();
   }
+  useSourceViewport(root, read, !suspended && !refreshing && !editingComment, wrapLines,
+    button => currentRead() && (button ? !!gutterLine(button) && !!sameGutterOwner() : !!sourceReady()));
+
+  // Jump once on opening. A subsequent disk refresh or a selection must
+  // never move keyboard focus back to this line or silently quote it.
+  useLayoutEffect(() => {
+    if (!jump) return;
+    const row = sourceRow(root.current, jump);
+    if (!row) return;
+    row.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+    if (!passiveJump && (!context?.comments?.reveal || !document.activeElement?.closest('[data-source-reveal]'))) {
+      (row.querySelector('button') ?? row).focus({ preventScroll: true });
+    }
+  }, []);
+  // A symbol is a visual destination in this snapshot, never a quote,
+  // comment selection, path to follow or reason to re-read the file.
+  useLayoutEffect(() => {
+    if (!symbolJump || symbolJump.file !== file || suspended || editingComment || !symbolJump.current()) return;
+    const row = sourceRow(root.current, symbolJump.line);
+    if (!row) return;
+    if (symbolJump.clearSelection) {
+      // Only a confirmed definition move consumes the lookup selection.
+      // Never leave Add to chat armed on the previous symbol.
+      if (root.current && selectedSourceRange(root.current)) document.getSelection()?.removeAllRanges();
+      setSelection(null);
+    }
+    setFromOutline(true);
+    setRequestedLine(symbolJump.line);
+    setCursor(symbolJump.line);
+    setColumn(symbolJump.column <= (lines[symbolJump.line - 1]?.length ?? 0) ? symbolJump.column : undefined);
+    row.scrollIntoView?.({ block: 'center', inline: 'nearest' });
+    const button = row.querySelector('button');
+    if (!button) row.tabIndex = -1;
+    (button ?? row).focus({ preventScroll: true });
+  }, [symbolJump]);
   const activeSelection = useRef<SourceRange | null>(null);
   const selectionOwner = useRef<{ selection: SourceRange; read: symbol; current?: () => boolean } | null>(null);
   useLayoutEffect(() => {

@@ -6,7 +6,7 @@ use crate::{
 };
 use futures::StreamExt;
 use serde::Deserialize;
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 use uuid::Uuid;
 
 /// Objective limit in Unicode scalar values.
@@ -71,6 +71,11 @@ pub(super) struct ActiveGoal<'a> {
     tools: usize,
     failed: bool,
     last_reason: String,
+    continuation_due: bool,
+    summary: Option<Uuid>,
+    // Approved turn only. Anchor the reminder to its last input row so
+    // the next tool step can extend the same provider-visible history.
+    reminders: HashMap<Uuid, Message>,
 }
 
 pub(super) struct Proposal {
@@ -116,6 +121,9 @@ impl<'a> ActiveGoal<'a> {
             tools: 0,
             failed: false,
             last_reason: String::new(),
+            continuation_due: false,
+            summary: None,
+            reminders: HashMap::new(),
         })
     }
 
@@ -130,7 +138,7 @@ impl<'a> ActiveGoal<'a> {
         self.failed |= failed;
     }
 
-    pub(super) fn describe(&self, request: &mut CompletionRequest) {
+    pub(super) fn describe(&mut self, request: &mut CompletionRequest, submitted: Option<Uuid>) {
         // Never promote an objective, a tool result or a reviewer's suggested
         // action into system instructions. This reminder is request-local.
         request.system_prompt.insert_str(
@@ -141,22 +149,61 @@ impl<'a> ActiveGoal<'a> {
                 "Explain what was checked and any remaining work in the final answer.\n\n"
             ),
         );
-        let visible = request.messages.iter().any(|msg| {
-            msg.role == Role::User
-                && matches!(msg.parts.as_slice(),
-                [MessagePart::Text { text }] if text == self.host.objective())
-        });
-        if !visible
-            || (self.rounds != 0
-                && request
-                    .messages
-                    .last()
-                    .is_some_and(|m| m.role == Role::Assistant))
-        {
-            let objective = self.host.objective();
-            request.messages.push(Message::text(self.host.session_id(), Role::User,
-                format!("Continue the same approved goal. Check what remains and verify the result. Original objective:\n{objective}"), now_millis()));
+        // Both native checkpoints and text summaries replace a history
+        // prefix. Keep a single objective in this window and never infer
+        // that a different message with identical text owns the approval.
+        let summary = request
+            .messages
+            .first()
+            .filter(|row| super::view::summary_row(row))
+            .map(|row| row.id);
+        if self.summary != summary {
+            self.summary = summary;
+            self.reminders.clear();
         }
+        let restore = self.reminders.is_empty()
+            && !request.messages.iter().any(|row| {
+                Some(row.id) == submitted
+                    && row.role == Role::User
+                    && matches!(row.parts.as_slice(),
+                    [MessagePart::Text { text }] if text == self.host.objective())
+            });
+        let resume = std::mem::take(&mut self.continuation_due);
+        if restore || resume {
+            let mut note = String::from(
+                "Continue the same approved goal. Check what remains and verify the result.",
+            );
+            if restore {
+                note.push_str(" Original objective:\n");
+                note.push_str(self.host.objective());
+            }
+            let reminder = Message::text(self.host.session_id(), Role::User, note, now_millis());
+            if let Some(row) = request.messages.last() {
+                self.reminders.insert(row.id, reminder);
+            } else {
+                request.messages.push(reminder);
+            }
+        } else if self.reminders.is_empty() {
+            return;
+        }
+        // At most one small nudge per approved check, plus a single
+        // post-compaction reminder. Never write them into the transcript.
+        if !self.reminders.is_empty() {
+            let rows = std::mem::take(&mut request.messages);
+            request.messages.reserve(rows.len() + self.reminders.len());
+            for row in rows {
+                let after = self.reminders.get(&row.id);
+                request.messages.push(row);
+                if let Some(reminder) = after {
+                    request.messages.push(reminder.clone());
+                }
+            }
+        }
+        request.prompt_cache_breakpoints = super::request::prompt_cache_breakpoints(
+            &self.reviewed.config().model,
+            request.tools.len(),
+            &request.messages,
+        );
     }
 
     fn checkpoint(&self, reason: &'static str) -> GoalProgress {
@@ -184,6 +231,7 @@ impl<'a> ActiveGoal<'a> {
         self.stalls = proposal.progress.stalls;
         self.tools = 0;
         self.last_reason.clone_from(next);
+        self.continuation_due = true;
         true
     }
 

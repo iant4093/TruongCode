@@ -324,6 +324,9 @@ impl SqliteRepository {
             }
         }
         let seq = append_message_row(&tx, message)?;
+        if let Some((_, next)) = goal {
+            goals::link_prompt(&tx, expected.id, &message.id.to_string(), &next.objective)?;
+        }
         if matches!(origin, Origin::Interactive) {
             recall::record(&tx, expected, message, seq)?;
         }

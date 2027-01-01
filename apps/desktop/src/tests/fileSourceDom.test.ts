@@ -209,6 +209,178 @@ describe('Visual source references', () => {
     }
   });
 
+  it('tracks a focused initial line before the user moves the gutter cursor', () => {
+    let height = 240;
+    const bounds = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains('file-viewer-code-wrap')) return new DOMRect(0, 0, 420, height);
+      if (this.matches('[data-line="2"] button.file-viewer-ln')) {
+        return new DOMRect(0, 190 - this.closest('.file-viewer-code-wrap')!.scrollTop, 46, 20);
+      }
+      return new DOMRect();
+    });
+    const resize: (() => void)[] = [];
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(private notify: () => void) {}
+      observe(node: Element) { if (node.matches('.file-viewer-code-wrap')) resize.push(this.notify); }
+      disconnect() {}
+    });
+    try {
+      act(() => root.render(createElement(FileSource, { file, context, initialLine: 2 })));
+      const frame = container.querySelector<HTMLElement>('.file-viewer-code-wrap')!;
+      expect(document.activeElement).toBe(line(2));
+      height = 112;
+      act(() => { for (const notify of resize) notify(); });
+      expect(frame.scrollTop).toBe(144);
+      expect(document.activeElement).toBe(line(2));
+      expect(container.querySelector('[data-selected]')).toBeNull();
+      expect(attach().disabled).toBe(true);
+      expect(add).not.toHaveBeenCalled();
+    } finally {
+      bounds.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each(['focused', 'manual', 'covered', 'stale', 'replaced'])(
+    'tracks only the focused gutter button on resize without moving the code horizontally (%s)', mode => {
+      let current = true;
+      const show = (readRevision: number) => act(() => root.render(createElement(FileSource, {
+        file, context, readRevision, currentSource: () => current,
+      })));
+      show(1);
+      const frame = container.querySelector<HTMLElement>('.file-viewer-code-wrap')!;
+      const button = line(2);
+      let height = 240;
+      frame.getBoundingClientRect = () => new DOMRect(0, 0, 420, height);
+      const bounds = vi.fn(() => new DOMRect(0, 190 - frame.scrollTop, 46, 20));
+      button.getBoundingClientRect = bounds;
+      const disconnect = vi.fn();
+      let resize: (() => void) | undefined;
+      vi.stubGlobal('ResizeObserver', class {
+        constructor(private notify: () => void) {}
+        observe(node: Element) { if (node === frame) resize = this.notify; }
+        disconnect() { disconnect(); }
+      });
+      const modal = document.createElement('dialog');
+      try {
+        act(() => {
+          button.focus();
+          button.click();
+        });
+        const retained = resize!;
+        expect(retained).toBeTypeOf('function');
+        expect(button.getAttribute('aria-pressed')).toBe('true');
+        frame.scrollLeft = 183;
+        if (mode === 'manual') {
+          frame.scrollTop = 300;
+          frame.dispatchEvent(new Event('scroll'));
+        } else if (mode === 'covered') {
+          modal.open = true;
+          document.body.appendChild(modal);
+        } else if (mode === 'stale') current = false;
+        else if (mode === 'replaced') show(2);
+        height = 112;
+        bounds.mockClear();
+        act(() => retained());
+        expect(bounds.mock.calls.length).toBeLessThanOrEqual(2);
+        expect(frame.scrollTop).toBe(mode === 'focused' ? 144 : mode === 'manual' ? 300 : 0);
+        expect(frame.scrollLeft).toBe(183);
+        if (mode === 'replaced') expect(disconnect).toHaveBeenCalled();
+        else {
+          expect(button.getAttribute('aria-pressed')).toBe('true');
+          expect(document.activeElement).toBe(button);
+        }
+        const top = frame.scrollTop;
+        line(3).focus();
+        expect(disconnect).toHaveBeenCalled();
+        height = 80;
+        act(() => retained());
+        expect(frame.scrollTop).toBe(top);
+        expect(document.activeElement).toBe(line(3));
+        expect(add).not.toHaveBeenCalled();
+      } finally {
+        modal.remove();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it.each(['visible', 'manual', 'focus', 'drag', 'replacement'])(
+    'keeps both native endpoints and only follows a visible selection in this read (%s)', mode => {
+      const plain = { ...file, path: 'a.txt', name: 'a.txt', extension: 'txt', language: null };
+      const show = (readRevision: number) => act(() => root.render(createElement(FileSource, {
+        file: plain, context, readRevision,
+      })));
+      show(1);
+      const code = container.querySelector<HTMLElement>('.file-viewer-code')!;
+      const frame = code.parentElement!;
+      let width = 500;
+      let height = 300;
+      frame.getBoundingClientRect = () => new DOMRect(0, 0, width, height);
+      line(1).getBoundingClientRect = () => new DOMRect(0, 0, 44, 20);
+      let resize: (() => void) | undefined;
+      const disconnect = vi.fn();
+      vi.stubGlobal('ResizeObserver', class {
+        constructor(private notify: () => void) {}
+        observe(node: Element) { if (node === frame) resize = this.notify; }
+        disconnect() { disconnect(); }
+      });
+      const selection = document.getSelection()!;
+      try {
+        code.focus();
+        const cells = code.querySelectorAll('code');
+        const anchor = cells[1]!.firstChild!;
+        const focus = cells[0]!.firstChild!;
+        if (mode === 'drag') act(() => {
+          cells[0]!.dispatchEvent(new MouseEvent('pointerdown', { button: 0, bubbles: true }));
+        });
+        selection.setBaseAndExtent(anchor, 4, focus, 2);
+        const range = selection.getRangeAt(0);
+        const clone = range.cloneRange.bind(range);
+        const bounds = vi.fn(() => new DOMRect(420 - frame.scrollLeft, 220 - frame.scrollTop, 0, 16));
+        range.cloneRange = () => {
+          const point = clone();
+          point.getBoundingClientRect = bounds;
+          return point;
+        };
+        act(() => { document.dispatchEvent(new Event('selectionchange')); });
+        if (mode === 'drag') {
+          expect(resize).toBeUndefined();
+          act(() => { window.dispatchEvent(new Event('pointerup')); });
+        }
+        const stale = resize!;
+        expect(stale).toBeTypeOf('function');
+        if (mode === 'manual') {
+          frame.scrollTop = 300;
+          frame.dispatchEvent(new Event('scroll'));
+        }
+        if (mode === 'focus') line(1).focus();
+        if (mode === 'replacement') show(2);
+        const owner = document.activeElement;
+        bounds.mockClear();
+        width = 180;
+        height = 120;
+        act(() => stale());
+        if (mode === 'visible' || mode === 'drag') {
+          expect([frame.scrollTop, frame.scrollLeft]).toEqual([168, 308]);
+          expect(bounds.mock.calls.length).toBeLessThanOrEqual(2);
+          expect(selection.anchorNode).toBe(anchor);
+          expect(selection.focusNode).toBe(focus);
+          expect([selection.anchorOffset, selection.focusOffset]).toEqual([4, 2]);
+          expect(owner).toBe(code);
+        } else {
+          expect([frame.scrollTop, frame.scrollLeft]).toEqual([mode === 'manual' ? 300 : 0, 0]);
+          if (mode !== 'manual') expect(disconnect).toHaveBeenCalled();
+        }
+        expect(document.activeElement).toBe(owner);
+        expect(add).not.toHaveBeenCalled();
+      } finally {
+        selection.removeAllRanges();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
   it.each(['wrapped', 'column', 'manual', 'native', 'gutter', 'stale', 'replaced', 'passive'])(
     'keeps the right Find location across a viewport change (%s)', async mode => {
       const source = { ...file, content: 'prefix needle suffix' };

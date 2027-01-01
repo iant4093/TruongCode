@@ -14581,6 +14581,9 @@ export function App() {
         ...s,
         draft: staged ?? (consumed ? '' : s.draft),
         board: { ...restored, diagnostics: {} },
+        // A committed rewind can remove the prompt that owned a goal.
+        // Redo can also restore progress under a different revision.
+        goalRevision: s.goalRevision + 1,
         rewinding: false,
         rewindTarget: null,
         rewindError: null,
@@ -18610,7 +18613,7 @@ export function App() {
     if (cur.resyncing || sendInFlightRef.current || mcpPromptBusyRef.current) return 'Wait for this chat to finish updating.';
   }
 
-  function showGoal(anchor: HTMLElement | null, slash?: string) {
+  function showGoal(anchor: HTMLElement | null, slash?: string, focus?: 'pause' | 'resume' | 'clear') {
     const cur = ref.current;
     if (cur.goalSession || !workbenchInputAvailable(cur) || cur.paletteOpen ||
         firstSendRef.current || sendInFlightRef.current || mcpPromptBusyRef.current) return;
@@ -18624,7 +18627,7 @@ export function App() {
     const command = slash === undefined ? undefined : cur.draft;
     const saved = goalDrafts.current.get(JSON.stringify(target));
     const entry: GoalSession = {
-      target, command, intent: parsed.intent, generation: cur.composerOwner, tab: cur.preferences.activeTabId,
+      target, command, intent: focus ?? parsed.intent, generation: cur.composerOwner, tab: cur.preferences.activeTabId,
       objective: saved && (saved.command === command || parsed.intent === 'status') ? saved.objective : parsed.objective,
       anchor: anchor ?? document.querySelector('.composer-input'),
     };
@@ -20079,7 +20082,12 @@ export function App() {
 
   function runPaletteCommand(id: PaletteCommandId) {
     const cur = ref.current;
-    if ((id === 'copy-session-id' || id === 'copy-project' || id === 'export-session') &&
+    // A palette choice may focus an action in a newly loaded dialog. It is
+    // never a slash command and cannot submit or consume the composer draft.
+    const goalFocus = id === 'pause-goal' ? 'pause' : id === 'resume-goal' ? 'resume' : id === 'clear-goal' ? 'clear' : undefined;
+    if (goalFocus && (!goalView?.goal || cur.goalRevision !== state.goalRevision ||
+        cur.board.busy !== state.board.busy || !paletteCommandList.some(row => row.id === id && !row.disabled))) return;
+    if ((goalFocus || id === 'manage-goal' || id === 'copy-session-id' || id === 'copy-project' || id === 'export-session') &&
         (!cur.paletteOpen || !state.paletteOpen || cur.paletteMode !== state.paletteMode ||
           cur.composerOwner !== state.composerOwner || cur.preferences.activeTabId !== state.preferences.activeTabId ||
           !sameComposerOrigin(cur.board, state.board) ||
@@ -20471,8 +20479,11 @@ export function App() {
         pushToast('info', 'Text rendering · ' + next.label);
         break;
       }
+      case 'clear-goal':
+      case 'pause-goal':
+      case 'resume-goal':
       case 'manage-goal':
-        if (cur.paletteOpen) showGoal(paletteAnchor);
+        if (cur.paletteOpen) showGoal(paletteAnchor, undefined, goalFocus);
         return;
       case 'side-question':
         if (cur.paletteOpen) showSideQuestion(paletteAnchor);
@@ -27487,7 +27498,11 @@ export function App() {
     artifactsBlocked: artifactsBlocked(state),
     sideQuestion: { blocked: sideQuestionBlocked(state) },
     workingPlan: { blocked: workingPlanBlocked(state) },
-    goal: { blocked: goalBlocked(state) },
+    goal: {
+      blocked: goalBlocked(state),
+      changeBlocked: goalView?.goal ? goalChangeBlocked(state) : undefined,
+      status: !goalView?.goal ? undefined : goalView.active_turn ? 'running' : goalView.goal.complete ? 'complete' : 'paused',
+    },
     contextUsage: { blocked: usageBlocked(state) },
     compaction: state.paletteCompaction === undefined ? undefined : state.paletteCompaction
       ? { open: state.paletteCompaction.open } : { blocked: 'Reopen commands for the visible summary' },

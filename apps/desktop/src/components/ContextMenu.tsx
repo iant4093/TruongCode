@@ -143,6 +143,8 @@ export interface ContextMenuRequest {
   suppressTextActions?: boolean;
   /** A Find jump can queue its scroll event until after a cell menu opens. */
   sameTablePosition?: (scroller: HTMLElement, anchor: HTMLElement) => boolean;
+  /** The panel scroll that revealed a preview can arrive after its menu opened. */
+  samePreviewPosition?: (scroller: HTMLElement, anchor: HTMLElement) => boolean;
   /** Custom focus restore (editable fields restore their selection range). */
   restoreFocus?: () => void;
   /** Extra data attribute for QA (`data-context-menu`). */
@@ -567,6 +569,9 @@ export function ContextMenu({
           event.target instanceof HTMLElement && event.target.classList.contains('file-preview-table-scroll') &&
           menuRef.current?.contains(document.activeElement) &&
           request.sameTablePosition(event.target, request.anchor)) return;
+      if (event.type === 'scroll' && request.samePreviewPosition && request.anchor &&
+          event.target instanceof HTMLElement && menuRef.current?.contains(document.activeElement) &&
+          request.samePreviewPosition(event.target, request.anchor)) return;
       if (dismissOnMenuScroll(event, menuRef.current, request.anchor)) dismiss(false);
     };
     const onBlur = () => dismiss(false);
@@ -1056,6 +1061,8 @@ export function openGenericContextMenu(
     copy: ContextMenuItem['onSelect'];
     nativeCopy: () => string | undefined;
     selectAll: () => void;
+    restoreFocus?: () => void;
+    samePreviewPosition?: ContextMenuRequest['samePreviewPosition'];
   },
 ): number {
   // Some WebViews expose a focused input's selection even when the user
@@ -1088,7 +1095,7 @@ export function openGenericContextMenu(
     y: point.y,
     label: scope ? 'Preview actions' : 'Page actions',
     menuId: 'page-context-menu',
-    focusItem, sameTablePosition,
+    focusItem, sameTablePosition, restoreFocus: scope?.restoreFocus, samePreviewPosition: scope?.samePreviewPosition,
     textActions: scope ? { selectAll: 'generic-select-all', copy: 'generic-copy', nativeCopy: scope.nativeCopy } : undefined,
     testId: 'context-menu-page',
     width: selectionAction ? 250 : 190,

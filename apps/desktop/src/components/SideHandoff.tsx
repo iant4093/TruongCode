@@ -6,6 +6,7 @@ import { DRAFTS_STORAGE_KEY } from '../lib/drafts';
 import { FOLLOWUPS_STORAGE_KEY } from '../lib/followups';
 import { validSideDraft, type SideDraft, type SideExchange } from '../lib/sideQuestion';
 import { watchVisibility, windowVisible } from '../lib/visibility';
+import { SideLiteral } from './SideLiteral';
 import { getContextMenuRequest } from './ContextMenu';
 
 export interface DraftView {
@@ -156,7 +157,7 @@ export function SideHandoff({ view, target, current, back, onBack, onClose }: Pr
     <>
       <header>
         <h3 id="aside-title">Review chat draft</h3>
-        <button type="button" className="icon-button" aria-label="Close side question" onClick={onClose}>
+        <button type="button" tabIndex={0} className="icon-button" aria-label="Close side question" onClick={onClose}>
           <X size={16} aria-hidden="true" />
         </button>
       </header>
@@ -170,13 +171,14 @@ export function SideHandoff({ view, target, current, back, onBack, onClose }: Pr
             <p>This closes the side conversation. {view.saved ? 'Your saved copy stays unchanged.' :
               'Unsaved exchanges will be discarded.'} The draft includes {view.trimmed ? 'the last six questions' :
                 view.pairs.length === 1 ? 'your question' : 'your questions'} and only the latest answer.</p>
-            <pre ref={literal} dir="ltr" aria-label="Exact chat draft">{text}</pre>
+            <SideLiteral ref={literal} primary dir="ltr" label="Exact chat draft" text={text}
+              current={() => open() && !invalid.current && !submitted.current} />
           </>
         )}
       </div>
       <footer>
-        <button type="button" className="button" onClick={leave}>Back to answer</button>
-        {text && <button type="button" className="button button-primary" disabled={!ready}
+        <button type="button" tabIndex={0} className="button" onClick={leave}>Back to answer</button>
+        {text && <button type="button" tabIndex={0} className="button button-primary" disabled={!ready}
           aria-disabled={checking || !ready} onClick={insert}
           onKeyDown={event => {
             if ((event.key === 'Enter' || event.key === ' ') && (event.repeat || event.nativeEvent.isComposing ||

@@ -725,3 +725,74 @@ async fn prompt_click_keeps_fork_and_rewind_separate_and_stale_review_cannot_com
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn replay_refreshes_retained_and_removed_paused_goals_for_each_transcript_layout() {
+    use opencode_storage::repository::SessionGoal;
+
+    let provider = MockAnthropic::start().await;
+    use crate::tui::goal::Saved;
+    for mini in [true, false] {
+        for (retained, complete) in [(true, false), (true, true), (false, false), (false, true)] {
+            let (_fixture, mut host, rows) = fixture(&provider, mini, false).await;
+            let owner = host
+                .runtime
+                .repository
+                .get_session(host.session_id)
+                .unwrap()
+                .unwrap();
+            let initial = SessionGoal {
+                revision: Uuid::new_v4(),
+                objective: "Retained objective".into(),
+                rounds: 1,
+                stalls: 0,
+                complete: false,
+                reason: "Paused".into(),
+            };
+            assert!(host
+                .runtime
+                .repository
+                .compare_exchange_goal(&owner, None, Some(&initial))
+                .unwrap());
+            host.state.saved_goal = Some(Saved {
+                session: owner.id,
+                revision: initial.revision,
+                complete: false,
+            });
+            let later = SessionGoal {
+                revision: Uuid::new_v4(),
+                complete,
+                ..initial.clone()
+            };
+            assert!(host
+                .runtime
+                .repository
+                .compare_exchange_goal(&owner, Some(initial.revision), Some(&later))
+                .unwrap());
+            if !retained {
+                assert!(host
+                    .runtime
+                    .repository
+                    .compare_exchange_goal(&owner, Some(later.revision), None)
+                    .unwrap());
+            }
+            prepare(&mut host).await;
+            let page = draw(&mut host, 100, 22);
+            assert!(page.contains("Remove 2 messages"), "{page}");
+            confirm(&mut host).await;
+            assert_eq!(stored(&host), rows[..2]);
+            assert_eq!(
+                host.state.saved_goal,
+                retained.then_some(Saved {
+                    session: owner.id,
+                    revision: later.revision,
+                    complete
+                })
+            );
+            assert_eq!(
+                host.runtime.repository.session_goal(&owner).unwrap(),
+                retained.then_some(later)
+            );
+        }
+    }
+}

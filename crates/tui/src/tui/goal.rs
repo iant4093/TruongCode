@@ -88,18 +88,27 @@ impl fmt::Debug for Run {
     }
 }
 
+/// Do not cache the objective or the review reason in a terminal footer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Saved {
+    pub session: Uuid,
+    pub revision: Uuid,
+    pub complete: bool,
+}
+
 /// An idle badge identifies one saved revision. A running badge belongs
 /// to a foreground job, whose progress may change between paints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Badge {
-    Paused(Uuid),
+    Saved(Saved),
     Running(u64),
 }
 
 impl Badge {
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::Paused(_) => "◎ goal paused",
+            Self::Saved(saved) if saved.complete => "◎ goal complete",
+            Self::Saved(_) => "◎ goal paused",
             Self::Running(_) => "◎ goal running",
         }
     }
@@ -280,7 +289,7 @@ impl AppState {
     }
 
     pub(super) fn goal_badge(&self) -> Option<Badge> {
-        if self.goal_run.is_none() && self.paused_goal.is_none()
+        if self.goal_run.is_none() && self.saved_goal.is_none()
             || !self.overlay.is_none()
             || !self.goal_available()
             || self.leader_pending()
@@ -295,8 +304,9 @@ impl AppState {
         if let Some(run) = &self.goal_run {
             return Some(Badge::Running(run.job));
         }
-        let (session, revision) = self.paused_goal?;
-        (self.session_id == Some(session)).then_some(Badge::Paused(revision))
+        self.saved_goal
+            .filter(|saved| self.session_id == Some(saved.session))
+            .map(Badge::Saved)
     }
 
     pub(super) fn paint_goal_hint(
@@ -499,7 +509,9 @@ impl AppState {
                     {
                         return menu.action(Action::Resume)
                     }
-                    KeyCode::Char('c' | 'C') if menu.active.is_none() && menu.status.is_some() => {
+                    KeyCode::Char('c' | 'C' | 'x' | 'X')
+                        if menu.active.is_none() && menu.status.is_some() =>
+                    {
                         return menu.action(Action::Clear)
                     }
                     _ => {}

@@ -2404,7 +2404,7 @@ impl AgentRunner {
             let mut request = build_completion_request(config, &tool_definitions, &history);
             super::request::describe_mode(&mut request, step_mode, self.primary_mode_hint);
             if let Some(active) = &mut goal {
-                active.describe(&mut request);
+                active.describe(&mut request, submitted);
             }
             if let Some(start) = persistent_start {
                 super::request::describe_persistent_turn(

@@ -78,6 +78,7 @@ impl MessageStore for Store {
 #[derive(Default)]
 struct Adapter {
     main: Mutex<Vec<CompletionRequest>>,
+    replies: Mutex<std::collections::VecDeque<(&'static str, u32)>>,
     native: Mutex<Vec<CompletionRequest>>,
     reject: AtomicBool,
     bad: AtomicBool,
@@ -116,10 +117,16 @@ impl Provider for Adapter {
                 retry_after: None,
             });
         }
+        let (reply, input_tokens) = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(("answer", 999));
         Ok(Box::pin(futures::stream::iter([
-            Ok(StreamChunk::TextDelta("answer".into())),
+            Ok(StreamChunk::TextDelta(reply.into())),
             Ok(StreamChunk::Usage(TokenUsage {
-                input_tokens: 999,
+                input_tokens,
                 output_tokens: 5,
                 ..Default::default()
             })),
@@ -1130,4 +1137,106 @@ async fn compaction_never_resends_billed_streaming_delayed_or_unrelated_failures
         assert_eq!(store.usage.lock().unwrap().len(), usize::from(case <= 1));
         assert!(store.native_checkpoint(id).unwrap().is_none());
     }
+}
+
+#[tokio::test]
+async fn native_goal_extends_the_compacted_window_without_persisting_its_private_reminders() {
+    use opencode_core::agent::{GoalProgress, TurnGoal};
+    struct Goal {
+        id: Uuid,
+        store: Arc<Store>,
+        checks: Mutex<Vec<GoalProgress>>,
+    }
+    impl TurnGoal for Goal {
+        fn session_id(&self) -> Uuid {
+            self.id
+        }
+        fn objective(&self) -> &str {
+            "Verify the edited workflow"
+        }
+        fn current(&self, runner: &AgentRunner) -> bool {
+            self.id == runner.session_id()
+        }
+        fn shareable(&self, _: &str) -> bool {
+            true
+        }
+        fn append_prompt(&self, message: &Message) -> Result<(), AgentError> {
+            assert!(self.store.load_messages(self.id)?.is_empty());
+            self.store.save_message(message)
+        }
+        fn save(&self, progress: GoalProgress) -> bool {
+            self.checks.lock().unwrap().push(progress);
+            true
+        }
+    }
+    const MORE: &str = r#"{"verdict":"continue","reason":"More checks needed"}"#;
+    const DONE: &str = r#"{"verdict":"done","reason":"Both checks passed"}"#;
+    let id = Uuid::new_v4();
+    let store = Arc::new(Store::default());
+    let provider = Arc::new(Adapter::default());
+    provider.replies.lock().unwrap().extend([
+        ("First pass", 7_000),
+        (MORE, 20),
+        ("Second pass", 12),
+        (MORE, 20),
+        ("Checked", 15),
+        (DONE, 20),
+    ]);
+    let goal = Goal {
+        id,
+        store: store.clone(),
+        checks: Mutex::default(),
+    };
+    let agent = runner(
+        config(id, &provider, &store).with_compaction_threshold(0.80),
+        None,
+    );
+    let outcome = agent.run_goal_turn(&goal).await.unwrap();
+    assert_eq!(outcome.final_text.as_deref(), Some("Checked"));
+    assert!(goal.checks.lock().unwrap().last().unwrap().complete);
+    assert_eq!(provider.native.lock().unwrap().len(), 1);
+    assert!(store.native_checkpoint(id).unwrap().is_some());
+    {
+        let calls = provider.main.lock().unwrap();
+        assert_eq!(calls.len(), 6);
+        let resumed = &calls[2].messages;
+        assert!(window(&resumed[0]));
+        assert!(calls[4].messages.starts_with(resumed));
+        for i in [2, 4] {
+            assert_eq!(
+                calls[i]
+                    .messages
+                    .iter()
+                    .filter(|m| m.parts.iter().any(
+                        |p| matches!(p,MessagePart::Text{text} if text.contains(goal.objective()))
+                    ))
+                    .count(),
+                1
+            );
+        }
+        for i in [1, 3, 5] {
+            assert_eq!(calls[i].messages.len(), 1);
+            assert!(!window(&calls[i].messages[0]));
+            assert!(calls[i].tools.is_empty());
+        }
+    }
+    assert_eq!(
+        store
+            .usage
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|u| u.kind == AuxiliaryKind::Goal)
+            .count(),
+        3
+    );
+    let saved = store.load_messages(id).unwrap();
+    assert_eq!(saved.iter().filter(|row| row.role == Role::User).count(), 1);
+    assert!(!format!("{saved:?}").contains("Continue the same"));
+    agent.run_turn("What changed?").await.unwrap();
+    let calls = provider.main.lock().unwrap();
+    assert_eq!(calls.len(), 7);
+    assert!(window(&calls[6].messages[0]));
+    assert!(!format!("{:?}", calls[6].messages).contains("Continue the same"));
+    assert!(!calls[6].system_prompt.contains("approved user goal"));
 }

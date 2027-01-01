@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import { Target, X } from 'lucide-react';
 import {
   cancelGoalReview, pauseGoal, prepareGoal, readGoal,
@@ -18,39 +18,59 @@ interface StatusProps {
   revision: number;
 }
 
-// Keep late replies out of the next tab. Idle goals need no polling and
-// neither a status read nor a restored dialog can launch a turn.
+const readTimeout = 15_000;
+const readBackoff = [1_000, 2_000, 4_000];
+const staleRead = 'The chat or its settings changed. Review the goal again.';
+
+// An active turn can finish while its snapshot is being read. Only status
+// reads can be retried. No approval or action is ever replayed from here.
 export function useGoalStatus({ target, owner, busy, revision }: StatusProps) {
   const key = JSON.stringify([target, owner, busy, revision]);
-  const [result, setResult] = useState<{ key: string; view: GoalView | null }>();
+  // Returning to the same tab must still wait for a fresh read.
+  const route = useMemo(() => ({ key }), [key]);
+  const [result, setResult] = useState<{ route: typeof route; view: GoalView | null }>();
   useEffect(() => {
     const chat = target;
+    setResult(undefined);
     if (!chat) return;
-    let alive = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let attempt = 0;
     let retries = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const refresh = async () => {
+      const current = ++attempt;
+      function failed(transient: boolean) {
+        if (current !== attempt) return;
+        ++attempt;
+        clearTimeout(timer);
+        const delay = transient ? readBackoff[retries++] : undefined;
+        if (delay === undefined) {
+          setResult({ route, view: null });
+          return;
+        }
+        // Even a previously valid Pause button no longer owns a turn.
+        setResult(undefined);
+        timer = setTimeout(refresh, delay);
+      }
+      timer = setTimeout(() => failed(true), readTimeout);
       try {
         const view = await readGoal(chat);
-        if (!alive || !validGoalView(view, chat)) throw new Error();
+        if (current !== attempt) return;
+        if (!validGoalView(view, chat)) return failed(false);
+        clearTimeout(timer);
         retries = 0;
-        setResult({ key, view });
+        setResult({ route, view });
         if (view.active_turn) timer = setTimeout(refresh, 3000);
       } catch (reason) {
-        if (!alive) return;
-        if (reason === 'The chat or its settings changed. Review the goal again.' && retries < 2) {
-          retries += 1;
-          timer = setTimeout(refresh, 250 * retries);
-        } else setResult({ key, view: null });
+        failed(reason === staleRead);
       }
     };
     void refresh();
     return () => {
-      alive = false;
+      ++attempt;
       clearTimeout(timer);
     };
-  }, [key]);
-  return result?.key === key ? result.view : undefined;
+  }, [route]);
+  return result?.route === route ? result.view : undefined;
 }
 
 export function GoalIndicator({ view, onOpen }: { view: GoalView; onOpen: (anchor: HTMLElement) => void }) {

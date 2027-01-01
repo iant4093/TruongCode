@@ -265,3 +265,55 @@ fn oversize_or_unrelated_sidecars_refuse_undo_before_any_history_is_removed() {
     ));
     assert_eq!(repo.load_messages(id).unwrap(), chat);
 }
+
+#[test]
+fn redo_reinstates_the_original_progress_once_without_overwriting_a_new_goal() {
+    use crate::repository::SessionGoal;
+    for replace in [false, true] {
+        let (repo, id, _) = setup();
+        let owner = repo.get_session(id).unwrap().unwrap();
+        let initial = SessionGoal {
+            revision: Uuid::new_v4(),
+            objective: "Deliver report".into(),
+            rounds: 2,
+            stalls: 1,
+            complete: false,
+            reason: "private reason".into(),
+        };
+        let kickoff = Message::text(id, Role::User, &initial.objective, 80);
+        let review = repo.review_prompt(&owner).unwrap().unwrap();
+        assert!(repo
+            .append_goal_prompt(&owner, review, None, &initial, &kickoff)
+            .unwrap());
+        let receipt = stage(&repo, id, kickoff.id).unwrap();
+        assert_eq!(repo.session_goal(&owner).unwrap(), None);
+        let next = SessionGoal {
+            revision: Uuid::new_v4(),
+            objective: "New goal".into(),
+            ..initial.clone()
+        };
+        if replace {
+            assert!(repo
+                .compare_exchange_goal(&owner, None, Some(&next))
+                .unwrap());
+        }
+        restore(&repo, &receipt).unwrap();
+        assert_eq!(repo.load_messages(id).unwrap().last(), Some(&kickoff));
+        let current = repo.session_goal(&owner).unwrap().unwrap();
+        if replace {
+            assert_eq!(current, next);
+        } else {
+            assert_eq!(current.rounds, initial.rounds);
+            assert_eq!(current.stalls, initial.stalls);
+            assert_eq!(current.objective, initial.objective);
+            assert!(!current.complete);
+            assert_ne!(current.revision, initial.revision);
+            assert_ne!(current.reason, initial.reason);
+            assert!(!repo
+                .compare_exchange_goal(&owner, Some(initial.revision), None)
+                .unwrap());
+            stage(&repo, id, kickoff.id).unwrap();
+            assert_eq!(repo.session_goal(&owner).unwrap(), None);
+        }
+    }
+}

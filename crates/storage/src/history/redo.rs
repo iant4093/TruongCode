@@ -104,6 +104,7 @@ impl Recovery {
         {
             return Err(HistoryError::StalePlan);
         }
+        crate::repository::restore_goal_progress(tx, self.after.id, None)?;
         let mut session = self.after.clone();
         session.updated_at = opencode_core::now_millis().max(session.updated_at.saturating_add(1));
         if tx.execute(

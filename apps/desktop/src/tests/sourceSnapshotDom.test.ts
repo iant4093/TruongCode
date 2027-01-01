@@ -92,6 +92,54 @@ describe('keeping the visible source location', () => {
     }
   });
 
+  it('preserves a small native selection through wrapping and stops following a revoked snapshot', () => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    const container = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(container);
+    const snapshot = { line: 1, file: {
+      path: 'sample.txt', name: 'sample.txt', dir: '', extension: 'txt', language: null,
+      size: 15, mtime_ms: 1, binary: false, truncated: false, content: 'text and needle',
+    } };
+    let active = true;
+    const reopen = vi.fn();
+    const selection = document.getSelection()!;
+    const show = (wrapLines: boolean) => act(() => root.render(createElement(SourceSnapshot, {
+      snapshot, wrapLines, onWrapLinesChange: vi.fn(), keymap: effectiveKeymap({}, false),
+      active: () => active, findRef: { current: null }, reopen, showTree: vi.fn(),
+    })));
+    try {
+      show(false);
+      const code = container.querySelector<HTMLElement>('.file-viewer-code')!;
+      code.focus();
+      const frame = code.parentElement!;
+      frame.getBoundingClientRect = () => new DOMRect(0, 0, 260, 180);
+      const text = code.querySelector('code')!.firstChild!;
+      selection.setBaseAndExtent(text, 1, text, 4);
+      const range = selection.getRangeAt(0);
+      const clone = range.cloneRange.bind(range);
+      range.cloneRange = () => {
+        const point = clone();
+        point.getBoundingClientRect = () => new DOMRect(100, (code.classList.contains('is-wrapped') ? 320 : 40) -
+          frame.scrollTop, 0, 16);
+        return point;
+      };
+      act(() => { document.dispatchEvent(new Event('selectionchange')); });
+      show(true);
+      expect(frame.scrollTop).toBe(238);
+      expect(selection.toString()).toBe('ext');
+      active = false;
+      show(false);
+      expect(frame.scrollTop).toBe(238);
+      expect(document.activeElement).toBe(code);
+      expect(reopen).not.toHaveBeenCalled();
+    } finally {
+      selection.removeAllRanges();
+      act(() => root.unmount());
+      container.remove();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('uses logarithmic row measurements and favors a visible selected line over a hidden jump', () => {
     const { panel, rows, count } = projection();
     expect(snapshotLine(panel)).toBe(4206);

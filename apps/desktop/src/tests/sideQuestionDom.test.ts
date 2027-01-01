@@ -657,3 +657,159 @@ it('routes the keyboard menu only to an answer or its panel and blocks a stale o
   expect(readKey(panel.querySelector('textarea')!, 'ContextMenu')).toBe(false);
   expect(select.isCollapsed).toBe(true);
 });
+
+it('offers only the visible selection or exact request on explicit copy and rejects a modified receipt', async () => {
+  const preview = await withSelection();
+  const excerpt = body().querySelector('pre')!;
+  expect(excerpt.tabIndex).toBe(0);
+  expect(excerpt.textContent).toBe(selection.text);
+  expect(excerpt.childNodes).toHaveLength(1);
+  expect(excerpt.getAttribute('dir')).toBe('ltr');
+  expect(excerpt.getAttribute('aria-label')).toBe('Selected chat excerpt');
+  excerpt.focus();
+  const select = document.getSelection()!;
+  select.selectAllChildren(excerpt);
+  excerpt.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  const menu = getContextMenuRequest()!;
+  expect(menu.anchor).toBe(excerpt);
+  expect(menu.sections.flatMap(section => section.items).map(item => item.id))
+    .toEqual(['generic-copy', 'generic-select-all']);
+  expect(host.copy).not.toHaveBeenCalled();
+  hideContextMenu();
+  await act(async () => menu.sections[0].items[0].onSelect());
+  expect(host.copy).toHaveBeenCalledExactlyOnceWith(selection.text, expect.any(Function), excerpt, { exact: true });
+  await click('Review request');
+  expect(menu.textActions!.nativeCopy()).toBeUndefined();
+  const displayed = body().querySelector('pre')!;
+  expect(displayed.tabIndex).toBe(0);
+  expect(displayed.childNodes).toHaveLength(1);
+  expect(displayed.textContent).toBe(preview.body);
+  expect(displayed.querySelector('a,img,strong')).toBeNull();
+  displayed.focus();
+  select.selectAllChildren(displayed);
+  displayed.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  const active = getContextMenuRequest()!;
+  hideContextMenu();
+  expect(active.textActions!.nativeCopy()).toBe(preview.body);
+  displayed.firstChild!.nodeValue = 'Unreviewed replacement';
+  displayed.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  expect(getContextMenuRequest()).toBeNull();
+  expect(active.textActions!.nativeCopy()).toBeUndefined();
+  await click('Ask once');
+  expect(phase()).toBe('failed');
+  expect(host.ask).not.toHaveBeenCalled();
+  expect(host.copy).toHaveBeenCalledOnce();
+});
+
+it('forgets the dismissed menu owner after explicit focus, another pointer gesture or a blocked view', async () => {
+  const events = vi.spyOn(document, 'addEventListener');
+  const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  try {
+    await click('Review request');
+    await click('Ask once');
+    const region = reply();
+    const select = events.mock.calls.filter(([name]) => name === 'selectstart').at(-1)?.[1];
+    if (typeof select !== 'function') throw new Error('No select handler');
+    const attempt = () => {
+      const preventDefault = vi.fn();
+      const event: Partial<Event> = { target: document.body, isTrusted: true, cancelable: true, preventDefault };
+      select.call(document, event as Event);
+      return preventDefault.mock.calls.length;
+    };
+    for (const step of ['new focus', 'pointer', 'hidden', 'retired', 'current']) {
+      region.focus();
+      region.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      const item = document.createElement('button');
+      item.dataset.contextMenu = '';
+      panel.append(item);
+      item.focus();
+      hideContextMenu();
+      item.remove();
+      if (step === 'new focus') {
+        button('Edit').focus();
+        button('Edit').blur();
+      }
+      if (step === 'pointer') document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+      region.hidden = step === 'hidden';
+      current = step !== 'retired';
+      expect(document.activeElement).toBe(document.body);
+      expect(attempt()).toBe(step === 'current' ? 1 : 0);
+      region.hidden = false;
+      current = true;
+      expect(document.getSelection()?.toString()).toBe(step === 'current' ? region.textContent : '');
+    }
+    expect(host.copy).not.toHaveBeenCalled();
+    expect(host.ask).toHaveBeenCalledOnce();
+  } finally {
+    events.mockRestore();
+    focus.mockRestore();
+  }
+});
+
+it('copies just the literal question on a fresh press and scopes text actions to it', async () => {
+  const preview = await withSelection();
+  await click('Review request');
+  expect(panel.querySelector('[aria-label="Copy question"]')).toBeNull();
+  await click('Ask once');
+  const prompt = panel.querySelector<HTMLElement>('.aside-prompt')!;
+  const copy = button('Copy question');
+  expect(prompt.dir).toBe('auto');
+  expect(prompt.tabIndex).toBe(0);
+  expect(prompt.textContent).toBe(question);
+  expect(prompt.childNodes).toHaveLength(1);
+  expect(prompt.querySelector('a')).toBeNull();
+  expect(readKey(copy, 'Enter', { repeat: true })).toBe(true);
+  expect(readKey(copy, ' ', { isComposing: true })).toBe(true);
+  copy.dispatchEvent(new MouseEvent('click', { ctrlKey: true, bubbles: true }));
+  expect(host.copy).not.toHaveBeenCalled();
+
+  prompt.focus();
+  document.getSelection()!.selectAllChildren(prompt);
+  prompt.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  const menu = getContextMenuRequest()!;
+  expect(menu.anchor).toBe(prompt);
+  await click('Copy question');
+  expect(host.copy).not.toHaveBeenCalled();
+  hideContextMenu();
+  expect(menu.textActions!.nativeCopy()).toBe(question);
+  copy.focus();
+  await click('Copy question');
+  expect(host.copy).toHaveBeenCalledExactlyOnceWith(question, expect.any(Function), copy, { exact: true });
+  expect(host.copy.mock.calls[0][0]).not.toContain(selection.text);
+  expect(host.copy.mock.calls[0][0]).not.toBe(preview.body);
+  expect(copy.title).toBe('Question copied');
+  expect(button('Copy answer').textContent).toBe('Copy answer');
+  prompt.firstChild!.nodeValue = 'Unreviewed change';
+  await click('Copy question');
+  expect(host.copy).toHaveBeenCalledOnce();
+  expect(host.ask).toHaveBeenCalledOnce();
+});
+
+it('reports a refused copy and revokes a delayed question copy on hiding earlier exchanges', async () => {
+  await click('Review request');
+  await click('Ask once');
+  host.copy.mockResolvedValueOnce(false);
+  await click('Copy question');
+  expect(panel.querySelector('[role="alert"]')?.textContent).toContain('Select the question');
+  await click('Follow up');
+  await typeQuestion(more);
+  expect(panel.querySelector('.aside-prompt')).toBeNull();
+  await click('Show previous exchanges (1)');
+  const copy = button('Copy previous question 1');
+  copy.focus();
+  let finish!: (ok: boolean) => void;
+  host.copy.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  await click('Copy previous question 1');
+  const [value, valid] = host.copy.mock.calls[1];
+  expect(value).toBe(question);
+  expect(valid()).toBe(true);
+  await click('Hide previous exchanges (1)');
+  expect(copy.isConnected).toBe(false);
+  expect(valid()).toBe(false);
+  await act(async () => finish(true));
+  await click('Show previous exchanges (1)');
+  expect(button('Copy previous question 1').title).toBe('Copy previous question 1');
+  expect(panel.querySelector('textarea')?.value).toBe(more);
+  expect(host.copy).toHaveBeenCalledTimes(2);
+  expect(host.ask).toHaveBeenCalledOnce();
+});

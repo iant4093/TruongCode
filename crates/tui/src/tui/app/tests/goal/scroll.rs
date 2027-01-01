@@ -367,3 +367,97 @@ async fn goal_clear_needs_a_full_fresh_screen_and_cannot_answer_an_interrupting_
     assert!(provider.turn_requests().is_empty());
     provider.shutdown();
 }
+
+const COMPLETE: &str = "◎ goal complete";
+
+async fn completed(f: &TuiFixture, mini: bool) -> Host {
+    let mut host = paused(f, "Private completed objective", mini).await;
+    let id = host.session_id;
+    let repo = &host.runtime.repository;
+    let owner = repo.get_session(id).unwrap().unwrap();
+    let old = repo.session_goal(&owner).unwrap().unwrap();
+    let revision = old.revision;
+    let goal = opencode_storage::repository::SessionGoal {
+        revision: Uuid::new_v4(),
+        reason: "Private review result".into(),
+        complete: true,
+        ..old
+    };
+    assert!(repo
+        .compare_exchange_goal(&owner, Some(revision), Some(&goal))
+        .unwrap());
+    host.new_session();
+    assert!(!draw(&mut host).contains(COMPLETE));
+    host.load_session(id).await;
+    host.state.view.mouse_capture = true;
+    host
+}
+
+#[tokio::test]
+async fn completed_status_is_private_until_inspected_and_x_only_enters_clear_review() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = completed(&f, mini).await;
+        host.state.composer.set_text("Keep this prompt");
+        let initial = status(&host);
+        let screen = frame(&mut host, 100, 24);
+        assert!(screen.contains(COMPLETE), "{screen}");
+        assert!(!screen.contains("Private"));
+        open_footer(&mut host, COMPLETE).await;
+        let page = frame(&mut host, 100, 24);
+        for label in [
+            "Goal complete",
+            "Private completed objective",
+            "Private review result",
+            "C Clear (X)",
+        ] {
+            assert!(page.contains(label), "{page}");
+        }
+        assert!(!page.contains("R Resume"));
+        host_key_plain(&mut host, KeyCode::Char('r')).await;
+        assert!(matches!(menu(&host).phase, Phase::Status));
+        host_key_plain(&mut host, KeyCode::Char('x')).await;
+        assert!(matches!(menu(&host).phase, Phase::Clear));
+        confirm(&mut host).await;
+        assert_eq!(status(&host), initial);
+        assert!(frame(&mut host, 100, 24).contains("Ctrl+Y Clear"));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert_eq!(status(&host), initial);
+        open_footer(&mut host, COMPLETE).await;
+        frame(&mut host, 100, 24);
+        host_key(&mut host, KeyCode::Char('X'), KeyModifiers::SHIFT).await;
+        assert!(frame(&mut host, 100, 24).contains("Ctrl+Y Clear"));
+        confirm(&mut host).await;
+        assert!(status(&host).is_none());
+        assert_eq!(host.state.composer.text(), "Keep this prompt");
+        assert!(!frame(&mut host, 100, 24).contains(COMPLETE));
+        assert!(host.state.goal_hint.is_none());
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn a_replaced_completed_footer_requires_a_fresh_click_in_both_layouts() {
+    let provider = MockAnthropic::start().await;
+    for mini in [false, true] {
+        let f = TuiFixture::new(&provider.base_url);
+        let mut host = completed(&f, mini).await;
+        let point = painted_badge(&mut host, COMPLETE);
+        mouse(&mut host, Down(Left), point).await;
+        save_paused(&host, "Replacement objective");
+        mouse(&mut host, Up(Left), point).await;
+        assert!(host.state.overlay.is_none());
+        let screen = frame(&mut host, 100, 24);
+        assert!(!screen.contains("Replacement objective") && !screen.contains(COMPLETE));
+        open_footer(&mut host, PAUSED).await;
+        assert!(frame(&mut host, 100, 24).contains("Replacement objective"));
+        host_key_plain(&mut host, KeyCode::Char('x')).await;
+        assert!(frame(&mut host, 100, 24).contains("Ctrl+Y Clear"));
+        host_key_plain(&mut host, KeyCode::Esc).await;
+        assert_eq!(status(&host).unwrap().objective, "Replacement objective");
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

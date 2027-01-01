@@ -79,6 +79,8 @@ import { terminalBell } from '../lib/terminalBell';
 import { terminalTextInput } from '../lib/terminalTextInput';
 import { TerminalTouchMenu } from '../lib/terminalTouchMenu';
 import { TerminalTabs } from './TerminalTabs';
+import { terminalPaneStep } from '../lib/terminalTabs';
+import { blockedOverlay } from '../lib/shortcutSequence';
 import { TerminalDivider, TerminalSplitButton, type TerminalSplitAction } from './TerminalSplit';
 import {
   peerTerminal, selectTerminalSide, terminalSplitLayout, TERMINAL_DIVIDER,
@@ -555,6 +557,8 @@ function TerminalPanelImpl({
   const splitRef = useRef<TerminalSplit | null>(null);
   // Changing focus or shell invalidates an outstanding clipboard or file action.
   const actionRevision = useRef(0);
+  const repeatInputs = useRef(new Map<string, WeakRef<Element>>());
+  const paneKeyHeld = useRef('');
   // The PTY must not receive a held Ctrl+C once an async copy clears the
   // selection, even if the next keydown arrives on the other split pane.
   const copyHeld = useRef<string | null>(null);
@@ -622,7 +626,7 @@ function TerminalPanelImpl({
     launch: number;
     revision: number;
   } | null>(null);
-  const requested = useRef(new Map<number, typeof owner>());
+  const requested = useRef(new Map<number, { owner: typeof owner; focusAfterFind?: boolean }>());
   useLayoutEffect(() => { ownerRef.current = owner; }, [owner]);
   const toggleChordsRef = useRef<readonly string[]>(toggleChords);
   toggleChordsRef.current = toggleChords;
@@ -1442,7 +1446,8 @@ function TerminalPanelImpl({
     async (key: number) => {
       const runtime = runtimesRef.current.get(key);
       if (!runtime || startingRef.current.has(runtime)) return;
-      const origin = requested.current.get(key);
+      const request = requested.current.get(key);
+      const origin = request?.owner;
       requested.current.delete(key);
       const changed = () => {
         if (origin === ownerRef.current) return false;
@@ -1452,6 +1457,9 @@ function TerminalPanelImpl({
         return true;
       };
       if (changed() || !origin) return;
+      const find = request?.focusAfterFind && searchInputRef.current
+        ? new WeakRef(searchInputRef.current) : null;
+      const revision = actionRevision.current;
       const { workspace, chat } = origin;
       const launch = ++runtime.launch;
       const ownsLaunch = () => mountedRef.current && workspaceRef.current === workspace &&
@@ -1538,6 +1546,20 @@ function TerminalPanelImpl({
         updateTabs((current) =>
           current.map((tab) => (tab.key === key ? applyTerminalInfo(tab, info) : tab)),
         );
+        // New Terminal means start typing there. Keep Find intact on failure,
+        // retry or an ordinary tab switch. Wait for the activation frame, and
+        // leave any subsequent interaction or change of focus alone.
+        if (find) requestAnimationFrame(() => {
+          const field = find.deref();
+          if (!field || searchInputRef.current !== field || document.activeElement !== field ||
+              !ownsLaunch() || ownerRef.current !== origin || activeKeyRef.current !== key ||
+              actionRevision.current !== revision || !searchRef.current.open ||
+              !openRef.current || !visibleRef.current || changing.current || document.hidden ||
+              !document.hasFocus() || composing.current || menuValueRef.current ||
+              pendingPaste.current || pasteBlockedRef.current || reviewRef.current ||
+              !tabsRef.current.some(tab => tab.key === key && tab.id === info.id && tab.status === 'running')) return;
+          closeSearch();
+        });
         // The pane may have split, joined or resized while open/attach was
         // pending. fit() won't emit a second resize for the same dimensions.
         const attachedCols = Math.max(2, Math.min(500, runtime.term.cols || cols));
@@ -1558,7 +1580,7 @@ function TerminalPanelImpl({
         if (runtime.launch === launch) startingRef.current.delete(runtime);
       }
     },
-    [fitRuntime, setNotice, updateTabs],
+    [closeSearch, fitRuntime, setNotice, updateTabs],
   );
 
   // T103: dispose the search addon + its result subscription together with the
@@ -1639,7 +1661,10 @@ function TerminalPanelImpl({
     suppressCreateRef.current = false;
     const key = nextTerminalTabKey([...current, ...parked]);
     setRecovery('idle');
-    requested.current.set(key, ownerRef.current);
+    requested.current.set(key, {
+      owner: ownerRef.current,
+      focusAfterFind: current.length > 0 && searchRef.current.open,
+    });
     updateTabs((previous) => [...previous, createTerminalTab(key, workspaceRef.current)]);
     setActiveKey(key);
     setMenu(null);
@@ -1733,7 +1758,7 @@ function TerminalPanelImpl({
       if (!tab || (tab.status !== 'error' && tab.status !== 'exited') || !canLaunch()) return;
       if (!runtime) {
         // Navigation can interrupt a new row before its first mount effect.
-        requested.current.set(key, ownerRef.current);
+        requested.current.set(key, { owner: ownerRef.current });
         updateTabs(current => current.map(item => item === tab ? { ...item, status: 'starting', error: null } : item));
         return;
       }
@@ -1752,7 +1777,7 @@ function TerminalPanelImpl({
       // cached lines/results from the old buffer survive.
       rebuildRuntimeSearch(key, runtime);
       if (searchWasOpen) runSearchRef.current('restart');
-      requested.current.set(key, ownerRef.current);
+      requested.current.set(key, { owner: ownerRef.current });
       updateTabs((current) =>
         current.map((tab) =>
           tab.key === key
@@ -2680,6 +2705,35 @@ function TerminalPanelImpl({
     });
   };
 
+  // A press can close a tab, finish a rename or dismiss Find before its
+  // repeats arrive. Keep repeats in the field that started the press. In
+  // particular, held Enter must never submit a line in a newly focused PTY.
+  function captureActivation(event: ReactKeyboardEvent<HTMLElement>) {
+    const { key, target } = event;
+    // Releasing Ctrl/Command or Shift first must not type the held bracket
+    // into the next shell, even if the new pane is running a full-screen app.
+    if (paneKeyHeld.current && (event.code || key) === paneKeyHeld.current) {
+      if (!event.repeat || event.type === 'keyup') paneKeyHeld.current = '';
+      else if (!event.nativeEvent.isComposing && event.keyCode !== 229) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+    }
+    if ((key !== 'Enter' && key !== ' ' && key !== 'Escape') ||
+        !(target instanceof Element) || !event.currentTarget.contains(target)) return;
+    const code = event.code === 'NumpadEnter' ? event.code : key;
+    const held = repeatInputs.current;
+    if (event.type === 'keyup' || !event.repeat) held.delete(code);
+    if (event.type === 'keyup' || event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (!event.repeat) {
+      if (target.matches('input, textarea')) held.set(code, new WeakRef(target));
+    } else if (held.get(code)?.deref() !== target) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  }
+
   // --- T103: search UI handlers --------------------------------------------
 
   const handlePanelKeyDown = useCallback(
@@ -2696,6 +2750,7 @@ function TerminalPanelImpl({
   );
 
   const handleSearchQueryChange = useCallback((event: ChangeEvent<HTMLInputElement>) => {
+    actionRevision.current++;
     // Never trim: spaces are meaningful in terminal output (indentation, etc.).
     const query = event.target.value;
     const source = selectionRef.current;
@@ -2747,8 +2802,7 @@ function TerminalPanelImpl({
 
   const handleSearchBarKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLDivElement>) => {
-      if (event.defaultPrevented) return;
-      if (event.key !== 'Escape') return;
+      if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229 || event.key !== 'Escape') return;
       // Esc from a toggle/nav button closes the bar and restores terminal focus
       // (the input handles its own Esc and stops propagation first).
       event.preventDefault();
@@ -2814,7 +2868,16 @@ function TerminalPanelImpl({
       leader?.run(action);
     }
   }, () => setNotice('No navigation shortcut matched. Terminal leader cancelled.'), regions ? onMoveRegion : undefined);
-  function selectFromStrip(target: TerminalTab) {
+  // The tab menu lives in the global menu host. Bind its actions to this
+  // visit and tab list, including exits published before React paints.
+  const canUseTabMenu = useCallback(() =>
+    ownerRef.current === owner && tabsRef.current === tabs && activeKeyRef.current === activeKey &&
+    openRef.current && visibleRef.current && !changing.current && !composing.current &&
+    !menuValueRef.current && !pendingPaste.current && !pasteBlockedRef.current && !reviewRef.current &&
+    !projectChanging && !pasteBlocked && !pasteReview && !prefix.hint,
+  [owner, tabs, activeKey, projectChanging, pasteBlocked, pasteReview, prefix.hint]);
+
+  function selectTerminalTab(target: TerminalTab, focusShell = false) {
     if (!openRef.current || !visibleRef.current || workspaceRef.current !== workspacePath ||
         ownerRef.current !== owner || keymapRef.current !== keymap || composing.current ||
         menuValueRef.current || pendingPaste.current || pasteBlockedRef.current || prefix.hint ||
@@ -2822,9 +2885,31 @@ function TerminalPanelImpl({
         tabsRef.current !== tabs || !tabs.includes(target)) return false;
     // Failed and exited tabs remain selectable. Switching to one never
     // starts another PTY. Click and Enter still focus a running terminal.
-    setActiveKey(target.key, true);
+    if (focusShell && target.status === 'running') activateTab(target.key);
+    else {
+      setActiveKey(target.key, true);
+      if (focusShell) panel.current?.querySelector<HTMLButtonElement>('#terminal-tab-' + target.key)?.focus({ preventScroll: true });
+    }
     return true;
   }
+
+  function switchShellTab(event: ReactKeyboardEvent<HTMLDivElement>, tab: TerminalTab, runtime: TerminalRuntime) {
+    if (!map || leader || !terminalId || tabs.length < 2 || !event.shiftKey || event.defaultPrevented ||
+        runtime.term.buffer.active.type !== 'normal' || reportsMouse(tab, runtime) ||
+        !focusedTerminalInput(runtime, event.target)) return false;
+    const step = terminalPaneStep(event.nativeEvent, map);
+    if (!step) return false;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.repeat) return true;
+    paneKeyHeld.current = event.code || event.key;
+    if (!changing.current && !document.querySelector(blockedOverlay + ',dialog[open]')) {
+      const index = tabs.indexOf(tab);
+      selectTerminalTab(tabs[(index + step + tabs.length) % tabs.length], true);
+    }
+    return true;
+  }
+
   const hideHint = shortcut.length > 0 ? `Hide terminal · ${shortcut}` : 'Hide terminal';
 
   const otherLabel = others.targets.length === 1 ? 'Manage 1 terminal in another project' :
@@ -2918,6 +3003,9 @@ function TerminalPanelImpl({
       data-terminal-cursor-style={cursorStyle}
       data-terminal-cursor-blink={cursorBlink ? 'true' : 'false'}
       data-terminal-palette={palette}
+      onKeyDownCapture={captureActivation}
+      onKeyUpCapture={captureActivation}
+      onBlurCapture={() => repeatInputs.current.clear()}
       onKeyDown={handlePanelKeyDown}
     >
       <div
@@ -2938,8 +3026,8 @@ function TerminalPanelImpl({
       />
       <div className="terminal-tabstrip">
         <TerminalTabs key={workspacePath} tabs={tabs} ringing={ringing} active={activeKey} shown={shown} width={width}
-          newTabShortcut={newTabShortcut} newTabAria={newTabAria}
-          navigation={map && { keymap: map, select: selectFromStrip, rovingFocus: true }}
+          newTabShortcut={newTabShortcut} newTabAria={newTabAria} canUseTabMenu={canUseTabMenu}
+          navigation={map && { keymap: map, select: selectTerminalTab, rovingFocus: true }}
           side={tabSide} activate={activateTab} close={closeTab} create={createTab} move={moveTab} rename={renameTab} notice={setNotice} />
         <div className="terminal-panel-actions">
           {shown && others.targets.length > 0 && (
@@ -3080,6 +3168,7 @@ function TerminalPanelImpl({
                   }
                   const runtime = runtimesRef.current.get(tab.key);
                   if (leader) prefix.keyDown(event, runtime?.term.textarea);
+                  if (runtime && switchShellTab(event, tab, runtime)) return;
                   // WebKit may omit the native keyboard contextmenu. Handle
                   // both keys before xterm encodes Shift+F10 as shell input.
                   if (event.key !== (event.shiftKey ? 'F10' : 'ContextMenu') || event.defaultPrevented ||
@@ -3220,6 +3309,9 @@ function TerminalPanelImpl({
             role="search"
             aria-label="Find in terminal"
             data-testid="terminal-search"
+            onBlurCapture={() => { actionRevision.current++; }}
+            onPointerDownCapture={() => { actionRevision.current++; }}
+            onKeyDownCapture={() => { actionRevision.current++; }}
             onKeyDown={handleSearchBarKeyDown}
           >
             <Search size={14} className="terminal-search-icon" aria-hidden="true" />

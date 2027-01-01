@@ -14,7 +14,9 @@ import {
 import { getContextMenuRequest } from './ContextMenu';
 import { SideAnswer } from './SideAnswer';
 import { SideHandoff, type DraftView } from './SideHandoff';
+import { SideLiteral } from './SideLiteral';
 import { SideLookup, type LookupView } from './SideLookup';
+import { SidePrompt } from './SidePrompt';
 import { SavedSideQuestions, type SavedView } from './SavedSideQuestions';
 
 type Phase =
@@ -396,7 +398,7 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
     const scale = findScale(node, bounds);
     const start = destination.getBoundingClientRect().top;
     const prompt = destination.parentElement?.previousElementSibling;
-    const lead = prompt?.matches('.aside-prompt') ? (start - prompt.getBoundingClientRect().top) / scale : 0;
+    const lead = prompt?.matches('.aside-prompt-row') ? (start - prompt.getBoundingClientRect().top) / scale : 0;
     node.scrollTop += (start - bounds.top) / scale - Math.min(lead, node.clientHeight / 3) - 8;
   }
 
@@ -564,7 +566,8 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
                   setPhase({ kind: 'edit' });
                 }}>Remove excerpt</button>
               </div>
-              {available ? <pre dir="ltr" aria-label="Selected chat excerpt">{excerpt.value.text}</pre> :
+              {available ? <SideLiteral dir="ltr" label="Selected chat excerpt" text={excerpt.value.text}
+                current={() => owns() && !active.current && excerpt.current()} /> :
                 phase.kind === 'edit' && <p className="aside-error" role="alert">{expired}</p>}
             </>
           )}
@@ -578,7 +581,8 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
               <p>{excerpt ? (excerpt.value.role === 'user' ? 'Selected text from your message' : 'Selected text from the assistant reply')
                 : preview.excerpts ? preview.excerpts + (preview.excerpts === 1 ? ' chat excerpt' : ' chat excerpts')
                 : hasHistory ? 'No main chat excerpts' : include ? 'No eligible excerpts. Only your question will be sent.' : 'Question only'}</p>
-              <pre ref={literal} dir={excerpt ? 'ltr' : undefined} aria-label="Exact text to send">{preview.body}</pre>
+              <SideLiteral ref={literal} primary dir={excerpt ? 'ltr' : undefined} label="Exact text to send"
+                text={preview.body} current={() => owns() && !!active.current && !sent.current && (!excerpt || excerpt.current())} />
             </>
           )}
           {pending && <p role="status">{phase.kind === 'preparing' ? 'Preparing the review…' :
@@ -590,7 +594,7 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
                 Review chat draft
               </button>}
               {clean && <p role="status">Saved on this device with this chat.</p>}
-              <p className="aside-prompt">{question}</p>
+              <SidePrompt text={question} current={owns} />
               <SideAnswer text={answer} current={owns} primary />
               {copy === 'failed' && <p role="alert" className="aside-error">Couldn’t copy. Select the answer to copy it manually.</p>}
             </>
@@ -600,7 +604,7 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
               <ol id="aside-previous" hidden={!expanded}>
                 {expanded && history.map((pair, index) => (
                   <li key={index}>
-                    <p className="aside-prompt">{pair.question}</p>
+                    <SidePrompt text={pair.question} current={owns} label={`Previous question ${index + 1}`} />
                     <SideAnswer text={pair.answer} current={owns} label={`Previous answer ${index + 1}`} />
                   </li>
                 ))}

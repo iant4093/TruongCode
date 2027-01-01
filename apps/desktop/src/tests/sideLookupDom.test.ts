@@ -2,6 +2,7 @@
 import { act, createElement, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { getContextMenuRequest, hideContextMenu } from '../components/ContextMenu';
 import { SideQuestionDialog } from '../components/SideQuestionDialog';
 import { asideTarget, type SideQuestion } from '../lib/sideQuestion';
 import { stateFromSnapshot } from '../lib/workbench';
@@ -85,6 +86,8 @@ beforeEach(async () => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  hideContextMenu();
+  document.getSelection()?.removeAllRanges();
   vi.unstubAllGlobals();
   expect(native.saveAsideThread).not.toHaveBeenCalled();
   expect(native.asideHandoff).not.toHaveBeenCalled();
@@ -248,4 +251,36 @@ it.each(['changed quote', 'stale receipt', 'native failure'])('rejects %s withou
   expect(host.textContent).not.toContain('PRIVATE');
   expect(native.cancelAside).toHaveBeenCalledExactlyOnceWith(request());
   expect(native.askAsideLookup).toHaveBeenCalledTimes(1);
+});
+
+it('lets each lookup review own a literal selection, revoking its menu before a read or after blur', async () => {
+  await start();
+  const select = (text: string) => {
+    const literal = body().querySelector('pre')!;
+    expect(literal.tabIndex).toBe(0);
+    expect(literal.textContent).toBe(text);
+    expect(literal.childNodes).toHaveLength(1);
+    for (const button of host.querySelectorAll('button')) expect(button.getAttribute('tabindex')).toBe('0');
+    literal.focus();
+    document.getSelection()!.selectAllChildren(literal);
+    literal.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    const menu = getContextMenuRequest()!;
+    expect(menu.anchor).toBe(literal);
+    return menu;
+  };
+  const initial = select(first.body);
+  hideContextMenu();
+  expect(initial.textActions!.nativeCopy()).toBe(first.body);
+  expect(native.askAsideLookup).not.toHaveBeenCalled();
+  await click('Ask once');
+  expect(initial.textActions!.nativeCopy()).toBeUndefined();
+  const pending = select(proposal.description);
+  expect(native.approveAsideLookup).not.toHaveBeenCalled();
+  await act(async () => window.dispatchEvent(new Event('blur')));
+  expect(getContextMenuRequest()).toBeNull();
+  expect(document.getSelection()?.isCollapsed).toBe(true);
+  expect(pending.textActions!.nativeCopy()).toBeUndefined();
+  expect(native.cancelAside).toHaveBeenCalledExactlyOnceWith(request());
+  expect(native.approveAsideLookup).not.toHaveBeenCalled();
+  expect(native.askAsideLookup).toHaveBeenCalledOnce();
 });
