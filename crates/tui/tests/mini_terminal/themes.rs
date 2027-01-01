@@ -326,3 +326,120 @@ fn theme_actions_switch_persist_unlock_and_keep_the_draft_in_full_and_mini() {
         assert!(!String::from_utf8_lossy(&term.bytes).contains("\x1b]11;?"));
     }
 }
+
+#[test]
+fn system_palette_uses_native_defaults_without_queries_in_full_and_mini() {
+    for mode in ["tui", "mini"] {
+        for source in ["launch", "saved", "preview"] {
+            let root = tempfile::tempdir().unwrap();
+            let (mut command, id) = Pty::session_fixture(
+                root.path(),
+                "http://127.0.0.1:1",
+                &[mode],
+                (source == "launch").then_some("1"),
+                (source == "saved").then_some("system"),
+                None,
+                None,
+            );
+            if source == "launch" {
+                command.arg("--color=system");
+            }
+            command.args(["-s", &id.to_string()]);
+            let paths = ConfigPaths::from_roots(
+                root.path().join("config"),
+                root.path().join("data"),
+                root.path().join("project"),
+            );
+            let prefs = paths.data_dir.join("tui-view.json");
+            let mut term = Pty::attach(command, false);
+            let mut screen = WorkbenchScreen::new();
+            screen.wait(&mut term, &["RECENT_REPLY"]);
+            if source == "preview" {
+                term.send(b"/themes system\r");
+                screen.wait(&mut term, &["Search themes", "System palette", "Preview"]);
+                assert!(!prefs.exists());
+                term.send(b"\r");
+                screen.check(&mut term, &["RECENT_REPLY"], &["Search themes"]);
+            }
+            term.send(b"still typing");
+            screen.wait(&mut term, &["still typing"]);
+            let grid = screen.parser.screen();
+            let (rows, cols) = grid.size();
+            let mut accent = false;
+            for row in 0..rows.get() {
+                for col in 0..cols.get() {
+                    let cell = grid.cell(row, col).unwrap();
+                    assert_eq!(
+                        cell.bgcolor(),
+                        vt100::Color::Default,
+                        "{mode} {source} at {row} {col}"
+                    );
+                    assert!(!matches!(cell.fgcolor(), vt100::Color::Rgb(..)));
+                    accent |= cell.fgcolor() == vt100::Color::Idx(5);
+                }
+            }
+            assert!(accent, "{mode} {source}");
+            if source == "launch" {
+                assert!(!prefs.exists());
+            } else {
+                let saved: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&prefs).unwrap()).unwrap();
+                assert_eq!(saved["colors"], "system");
+            }
+            term.shutdown();
+            let all = String::from_utf8_lossy(&term.bytes);
+            for query in ["\x1b]4;", "\x1b]10;?", "\x1b]11;?"] {
+                assert!(!all.contains(query));
+            }
+            assert!(!Pty::primary(&term.bytes).contains("still typing"));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn system_palette_survives_the_command_menu_and_a_first_response() {
+    for mode in ["tui", "mini"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut cmd, db, turns, titles) = continue_fixture(root.path(), true).await;
+        cmd.args([mode, "--color=system"]);
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        let check = |view: &WorkbenchScreen, menu: bool| {
+            let grid = view.parser.screen();
+            let (rows, cols) = grid.size();
+            let mut reversed = false;
+            let mut palette = false;
+            for row in 0..rows.get() {
+                for col in 0..cols.get() {
+                    let cell = grid.cell(row, col).unwrap();
+                    assert_eq!(cell.bgcolor(), vt100::Color::Default);
+                    assert!(!matches!(cell.fgcolor(), vt100::Color::Rgb(..)));
+                    palette |= matches!(cell.fgcolor(), vt100::Color::Idx(1..=6));
+                    reversed |= cell.inverse() && cell.bold() && !cell.contents().trim().is_empty();
+                }
+            }
+            assert!(palette && (!menu || reversed), "{mode} {}", grid.contents());
+        };
+        screen.wait(&mut term, &["fixture"]);
+        check(&screen, false);
+        term.send(b"Review palette");
+        screen.wait(&mut term, &["Review palette"]);
+        term.send(b"\x10");
+        screen.wait(
+            &mut term,
+            &["Commands · 1/", "▌Search commands", "Switch session"],
+        );
+        check(&screen, true);
+        term.send(b"\x1b");
+        screen.check(&mut term, &["Review palette"], &["Search commands"]);
+        term.send(b"\r");
+        screen.wait(&mut term, &["All done", "● ready"]);
+        check(&screen, false);
+        term.shutdown();
+        assert_eq!(turns.request_count(), 1);
+        assert_eq!(db.list_sessions().unwrap().len(), 1);
+        assert!(!Pty::primary(&term.bytes).contains("Review palette"));
+        turns.shutdown().await;
+        titles.shutdown().await;
+    }
+}

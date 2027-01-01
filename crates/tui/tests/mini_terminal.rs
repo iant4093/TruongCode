@@ -2375,6 +2375,122 @@ fn reference_directory_browse_requires_another_grant_for_a_selected_child_in_bot
 }
 
 #[test]
+fn cd_recents_survive_restart_and_explicit_forget_in_both_layouts() {
+    for mini in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let args: &[&str] = if mini {
+            &["mini", "--scrollback", "--quiet", "--replay-limit", "1"]
+        } else {
+            &["tui"]
+        };
+        let template = Pty::fixture_command(
+            temp.path(),
+            "http://127.0.0.1:1",
+            args,
+            None,
+            None,
+            None,
+            None,
+        );
+        let project = template.get_current_dir().unwrap();
+        for path in ["first/REVISIT", "other/REFUSED"] {
+            fs::create_dir_all(project.join(path)).unwrap();
+            fs::write(project.join(path).join("marker"), "UNREAD_DIRECTORY_BODY").unwrap();
+        }
+        let launch = || {
+            let mut cmd = Command::new(template.get_program());
+            cmd.current_dir(project)
+                .env_clear()
+                .envs(template.get_envs().map(|(k, v)| (k, v.unwrap())))
+                .args(template.get_args());
+            let mut term = Pty::attach(cmd, false);
+            term.wait("RECENT_REPLY");
+            term.wait(if mini { "Scrollback on" } else { "\x1b[?25h" });
+            term
+        };
+        let shutdown = |mut term: Pty| {
+            term.shutdown();
+            assert!(!String::from_utf8_lossy(&term.bytes).contains("UNREAD_DIRECTORY_BODY"));
+            let public = Pty::primary(&term.bytes);
+            for private in [
+                "REVISIT",
+                "REFUSED",
+                "forget recent",
+                "Ctrl+D again",
+                "permission required",
+            ] {
+                assert!(!public.contains(private), "{private}");
+            }
+        };
+        let mut first = launch();
+        let mut approval = WorkbenchScreen::new();
+        for (command, grant) in [
+            ("first/REVISIT", true),
+            ("--reset", true),
+            ("other/REFUSED", false),
+        ] {
+            first.send(format!("/cd {command}\r").as_bytes());
+            approval.wait(
+                &mut first,
+                &[
+                    "◆ permission required",
+                    "run this action only",
+                    "block this action",
+                ],
+            );
+            first.send(if grant { b"y" } else { b"n" });
+            if mini && !grant {
+                // A denial replaces the normal scrollback hint with a
+                // private notice. Verify it in the transcript.
+                first.wait("Notice available   F12 to review");
+                first.wait("Type to edit");
+                first.send(F12);
+                first.wait("Directory access denied.");
+                first.wait_for_draft_frame("Ask or type / for commands");
+            } else if mini {
+                first.wait("Scrollback on");
+            } else {
+                first.wait_for_draft_frame(if grant {
+                    "Working directory from the next step"
+                } else {
+                    "Directory access denied"
+                });
+            }
+        }
+        shutdown(first);
+        for restored in [true, false] {
+            let mut term = launch();
+            let mut screen = WorkbenchScreen::new();
+            term.send(b"/cd ");
+            if restored {
+                screen.check(
+                    &mut term,
+                    &["first/REVISIT/", "forget recent"],
+                    &["REFUSED"],
+                );
+                term.send(b"\x04");
+                screen.wait(&mut term, &["Ctrl+D again", "first/REVISIT/"]);
+                term.send(b"\x04");
+                screen.check(
+                    &mut term,
+                    &["Forgot the recent directory", "first/"],
+                    &["REVISIT", "REFUSED", "forget recent"],
+                );
+            } else {
+                screen.check(
+                    &mut term,
+                    &["first/", "other/", "browse folder"],
+                    &["REVISIT", "REFUSED", "forget recent"],
+                );
+            }
+            term.send(b"\x1b");
+            screen.check(&mut term, &["/cd"], &["browse folder", "first/", "other/"]);
+            shutdown(term);
+        }
+    }
+}
+
+#[test]
 fn forget_recent_directory_requires_a_new_confirmation_after_resizing_in_both_layouts() {
     for mini in [true, false] {
         let root = tempfile::tempdir().unwrap();

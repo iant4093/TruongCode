@@ -972,6 +972,7 @@ impl TranscriptDisplay {
                 [
                     ColorMode::Auto,
                     ColorMode::Never,
+                    ColorMode::System,
                     ColorMode::Light,
                     ColorMode::Contrast,
                     ColorMode::Always,

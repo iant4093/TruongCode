@@ -122,6 +122,23 @@ it.each([true, false])('uses the default platform shortcuts and separately focus
   expect(get('main').inert).toBe(false);
 });
 
+it('keeps Jump at the local scale while it owns the keyboard', async () => {
+  await mount();
+  key('=', { metaKey: true, code: 'Equal' });
+  const scale = () => document.body.style.getPropertyValue('--chat-window-panel-zoom');
+  expect(scale()).toBe('1.1');
+  key('J', { shiftKey: true, metaKey: true, code: 'KeyJ' });
+  await ready();
+  expect(dialog()).toBe(get('body > .palette-backdrop > .message-nav'));
+  key('-', { metaKey: true, code: 'Minus' });
+  expect(scale()).toBe('1.1');
+  expect(document.activeElement).toBe(field());
+  key('Escape');
+  expect(document.activeElement).toBe(log());
+  key('-', { metaKey: true, code: 'Minus' });
+  expect(scale()).toBe('1');
+});
+
 it('uses visible, bounded prompts without dates and retains the selected row as assistants stream', async () => {
   await mount();
   await open();

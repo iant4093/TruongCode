@@ -15078,7 +15078,7 @@ html:is([data-text-rendering='legibility'], [data-text-rendering='precision'])
   line-height: 1.4;
 }
 
-/* Fixed menus, dialogs and toasts use the unscaled viewport. */
+/* Fixed menus, dialog backdrops and toasts use the unscaled viewport. */
 #root {
   width: 100vw;
   height: 100dvh;
@@ -15090,6 +15090,15 @@ html:is([data-text-rendering='legibility'], [data-text-rendering='precision'])
 html[data-zoom] .app-window-frame {
   width: 100%;
   height: 100%;
+  zoom: var(--ui-zoom, 1);
+}
+
+/* These panels are siblings of the frame through their fixed backdrops.
+   Scale only the panel so backdrop clicks and pointer menus stay in viewport
+   coordinates. Dialogs inside the frame already inherit its zoom. */
+html[data-zoom] #root > .palette-backdrop > .palette-panel:not(.queue-picker, .mcp-picker, .palette-worktrees),
+html[data-zoom] #root > .model-picker-backdrop > .model-picker-panel,
+html[data-zoom] #root > .modal-backdrop > :is(.rename-dialog, .delete-dialog[aria-labelledby="delete-session-title"], .side-question) {
   zoom: var(--ui-zoom, 1);
 }
 
@@ -37837,6 +37846,11 @@ button.turn-document:focus-visible { outline: 2px solid var(--text-secondary); }
   overflow: hidden;
   background: var(--surface-main);
   color: var(--text-primary);
+}
+
+body > .palette-backdrop > .message-nav,
+body > .chat-window-close {
+  zoom: var(--chat-window-panel-zoom, 1);
 }
 
 .chat-window-close {

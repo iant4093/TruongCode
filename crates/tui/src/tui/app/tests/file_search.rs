@@ -1077,3 +1077,142 @@ mod file_paths;
 
 #[path = "file_ranges.rs"]
 mod file_ranges;
+
+#[tokio::test]
+async fn cd_restores_only_visible_current_destinations_and_rechecks_before_enter() {
+    let endpoint = MockAnthropic::start().await;
+    let f = TuiFixture::new(&endpoint.base_url);
+    f.write_global_config("[permissions]\nread='allow'\n");
+    let mut host = test_host(&f).await;
+    for folder in [
+        "kept",
+        "removed",
+        "replaced",
+        "ignored",
+        "blocked",
+        "denied",
+        "protected-name",
+        "linked",
+    ] {
+        f.write_workspace_file(&format!("{folder}/nested/marker"), "PRIVATE_BODY");
+        for command in [format!("/cd {folder}/nested"), "/cd --reset".to_owned()] {
+            submit_draft(&mut host, &command).await;
+            assert!(finish_local_command(&mut host)
+                .await
+                .contains("Working directory"));
+        }
+    }
+    query(&mut host, "/cd ");
+    finish(&mut host).await;
+    assert_eq!(
+        paths(&host)
+            .iter()
+            .filter(|s| s.ends_with("/nested/"))
+            .count(),
+        8
+    );
+    drop(host);
+    std::fs::remove_dir_all(f.workspace.join("removed")).unwrap();
+    std::fs::rename(
+        f.workspace.join("replaced/nested"),
+        f.workspace.join("parked"),
+    )
+    .unwrap();
+    std::fs::create_dir(f.workspace.join("replaced/nested")).unwrap();
+    std::fs::remove_dir_all(f.workspace.join("linked")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("kept", f.workspace.join("linked")).unwrap();
+    f.write_workspace_file(".gitignore", "ignored/\n");
+    f.write_global_config(
+        "[permissions]\nread = { \"**/blocked\" = 'deny' }\nglob = { \"**/denied\" = 'deny' }\n",
+    );
+    let mut fresh = test_host(&f).await;
+    fresh
+        .secret_store
+        .set(
+            &fresh.runtime.workspace_root,
+            "EXTRA_KEY",
+            "protected-name",
+            EnvSecretScope::Project,
+        )
+        .unwrap();
+    query(&mut fresh, "/cd ");
+    finish(&mut fresh).await;
+    assert_eq!(selected_path(&fresh), "kept/nested/");
+    assert_eq!(
+        paths(&fresh)
+            .iter()
+            .filter(|s| s.ends_with("/nested/"))
+            .count(),
+        1
+    );
+    let frame = draw(&mut fresh, 112, 25);
+    for word in [
+        "PRIVATE_BODY",
+        "protected-name",
+        "blocked/",
+        "ignored/",
+        "linked/",
+        "denied/",
+        "replaced/nested/",
+    ] {
+        assert!(!frame.contains(word), "{frame}");
+    }
+    key(&mut fresh, KeyCode::Enter).await;
+    assert_eq!(fresh.state.composer.text(), "/cd kept/nested/");
+    f.write_workspace_file(".gitignore", "ignored/\nkept/\n");
+    key(&mut fresh, KeyCode::Enter).await;
+    assert_eq!(fresh.state.composer.text(), "/cd kept/nested/");
+    assert!(fresh.active_job.is_none() && fresh.state.pending_permission.is_none());
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn cd_does_not_record_a_different_session_directory_at_completion_or_an_ignored_visit() {
+    let endpoint = MockAnthropic::start().await;
+    let f = TuiFixture::new(&endpoint.base_url);
+    f.write_global_config("[permissions]\nread='allow'\n");
+    for folder in ["reviewed", "raced", "ignored"] {
+        f.write_workspace_file(&format!("{folder}/nested/marker"), "PRIVATE_BODY");
+    }
+    f.write_workspace_file(".gitignore", "ignored/\n");
+    let mut host = test_host(&f).await;
+    submit_draft(&mut host, "/cd reviewed/nested").await;
+    let reply = tokio::time::timeout(Duration::from_secs(10), host.bg_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        reply,
+        Background::UserShell {
+            kind: NoticeKind::Success,
+            ..
+        }
+    ));
+    assert!(host
+        .runtime
+        .repository
+        .set_manual_directory(host.session_id, &host.runtime.workspace_key, "raced/nested")
+        .unwrap());
+    host.handle_background(reply).await;
+    for command in ["/cd --reset", "/cd ignored/nested", "/cd --reset"] {
+        submit_draft(&mut host, command).await;
+        assert!(finish_local_command(&mut host)
+            .await
+            .contains("Working directory"));
+    }
+    assert!(!std::fs::read_dir(&f.paths.data_dir)
+        .unwrap()
+        .any(|item| item
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains("tui-recent-directories")));
+    let mut reopened = test_host(&f).await;
+    query(&mut reopened, "/cd ");
+    finish(&mut reopened).await;
+    assert_eq!(paths(&reopened), ["raced/", "reviewed/"]);
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}

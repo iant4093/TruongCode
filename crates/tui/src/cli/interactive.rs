@@ -63,8 +63,9 @@ pub struct InteractiveArgs {
     pub resume: bool,
     /// Show a command to reopen the starting chat after confirming quit.
     ///
-    /// The title and session ID may remain in terminal history. Only an
-    /// eligible saved chat with a complete initial view can show the hint.
+    /// The title and session ID may remain in terminal history. Applies
+    /// to a saved chat or your first new conversation after a reply.
+    /// Prompt-derived names are replaced with "New session" for new chats.
     /// Run the command from the same project directory.
     #[arg(long)]
     pub resume_hint: bool,
@@ -324,7 +325,7 @@ async fn launch_with_layout(
     options.resume_hint = args.resume_hint
         && interactive
         && !options.mini_scrollback
-        && existing.is_some()
+        && (existing.is_some() || !review_draft && _keys.is_none())
         && !args.fork;
     options.auto_approve = auto;
     let mut runtime_options = options.runtime_options();

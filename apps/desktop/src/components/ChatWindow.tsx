@@ -639,6 +639,23 @@ export function ChatWindow() {
   const accepted = useRef<string | null>(null);
   const [refreshing, setRefreshing] = useState(true);
 
+  // Jump and the unsent-draft dialog are portals outside the chat root.
+  // Share only this window's scale with their panels, keeping the caption
+  // and fixed backdrops in viewport coordinates.
+  useLayoutEffect(() => {
+    const property = '--chat-window-panel-zoom';
+    const style = document.body.style;
+    const previous = style.getPropertyValue(property);
+    const priority = style.getPropertyPriority(property);
+    const scale = String(zoom / 100);
+    style.setProperty(property, scale);
+    return () => {
+      if (style.getPropertyValue(property) === scale && !style.getPropertyPriority(property)) {
+        style.setProperty(property, previous, priority);
+      }
+    };
+  }, [zoom]);
+
   // A failed response may have left a pending native challenge. Replace
   // that subscription without unmounting or replaying the local draft.
   function failedClose() {

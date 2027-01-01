@@ -1335,8 +1335,8 @@ impl Host {
         let events = runtime.events.subscribe();
         let mcp_changes = runtime.mcp.subscribe_changes();
         let runner_mcp_generation = runtime.mcp.tool_generation();
-        let fresh_mini =
-            existing.is_none() && options.mini_replay.is_some() && !options.mini_scrollback;
+        let fresh_private = existing.is_none() && !options.mini_scrollback;
+        let fresh_mini = fresh_private && options.mini_replay.is_some();
         let (session, messages) = if let Some(session) = existing {
             let messages = load_replay(&runtime.repository, &session, options.mini_replay)
                 .map_err(crate::runtime::RuntimeError::from)?;
@@ -1429,7 +1429,9 @@ impl Host {
             }
         });
         Ok(Self {
-            mini_splash: if options.resume_hint || options.mini_splash && options.mini_scrollback {
+            mini_splash: if fresh_private && options.resume_hint {
+                super::mini::splash::Splash::starting_chat(&state, &session)
+            } else if options.resume_hint || options.mini_splash && options.mini_scrollback {
                 super::mini::splash::Splash::capture(&state, &session, &messages)
             } else {
                 Default::default()
@@ -1862,8 +1864,14 @@ impl Host {
             {
                 return None;
             }
-            hint.exit_lines(&self.state, terminal.size().ok()?, review)
-                .map(ResumeHint)
+            hint.exit_lines(&self.state, terminal.size().ok()?, review, || {
+                self.first_resume_prompt(review)
+            })
+            .filter(|_| {
+                self.splash_current(review)
+                    && signals.as_ref().is_some_and(|s| s.received().is_none())
+            })
+            .map(ResumeHint)
         });
         Ok((code, line))
     }
@@ -2114,6 +2122,30 @@ impl Host {
             return None;
         }
         Some(label)
+    }
+
+    /// Only use a visible, committed first request. A draft, a partial
+    /// replay or a prompt that no longer matches storage gets no hint.
+    fn first_resume_prompt(&self, (row, guard): &super::mini::splash::Review) -> Option<&str> {
+        let state = &self.state;
+        if !state.tab_idle()
+            || state.mini_replay.is_some_and(|limit| state.transcript.len() >= limit)
+            || !state.transcript.iter().any(|entry| {
+                matches!(entry, TranscriptEntry::Assistant { text, .. } if !text.trim().is_empty())
+            })
+        {
+            return None;
+        }
+        let ((id, created), text) = self.first_title_prompt(guard)?;
+        let source = self
+            .runtime
+            .repository
+            .read_user_request(&row.workspace_path, row.id, row.created_at, id, created)
+            .ok()??;
+        matches!(source.message().parts.as_slice(),
+            [MessagePart::Text { text: saved }] if saved == text
+        )
+        .then_some(text)
     }
 
     fn splash_review(&self) -> Option<super::mini::splash::Review> {
@@ -10840,6 +10872,42 @@ mod tests {
         );
         repo.update_session_title(id, "Remote rename").unwrap();
         assert!(host.window_session_title().is_none());
+        host.runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn first_resume_prompt_requires_a_complete_visible_reply_and_the_saved_request() {
+        let fixture = TuiFixture::new("http://127.0.0.1:1");
+        let mut host = test_host(&fixture).await;
+        let id = host.session_id;
+        let repo = host.runtime.repository.clone();
+        let row = repo.get_session(id).unwrap().unwrap();
+        let mut history = [
+            Message::text(id, Role::User, "Review this change", row.created_at + 1),
+            Message::text(id, Role::Assistant, "Ready to review", row.created_at + 2),
+        ];
+        let guard = host.copy_guard().unwrap();
+        let review = (row.clone(), guard);
+        assert!(host.first_resume_prompt(&review).is_none());
+        for message in &history {
+            repo.append_message(message).unwrap();
+        }
+        host.state.begin_session(&row, &history[..1]);
+        assert!(host.first_resume_prompt(&review).is_none());
+        host.state.begin_session(&row, &history);
+        assert_eq!(
+            host.first_resume_prompt(&review),
+            Some("Review this change")
+        );
+        host.state.busy = true;
+        assert!(host.first_resume_prompt(&review).is_none());
+        host.state.busy = false;
+        host.state.mini_replay = Some(history.len());
+        assert!(host.first_resume_prompt(&review).is_none());
+        host.state.mini_replay = None;
+        history[0].parts = vec![MessagePart::text("A different visible request")];
+        host.state.begin_session(&row, &history);
+        assert!(host.first_resume_prompt(&review).is_none());
         host.runtime.shutdown().await;
     }
 

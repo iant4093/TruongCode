@@ -6,6 +6,8 @@ export interface TerminalWebLink {
   id: string;
   workspace: string;
   anchor: HTMLTextAreaElement;
+  /** OSC 8 links always require a second, explicit in-app confirmation. */
+  encoded?: true;
   current: (buttonFocused: boolean) => boolean;
 }
 

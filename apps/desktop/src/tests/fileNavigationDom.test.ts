@@ -4223,13 +4223,33 @@ async function mountLeader() {
   return leader;
 }
 
-function terminalWebReview(current = () => true) {
+function terminalWebReview(current = () => true, encoded?: true) {
   const anchor = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
   anchor.focus();
   const web = bridge.web;
   if (!web) throw Error('Terminal not mounted');
-  return (url: string) => web(url, { id: 'shell-7', workspace: '/work/demo', anchor, current });
+  return (url: string) => web(url, { id: 'shell-7', workspace: '/work/demo', anchor, current, encoded });
 }
+
+it('requires a separate in-app review for a visible encoded link without trying a system opener', async () => {
+  await mountLeader();
+  const follow = terminalWebReview(() => true, true);
+  for (const raw of ['file:///local', 'https://localhost/', 'https://docs.example.com/?sensitive']) {
+    await act(async () => { follow(raw); });
+    expect(container.querySelector('[data-terminal-link]')).toBeNull();
+  }
+  await act(async () => { follow('https://docs.example.com/unique-page-data'); });
+  const review = container.querySelector<HTMLButtonElement>('[data-terminal-link]')!;
+  expect(review.getAttribute('aria-label')).toContain('docs.example.com');
+  const text = container.querySelector('.toast-stack')!.textContent;
+  expect(text).toContain('Open docs.example.com from this terminal?');
+  expect(text).not.toContain('unique-page-data');
+  expect(text).not.toContain('sensitive');
+  await act(async () => { review.click(); });
+  expect(bridge.external).not.toHaveBeenCalled();
+  expect(bridge.invoke.mock.calls.some(([cmd]) => cmd === 'browser_open_terminal_link' || cmd === 'browser_tabs_open')).toBe(false);
+  expect(window.open).not.toHaveBeenCalled();
+});
 
 it('offers a blocked terminal link only after the scoped opener fails and only accepts trusted approval', async () => {
   await mountLeader();

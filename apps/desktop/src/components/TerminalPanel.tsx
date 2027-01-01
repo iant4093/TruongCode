@@ -84,12 +84,12 @@ import {
   peerTerminal, selectTerminalSide, terminalSplitLayout, TERMINAL_DIVIDER,
   TERMINAL_SPLIT_MIN_WIDTH, type TerminalSplit,
 } from '../lib/terminalSplit';
-import { Terminal } from '@xterm/xterm';
+import { Terminal, type IViewportRange } from '@xterm/xterm';
 import { terminalDirectories, type TerminalDirectories } from '../lib/terminalDirectories';
 import {
-  terminalFileProvider, terminalLinkGestures, terminalMouseTracking, terminalWebCells, type TerminalLocation,
+  terminalFileProvider, terminalLinkGestures, terminalMouseTracking, terminalEncodedWebCells, terminalWebCells, type TerminalLocation,
 } from '../lib/terminalLinks';
-import { publicTerminalAddress, type TerminalWebLink } from '../lib/browserTerminalLink';
+import { publicTerminalAddress, terminalBrowserDestination, type TerminalWebLink } from '../lib/browserTerminalLink';
 import { FitAddon } from '@xterm/addon-fit';
 import { SearchAddon } from '@xterm/addon-search';
 import { WebLinksAddon } from '@xterm/addon-web-links';
@@ -294,6 +294,7 @@ interface TerminalRuntime {
   textInput?: ReturnType<typeof terminalTextInput>;
   launch: number;
   selectionRevision: number;
+  outputRevision: number;
 }
 
 function focusedTerminalInput(runtime: TerminalRuntime, target: EventTarget | null) {
@@ -389,13 +390,6 @@ function terminalOptions(
       // and match decorations (`registerDecoration`) — both throw unless this is
       // enabled. Prompt integration also needs marker and decoration APIs.
       allowProposedApi: true,
-      // A program may put an unrelated URI behind arbitrary visible text
-      // with OSC 8. Consume every such target, including non-web schemes,
-      // so xterm never falls back to opening an untrusted URL.
-      linkHandler: {
-        allowNonHttpProtocols: true,
-        activate(event: MouseEvent) { event.preventDefault(); },
-      },
       macOptionIsMeta,
       minimumContrastRatio: 1,
       rightClickSelectsWord: false,
@@ -1141,49 +1135,66 @@ function TerminalPanelImpl({
   const mountRuntime = useCallback(
     (key: number, container: HTMLDivElement) => {
       if (runtimesRef.current.has(key)) return;
-      const term = new Terminal(
-        terminalOptions(appearanceRef.current, paletteRef.current, optionMetaRef.current),
-      );
+      type WebHit = { id: string; uri: string; range?: IViewportRange; current: () => boolean };
+      let hovered: WebHit | null = null;
+      let pressed: WebHit | null = null;
+      const hoverWeb = (uri: string, range: IViewportRange, encoded: boolean) => {
+        const id = running();
+        const owner = ownerRef.current;
+        const { launch, outputRevision } = runtime;
+        const cells = id && (encoded
+          ? terminalBrowserDestination(uri) && terminalEncodedWebCells(term, uri, range)
+          : publicTerminalAddress(uri) && terminalWebCells(term, uri, range));
+        hovered = id && cells ? {
+          id, uri, range: encoded ? range : undefined,
+          current: () => running() === id && launch === runtime.launch && owner === ownerRef.current &&
+            (!encoded || outputRevision === runtime.outputRevision) && cells(),
+        } : null;
+      };
+      const activateWeb = (event: MouseEvent, uri: string, range?: IViewportRange) => {
+        event.preventDefault();
+        const gesture = runtime.linkGestures.claim(event);
+        if (!event.isTrusted || !gesture || !document.hasFocus() ||
+            document.hidden || !term.textarea || document.activeElement !== term.textarea ||
+            activeKeyRef.current !== key || pendingPaste.current || pasteBlockedRef.current ||
+            menuValueRef.current || term.hasSelection() || !running()) return;
+        const hit = hovered;
+        if (!hit || hit.range !== range || (range && pressed !== hit) ||
+            hit.uri !== uri || !hit.current() || !publicTerminalAddress(uri)) {
+          setNotice('This terminal link is unavailable. Check the address and try again.');
+          return;
+        }
+        const revision = ++actionRevision.current;
+        const current = (buttonFocused: boolean) =>
+          actionRevision.current === revision + Number(buttonFocused) && gesture() && hit.current() &&
+          activeKeyRef.current === key && !menuValueRef.current && !pendingPaste.current &&
+          !pasteBlockedRef.current && !document.hidden && document.hasFocus();
+        const open = openWebLinkRef.current;
+        if (open) open(uri, {
+          id: hit.id, workspace: ownerRef.current.workspace, anchor: term.textarea, current,
+          ...(range ? { encoded: true as const } : {}),
+        });
+        else if (!range) void openExternalUrl(uri).catch(() => {
+          if (current(false)) setNotice('Could not open this external link.');
+        });
+      };
+      const term = new Terminal({
+        ...terminalOptions(appearanceRef.current, paletteRef.current, optionMetaRef.current),
+        // Consume every OSC 8 target so xterm never falls back to window.open.
+        // Its range belongs to this particular hover and activation pair.
+        linkHandler: {
+          allowNonHttpProtocols: true,
+          activate: activateWeb,
+          hover: (_event, uri, range) => hoverWeb(uri, range, true),
+          leave: () => { hovered = null; },
+        },
+      });
       const fit = new FitAddon();
       term.loadAddon(fit);
-      let hovered: { id: string; uri: string; current: () => boolean } | null = null;
-      term.loadAddon(
-        new WebLinksAddon((event: MouseEvent, uri: string) => {
-          event.preventDefault();
-          const gesture = runtime.linkGestures.claim(event);
-          if (!event.isTrusted || !gesture || !document.hasFocus() ||
-              document.hidden || !term.textarea || document.activeElement !== term.textarea ||
-              activeKeyRef.current !== key || pendingPaste.current || pasteBlockedRef.current ||
-              menuValueRef.current || term.hasSelection() || !running()) return;
-          const hit = hovered;
-          if (!hit || hit.uri !== uri || !hit.current() || !publicTerminalAddress(uri)) {
-            setNotice('This terminal link is unavailable. Check the address and try again.');
-            return;
-          }
-          const revision = ++actionRevision.current;
-          const current = (buttonFocused: boolean) =>
-            actionRevision.current === revision + Number(buttonFocused) && gesture() && hit.current() &&
-            activeKeyRef.current === key && !menuValueRef.current && !pendingPaste.current &&
-            !pasteBlockedRef.current && !document.hidden && document.hasFocus();
-          const open = openWebLinkRef.current;
-          if (open) open(uri, { id: hit.id, workspace: ownerRef.current.workspace, anchor: term.textarea, current });
-          else void openExternalUrl(uri).catch(() => {
-            if (current(false)) setNotice('Could not open this external link.');
-          });
-        }, {
-          hover(_event, uri, range) {
-            const id = running();
-            const owner = ownerRef.current;
-            const launch = runtime.launch;
-            const cells = id && publicTerminalAddress(uri) && terminalWebCells(term, uri, range);
-            hovered = id && cells ? {
-              id, uri,
-              current: () => running() === id && launch === runtime.launch && owner === ownerRef.current && cells(),
-            } : null;
-          },
-          leave() { hovered = null; },
-        }),
-      );
+      term.loadAddon(new WebLinksAddon((event, uri) => activateWeb(event, uri), {
+        hover: (_event, uri, range) => hoverWeb(uri, range, false),
+        leave: () => { hovered = null; },
+      }));
       // T103: one real SearchAddon per xterm instance. `highlightLimit` matches
       // the addon default; matches beyond it are not highlighted/counted.
       const search = new SearchAddon({ highlightLimit: TERMINAL_SEARCH_HIGHLIGHT_LIMIT });
@@ -1198,11 +1209,13 @@ function TerminalPanelImpl({
         pendingInput: '',
         launch: 0,
         selectionRevision: 0,
+        outputRevision: 0,
         nativePasteFallback: false,
         linkGestures: terminalLinkGestures(term, container, isMacPlatform(), () => {
           const id = running();
           const owner = ownerRef.current;
           const launch = runtime.launch;
+          pressed = hovered;
           if (!id || activeKeyRef.current !== key || menuValueRef.current ||
               pendingPaste.current || pasteBlockedRef.current) return null;
           return () => running() === id && runtime.launch === launch && owner === ownerRef.current &&
@@ -1253,6 +1266,7 @@ function TerminalPanelImpl({
       term.onSelectionChange?.(changed);
       let bufferType = term.buffer?.active.type;
       term.onWriteParsed?.(() => {
+        runtime.outputRevision++;
         changed();
         if (runtimesRef.current.get(key) !== runtime) return;
         const next = term.buffer?.active.type;
@@ -2057,7 +2071,10 @@ function TerminalPanelImpl({
       }
       if (!runtime) return;
       const bytes = decodeTerminalBase64(event.data_base64);
-      if (bytes.length > 0) runtime.term.write(bytes);
+      if (bytes.length > 0) {
+        runtime.outputRevision++;
+        runtime.term.write(bytes);
+      }
     };
     const onExit = (event: TerminalExitEvent) => {
       if (disposed) return;

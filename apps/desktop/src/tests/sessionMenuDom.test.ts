@@ -174,6 +174,32 @@ describe('SessionMenu — cross-project row policy (T62)', () => {
     expect(actionIds()[0]).toBe('open');
     expect(menu().querySelector('.session-menu-note')?.textContent).toBe(CROSS_PROJECT_MENU_NOTE);
   });
+
+  it.each(['', '   ', 'New session - ' + new Date(SESSION.created_at).toISOString()])(
+    'omits copy for an unnamed row %j in both menu positions', title => {
+      for (const crossProject of [false, true]) {
+        render({ session: { ...SESSION, title }, crossProject, point: crossProject ? { x: 40, y: 20 } : undefined });
+        expect(actionIds()).not.toContain('copy-title');
+        expect(actionIds()).toContain('copy-id');
+        expect(actionIds()).toContain('copy-project');
+        expect(actionIds().includes('copy-summary')).toBe(!crossProject);
+      }
+    },
+  );
+
+  it('keeps a fresh title action deliberate through held or composing keys', () => {
+    const props = render({ session: { ...SESSION, title: 'Untitled' } });
+    const item = menu().querySelector<HTMLButtonElement>('[data-session-action="copy-title"]')!;
+    item.focus();
+    for (const flags of [{ repeat: true }, { key: ' ', isComposing: true }, { keyCode: 229 }]) {
+      const event = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...flags });
+      act(() => { item.dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(true);
+    }
+    expect(props.onAction).not.toHaveBeenCalled();
+    act(() => item.click());
+    expect(props.onAction).toHaveBeenCalledExactlyOnceWith('copy-title');
+  });
 });
 
 describe('SessionMenu — T78 background Stop', () => {

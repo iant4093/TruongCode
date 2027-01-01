@@ -6,6 +6,7 @@ import { DELETE_UNDO_MS, DELETE_UNDO_SECONDS } from '../lib/pendingDelete';
 import {
   CROSS_PROJECT_MENU_NOTE,
   deleteConfirmCopy,
+  sessionCopyTitle,
   sessionMenuSections,
   type SessionMenuOptions,
 } from '../lib/sessionActions';
@@ -20,6 +21,35 @@ const TOP_LEVEL: SessionMenuOptions = {
 };
 const flat = (options: SessionMenuOptions = TOP_LEVEL) =>
   sessionMenuSections(options).flatMap((section) => section.items);
+
+describe('saved session titles for copying', () => {
+  const stamp = '2025-02-03T14:15:16.037Z';
+  const created = Date.parse(stamp);
+  it('uses the trusted full name and never a display fallback', () => {
+    for (const value of [undefined, '', '  ', 'A\nB', '\u2068hidden', 'x'.repeat(121)]) {
+      expect(sessionCopyTitle(value, created, false)).toBeNull();
+    }
+    expect(sessionCopyTitle('Untitled', created, false)).toBe('Untitled');
+    expect(sessionCopyTitle('  前端  work  ', created, false)).toBe('前端  work');
+    expect(sessionCopyTitle('🔎'.repeat(120), created, true)).toBe('🔎'.repeat(120));
+  });
+
+  it.each([false, true])('recognizes a historical label only on its exact owner, child=%s', child => {
+    const generated = (child ? 'Child session - ' : 'New session - ') + stamp;
+    expect(sessionCopyTitle(generated, created, child)).toBeNull();
+    expect(sessionCopyTitle(generated, created + 1, child)).toBe(generated);
+    expect(sessionCopyTitle(generated, created, !child)).toBe(generated);
+    expect(sessionCopyTitle(generated, Number.MAX_SAFE_INTEGER, child)).toBe(generated);
+    for (const name of [generated + ' notes', generated.slice(0, -5) + 'Z', generated.replace('-02-', '-14-')]) {
+      expect(sessionCopyTitle(name, created, child)).toBe(name);
+    }
+  });
+
+  it('keeps every other action in its original position', () => {
+    const actions = flat({ ...TOP_LEVEL, canCopyTitle: true });
+    expect(flat({ ...TOP_LEVEL, canCopyTitle: false })).toEqual(actions.filter(item => item.id !== 'copy-title'));
+  });
+});
 
 describe('sessionMenuSections', () => {
   it('disables Fork for the running or stopping row, including a worker and another project', () => {

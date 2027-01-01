@@ -1,5 +1,7 @@
 //! One explicit terminal launch owns this disclosure. Eligibility never follows
-//! a tab, project, renamed chat or new replay after the first native frame.
+//! a tab, project or new replay after the first native frame. A saved
+//! title must match at both ends. A first turn has no title to review
+//! until the reply, and only qualifies on a private screen.
 use super::{inline, AppState, Event, KeyCode, KeyEventKind, KeyModifiers, Size, Surface};
 use crate::tui::{app::Guard, clipboard, saved_search, state::CopyTarget, tabs};
 use opencode_core::{Message, MessagePart, Role};
@@ -17,7 +19,12 @@ struct Owner {
     id: Uuid,
     created: i64,
     epoch: u64,
-    title: blake3::Hash,
+    title: Title,
+}
+
+enum Title {
+    Saved(blake3::Hash),
+    FirstTurn,
 }
 
 #[derive(Default)]
@@ -95,10 +102,28 @@ impl Splash {
                 id: row.id,
                 created: row.created_at,
                 epoch: state.transcript_epoch,
-                title: blake3::hash(row.title.as_bytes()),
+                title: Title::Saved(blake3::hash(row.title.as_bytes())),
             });
         Self {
             pending: true,
+            owner,
+        }
+    }
+
+    pub(in crate::tui) fn starting_chat(state: &AppState, row: &SessionRecord) -> Self {
+        let owner = (row.parent_id.is_none()
+            && state.session_id == Some(row.id)
+            && row.title.is_empty()
+            && state.transcript.is_empty())
+        .then_some(Owner {
+            replay: state.mini_replay,
+            id: row.id,
+            created: row.created_at,
+            epoch: state.transcript_epoch,
+            title: Title::FirstTurn,
+        });
+        Self {
+            pending: false,
             owner,
         }
     }
@@ -115,7 +140,7 @@ impl Splash {
             || state.worker_parent.is_some()
             || row.title != state.session_title
             || row.title.len() > 256
-            || blake3::hash(row.title.as_bytes()) != owner.title
+            || matches!(&owner.title, Title::Saved(hash) if blake3::hash(row.title.as_bytes()) != *hash)
             || !guard.automatic(&row.title)
             || !guard.allows_attachment(&row.title)
         {
@@ -124,19 +149,31 @@ impl Splash {
         clipboard::checked(state, CopyTarget::Resume, guard).ok()
     }
 
-    pub(in crate::tui) fn exit_lines(
+    pub(in crate::tui) fn exit_lines<'a>(
         &self,
         state: &AppState,
         size: Size,
         review: &Review,
+        first_prompt: impl FnOnce() -> Option<&'a str>,
     ) -> Option<Zeroizing<String>> {
         let command = self.command(state, review)?;
+        let label = match self.owner.as_ref()?.title {
+            Title::Saved(_) => state.session_title.as_str(),
+            Title::FirstTurn => {
+                let prompt = first_prompt()?;
+                if safe_name(&state.session_title, prompt) {
+                    &state.session_title
+                } else {
+                    "New session"
+                }
+            }
+        };
         let brand = if state.mini_replay.is_some() {
             BRAND
         } else {
             "TruongCode"
         };
-        let title = format!("{brand} - {}", state.session_title);
+        let title = format!("{brand} - {label}");
         if size.height < 3
             || !fits(&command, size)
             || !fits(&title, size)

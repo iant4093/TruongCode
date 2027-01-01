@@ -181,6 +181,58 @@ fn missing_interactive_sessions_fail_before_startup_and_only_log_when_requested(
 }
 
 #[test]
+fn malformed_session_selectors_do_not_echo_pasted_text_or_start_a_runtime() {
+    let lab = tempdir().unwrap();
+    let root = lab.path();
+    for invalid in [
+        "PASTED\nSECOND_LINE",
+        "PASTED\u{1b}]2;renamed\u{7}",
+        "/Users/PASTED/work",
+        "ses_PASted/name",
+        "pastedidentifierthatistoolong",
+        "sk-redacted",
+        "ghp_redacted",
+        "PASTED\u{202e}value",
+    ] {
+        for prefix in [
+            &["-s"][..],
+            &["tui", "--session"],
+            &["mini", "-s"],
+            &["run", "-s"],
+            &["session", "lineage"],
+            &["export"],
+        ] {
+            let output = launch_command(root)
+                .current_dir(root)
+                .args(prefix)
+                .arg(invalid)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(2), "{prefix:?}");
+            assert!(output.stdout.is_empty());
+            let error = String::from_utf8(output.stderr).unwrap();
+            assert!(
+                error.contains("Invalid session ID") && error.contains("invalid value"),
+                "{error}"
+            );
+            for text in [
+                "PASTED",
+                "PASted",
+                "SECOND_LINE",
+                "pasted",
+                "redacted",
+                "renamed",
+                "\u{202e}",
+                "\x1b",
+            ] {
+                assert!(!error.contains(text), "{error}");
+            }
+        }
+    }
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
+}
+
+#[test]
 fn malformed_interactive_session_ids_keep_usage_errors_without_startup() {
     let lab = tempdir().unwrap();
     let root = lab.path();
@@ -191,7 +243,7 @@ fn malformed_interactive_session_ids_keep_usage_errors_without_startup() {
     ] {
         let error = selection_error(root, args, 2);
         assert!(
-            error.contains("invalid value") && error.contains("bad_id"),
+            error.contains("invalid value") && error.contains("Invalid session ID: bad_id"),
             "{error}"
         );
         assert!(
@@ -541,6 +593,7 @@ fn color_flags_apply_only_to_interactive_launches() {
             ("--color=never", false, Some(ColorMode::Never)),
             ("--color=auto", false, Some(ColorMode::Auto)),
             ("--color=light", false, Some(ColorMode::Light)),
+            ("--color=system", false, Some(ColorMode::System)),
         ] {
             let cli = Cli::try_parse_from(prefix.iter().copied().chain([flag, "."])).unwrap();
             let options = match cli.command {

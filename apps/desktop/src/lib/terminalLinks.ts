@@ -206,6 +206,29 @@ export function terminalWebCells(term: Terminal, uri: string, range: IViewportRa
   return current() ? current : null;
 }
 
+/** xterm gives OSC 8 links a target separate from the visible label and
+ * reports a single physical line. Never offer a partial, styled-over,
+ * concealed or differently labelled destination. */
+export function terminalEncodedWebCells(term: Terminal, uri: string, range: IViewportRange) {
+  const { x, y } = range.start;
+  if (y !== range.end.y || x < 1 || range.end.x > term.cols ||
+      range.end.x - x + 1 !== uri.length || !/^[!-~]+$/.test(uri)) return null;
+  const token = terminalWebCells(term, uri, range);
+  if (!token) return null;
+  const current = () => {
+    if (!token()) return false;
+    const line = term.buffer.active.getLine(y - 1);
+    if (!line) return false;
+    for (let offset = 0; offset < uri.length; offset++) {
+      const cell = line.getCell(x - 1 + offset);
+      if (!cell || cell.getWidth() !== 1 || cell.getChars() !== uri[offset] ||
+          cell.isInvisible() || !cell.isFgDefault() || !cell.isBgDefault()) return false;
+    }
+    return true;
+  };
+  return current() ? current : null;
+}
+
 /** Links belong to the exact live id and the cells that were hovered.
  * Output, scrollback recycling and restart can all invalidate a pending click. */
 export function terminalFileProvider(

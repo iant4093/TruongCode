@@ -4,6 +4,19 @@
 // here so they stay unit-testable.
 
 import { DELETE_UNDO_SECONDS } from './pendingDelete';
+import { copyableSessionTitle } from './sessionMentions';
+
+/** Display labels can stand in for a missing name. A date in a real title
+ * is ordinary unless both the historical prefix and creation stamp agree. */
+export function sessionCopyTitle(raw: unknown, createdAt: number, child: boolean): string | null {
+  const title = copyableSessionTitle(raw);
+  const prefix = child ? 'Child session - ' : 'New session - ';
+  if (title?.startsWith(prefix) && Number.isSafeInteger(createdAt)) {
+    const stamp = new Date(createdAt).toJSON();
+    if (stamp?.length === 24 && title === prefix + stamp) return null;
+  }
+  return title;
+}
 
 export type SessionActionId =
   | 'open'
@@ -56,6 +69,7 @@ export interface SessionMenuSection {
 }
 
 export interface SessionMenuOptions {
+  canCopyTitle?: boolean;
   sectionLabel?: string;
   pinFolder?: boolean;
   pinMove?: { index: number; count: number; custom: boolean };
@@ -252,11 +266,11 @@ export function sessionMenuSections(options: SessionMenuOptions): SessionMenuSec
           label: 'Copy session ID',
           description: 'Copy full UUID',
         },
-        {
-          id: 'copy-title',
+        ...(options.canCopyTitle === false ? [] : [{
+          id: 'copy-title' as const,
           label: 'Copy session title',
           description: 'Copy title',
-        },
+        }]),
         {
           id: 'copy-project',
           label: 'Copy project path',

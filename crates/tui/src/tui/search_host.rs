@@ -333,9 +333,16 @@ impl Host {
             && self.state.workspace_root == self.runtime.workspace_root
             && self.state.active_agent == self.active_agent
             && self.runner.mode() == self.state.mode
-            && row.mode == self.state.mode
-            && row.model_id == self.state.model_id
             && self.runner.config().model.id == self.state.displayed_model()
+            && self.directory_session(row)
+    }
+
+    pub(super) fn directory_session(&self, row: super::SessionRecord) -> bool {
+        let session = self.session_id;
+        row.mode == self.state.mode
+            && row.model_id == self.state.model_id
+            && row.workspace_path == self.runtime.workspace_key
+            && row.parent_id.is_none()
             && self
                 .state
                 .tabs
@@ -434,6 +441,9 @@ impl Host {
         else {
             return self.clear_file_results(Status::Unavailable);
         };
+        if !self.recent_choices_current().await {
+            return self.clear_file_results(Status::Unavailable);
+        }
         let Some(label) = self
             .status_caption()
             .await
@@ -543,10 +553,11 @@ impl Host {
             return;
         };
         if target.directory {
-            let Some(listing) = self.directory_listing(&target.query, &access) else {
+            let Some(mut listing) = self.directory_listing(&target.query, &access) else {
                 self.clear_file_results(Status::Unavailable);
                 return;
             };
+            listing.restore(&self.runtime);
             self.file_index.directories.listing = Some(listing);
         }
         // Prune cached names again to catch deletions and link swaps since
@@ -657,7 +668,8 @@ impl Host {
             self.clear_file_results(Status::Unavailable);
             return;
         };
-        if active.target.directory && !self.current_listing() {
+        if active.target.directory && (!self.current_listing() || !self.directory_policy_current())
+        {
             self.clear_file_results(Status::Unavailable);
             return;
         }
@@ -686,12 +698,14 @@ impl Host {
             };
             self.state.file_menu.location =
                 Some((active.target.clone(), zeroize::Zeroizing::new(label)));
+            listing.refresh(&self.runtime);
             *matches = paths
                 .iter()
                 .take(crate::tui::completions::MAX_COMPLETION_ITEMS)
                 .filter_map(|path| {
                     listing.publish(path, &active.access, |value| {
-                        editor::validate(value, &values).is_ok()
+                        !values.contains_diff_value(value)
+                            && editor::validate(value, &values).is_ok()
                     })
                 })
                 .collect();
@@ -816,7 +830,10 @@ impl Host {
             .await
     }
 
-    async fn checked_metadata(&self, guard: impl FnOnce(&Access) -> bool + Send + 'static) -> bool {
+    pub(super) async fn checked_metadata(
+        &self,
+        guard: impl FnOnce(&Access) -> bool + Send + 'static,
+    ) -> bool {
         let Some(access) = Access::new(&self.runner) else {
             return false;
         };
@@ -846,7 +863,7 @@ impl Host {
         if !self.fresh_choice(index, label).await
             || !self.file_owner(target)
             || std::time::Instant::now() >= deadline
-            || self.forget_directory(index, label).is_none()
+            || self.forget_directory(index, label, deadline).is_none()
         {
             self.clear_file_results(Status::Unavailable);
             self.state.push_notice(

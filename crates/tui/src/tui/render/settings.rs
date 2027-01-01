@@ -175,6 +175,8 @@ fn content(
                 "Auto follows NO_COLOR and COLORFGBG · {}",
                 choices.automatic.label()
             )
+        } else if menu.theme_choice() == Some(ColorMode::System) {
+            "Preview · Uses your terminal colors. Enter saves. Esc cancels.".to_owned()
         } else {
             "Preview · Enter saves this theme. Esc cancels.".to_owned()
         };

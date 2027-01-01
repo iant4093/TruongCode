@@ -1059,6 +1059,42 @@ describe('document application: zoom, reduce motion, colour scheme', () => {
     expect(frame).toMatch(/zoom:\s*var\(--ui-zoom,\s*1\);/);
   });
 
+  it('scales root dialog panels without their backdrops, nested dialogs or pointer menus', async () => {
+    const { readFileSync } = await import('node:fs' as string) as {
+      readFileSync(path: URL, encoding: 'utf8'): string;
+    };
+    const { JSDOM } = await import('jsdom' as string) as {
+      JSDOM: new (html: string) => { window: Window };
+    };
+    const css = readFileSync(new URL('../styles/workbench.css', import.meta.url), 'utf8');
+    const selectors = [...css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{([^{}]+)\}/g)]
+      .filter(([, , rules]) => /\bzoom:\s*var\(--ui-zoom,\s*1\);/.test(rules))
+      .map(([, selector]) => selector.trim());
+    const { window } = new JSDOM(`<html data-zoom="120"><body><main id="root">
+      <div class="app-window-frame" id="frame"><div class="modal-backdrop"><div class="side-question"></div></div></div>
+      <div class="palette-backdrop">
+        <div class="palette-panel" id="command"></div>
+        <div class="palette-panel quick-open-panel" id="files"></div>
+        <div class="palette-panel message-nav" id="jump"></div>
+        <div class="palette-panel message-nav queue-picker"></div>
+        <div class="palette-panel mcp-picker"></div><div class="palette-panel palette-worktrees"></div>
+      </div>
+      <div class="model-picker-backdrop"><div class="model-picker-panel" id="models"></div></div>
+      <div class="modal-backdrop">
+        <div class="rename-dialog" id="rename"></div><div class="side-question" id="ask"></div>
+        <div class="delete-dialog" id="delete" aria-labelledby="delete-session-title"></div>
+        <div class="delete-dialog" aria-labelledby="command-delete-title"></div>
+      </div>
+      <div class="context-menu"></div><div class="toast-stack"></div>
+    </main><div class="palette-backdrop"><div class="palette-panel message-nav"></div></div></body></html>`);
+    try {
+      const scaled = window.document.querySelectorAll(selectors.join(','));
+      expect([...scaled].map(element => element.id)).toEqual(['frame', 'command', 'files', 'jump', 'models', 'rename', 'ask', 'delete']);
+    } finally {
+      window.close();
+    }
+  });
+
   it('maps zoom percentages to a --ui-zoom scale and data attributes', () => {
     for (const [zoom, scale] of [[90, '0.9'], [100, '1'], [110, '1.1'], [120, '1.2']] as const) {
       const root = fakeRoot();

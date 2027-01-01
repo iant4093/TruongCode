@@ -67,13 +67,45 @@ it('zooms only the local chat content with no additional capability or stored pr
   for (const area of ['.chat-window-log', '.chat-window-prompt', '.chat-window-tools']) {
     expect(one(area).style.zoom).toBe('0.9');
   }
+  expect(document.body.style.getPropertyValue('--chat-window-panel-zoom')).toBe('0.9');
+  expect(document.body.style.zoom).toBeFalsy();
   expect(one('.display-titlebar').style.zoom).toBeFalsy();
   expect(one('main.chat-window').style.zoom).toBeFalsy();
   await key('=', { metaKey: true, code: 'Equal' });
   expect(log.style.zoom).toBe('1');
   await wheel('.display-titlebar');
   expect(log.style.zoom).toBe('1');
+  expect(document.body.style.getPropertyValue('--chat-window-panel-zoom')).toBe('1');
   expect(host.invoke.mock.calls).toHaveLength(count);
+  await act(async () => root.render(null));
+  expect(document.body.style.getPropertyValue('--chat-window-panel-zoom')).toBe('');
+});
+
+it('applies the detached zoom only to the two body portal panels', async () => {
+  const { readFileSync } = await import('node:fs' as string) as { readFileSync(path: string, encoding: 'utf8'): string };
+  const { resolve } = await import('node:path' as string) as { resolve(...parts: string[]): string };
+  const css = readFileSync(resolve(expect.getState().testPath!, '../../styles/workbench.css'), 'utf8');
+  const targets = [...css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{([^{}]+)\}/g)]
+    .filter(([, , rules]) => /\bzoom:\s*var\(--chat-window-panel-zoom,\s*1\);/.test(rules))
+    .flatMap(([, selector]) => selector.split(',').map(part => part.trim()));
+  expect(targets).toEqual(['body > .palette-backdrop > .message-nav', 'body > .chat-window-close']);
+});
+
+it.each([false, true])('restores the portal scale after Strict Mode when still owned (replaced %s)', async replaced => {
+  const name = '--chat-window-panel-zoom';
+  const style = document.body.style;
+  style.setProperty(name, '0.75', 'important');
+  try {
+    await mount();
+    expect(style.getPropertyValue(name)).toBe('1');
+    expect(style.getPropertyPriority(name)).toBe('');
+    if (replaced) style.setProperty(name, '1.25');
+    await act(async () => root.render(null));
+    expect(style.getPropertyValue(name)).toBe(replaced ? '1.25' : '0.75');
+    expect(style.getPropertyPriority(name)).toBe(replaced ? '' : 'important');
+  } finally {
+    style.removeProperty(name);
+  }
 });
 
 beforeEach(() => {

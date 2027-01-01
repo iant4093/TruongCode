@@ -25,7 +25,9 @@ import {
   markSessionUnread,
   orderPinnedFirst,
   parseSessionState,
+  refreshSessionPreferences,
   saveCompletionMark,
+  saveSessionPreference,
   saveSessionState,
   shouldMarkUnreadOnTurnFinish,
   showsUnreadIndicator,
@@ -356,6 +358,89 @@ describe('showsUnreadIndicator / isSessionSilenced', () => {
     expect(reads).toBe(0);
     expect(isSessionSilenced(ui({ muted: ['1700'] }), '0', rows, null, recent)).toBe(true);
     expect(reads).toBeLessThanOrEqual((rows.length + recent.length) * 2);
+  });
+});
+
+describe('per-session preferences shared by desktop windows', () => {
+  const key = SESSION_STATE_STORAGE_KEY;
+  const fields = ['muted', 'hidden', 'unread'] as const;
+
+  it.each(fields)('writes only one %s mark against the latest list and never resurrects a stale entry', field => {
+    const adjacent = { pinned: ['a'], pinFolders: [{ future: 3 }], archived: ['elsewhere'], extra: { held: 1 } };
+    const latest = { ...adjacent, [field]: ['from-peer'] };
+    const storage = memoryStorage({ [key]: JSON.stringify(latest) });
+    const stale = ui({ [field]: ['removed'] });
+    const mark = saveSessionPreference(stale, field, 'current', storage);
+    expect(mark).toEqual(ui({ [field]: ['from-peer', 'current'] }));
+    expect(JSON.parse(storage.data[key]!)).toEqual({ ...latest, [field]: ['from-peer', 'current'] });
+    expect(saveSessionPreference(stale, field, 'current', storage)).toBe('stale');
+    const newer = { ...adjacent, [field]: ['current', 'new-peer'] };
+    storage.data[key] = JSON.stringify(newer);
+    expect(saveSessionPreference(ui({ [field]: ['from-peer', 'current'] }), field, 'current', storage))
+      .toEqual(ui({ [field]: ['new-peer'] }));
+    expect(JSON.parse(storage.data[key]!)).toEqual({ ...adjacent, [field]: ['new-peer'] });
+  });
+
+  it.each(fields)('refuses to evict a %s entry at capacity while allowing an explicit removal', field => {
+    const entries = Array.from({ length: MAX_SESSION_STATE_IDS }, (_, i) => 'chat-' + i);
+    const raw = JSON.stringify({ [field]: entries });
+    const storage = memoryStorage({ [key]: raw });
+    expect(saveSessionPreference(ui(), field, 'new', storage)).toBe('full');
+    expect(storage.data[key]).toBe(raw);
+    expect(saveSessionPreference(ui({ [field]: entries }), field, entries[0]!, storage))
+      .toEqual(ui({ [field]: entries.slice(1) }));
+  });
+
+  it('keeps local archive and pin authority, reusing references for unchanged fields', () => {
+    const before = ui({ pinned: ['pin'], archived: ['archive'], unread: ['unread'], hidden: ['previous'] });
+    const storage = memoryStorage({ [key]: JSON.stringify({
+      pinned: ['other'], archived: ['untrusted'], unread: ['unread'], muted: ['peer'], hidden: ['hidden'],
+    }) });
+    const fresh = refreshSessionPreferences(before, storage);
+    expect(fresh).toEqual({ ...before, muted: ['peer'], hidden: ['hidden'] });
+    expect(fresh.unread).toBe(before.unread);
+    expect(refreshSessionPreferences(fresh, storage)).toBe(fresh);
+    delete storage.data[key];
+    expect(refreshSessionPreferences(fresh, storage)).toEqual(ui({ pinned: ['pin'], archived: ['archive'] }));
+  });
+
+  it('adopts only verified changes and keeps an unsaved completion until that field changes', () => {
+    const before = ui({ unread: ['local'] });
+    const newValue = JSON.stringify({ hidden: ['peer'] });
+    const storage = memoryStorage({ [key]: newValue });
+    const next = refreshSessionPreferences(before, storage, { oldValue: null, newValue });
+    expect(next.hidden).toEqual(['peer']);
+    expect(next.unread).toBe(before.unread);
+    expect(refreshSessionPreferences(before, storage, { oldValue: null, newValue: null })).toBe(before);
+    expect(refreshSessionPreferences(next, storage, { oldValue: newValue, newValue: '{}' })).toBe(next);
+    const cleared = refreshSessionPreferences(next, memoryStorage(), { oldValue: newValue, newValue: null });
+    expect(cleared).toEqual(before);
+  });
+
+  it('declines malformed data, concurrent replacement, hidden or archived targets and failed writes', () => {
+    const before = ui({ muted: ['keep'] });
+    for (const raw of ['{', 'null', '{"hidden":null}', '{"muted":["a","a"]}', '{"unread":[" a"]}',
+      JSON.stringify({ hidden: Array.from({ length: MAX_SESSION_STATE_IDS + 1 }, (_, i) => String(i)) })]) {
+      const storage = memoryStorage({ [key]: raw });
+      expect(saveSessionPreference(before, 'muted', 'chat', storage)).toBe('failed');
+      expect(refreshSessionPreferences(before, storage)).toBe(before);
+      expect(storage.data[key]).toBe(raw);
+    }
+    for (const raw of ['{"hidden":["chat"]}', '{"archived":["chat"]}']) {
+      const storage = memoryStorage({ [key]: raw });
+      expect(saveSessionPreference(before, 'unread', 'chat', storage)).toBe('stale');
+      expect(storage.data[key]).toBe(raw);
+    }
+    let writes = 0;
+    let reads = 0;
+    expect(saveSessionPreference(before, 'unread', 'chat', {
+      getItem: () => reads++ === 0 ? '{}' : '{"unread":["newer"]}', setItem: () => { writes++; },
+    })).toBe('stale');
+    expect(writes).toBe(0);
+    expect(saveSessionPreference(before, 'unread', 'chat', null)).toBe('failed');
+    expect(saveSessionPreference(before, 'muted', 'chat', {
+      getItem: () => '{}', setItem: () => { throw new Error('quota'); },
+    })).toBe('failed');
   });
 });
 

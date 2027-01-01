@@ -211,6 +211,83 @@ export function saveSessionUpdate(
   }
 }
 
+const sessionPreferences = ['muted', 'hidden', 'unread'] as const;
+export type SessionPreference = typeof sessionPreferences[number];
+
+// Startup tolerates damaged data. A live edit must never turn a truncated
+// or normalized list back into the authoritative list for another window.
+function preferenceSnapshot(raw: string | null) {
+  const source: unknown = raw === null ? {} : JSON.parse(raw);
+  if (!isRecord(source)) return null;
+  const state = parseSessionState(source);
+  for (const key of [...sessionPreferences, 'archived'] as const) {
+    const entries = source[key];
+    if (entries !== undefined && (!Array.isArray(entries) || entries.length !== state[key].length ||
+        state[key].some((entry, index) => entry !== entries[index]))) return null;
+  }
+  return { state, source };
+}
+
+function sameIds(left: readonly string[], right: readonly string[]) {
+  return left.length === right.length && left.every((id, index) => id === right[index]);
+}
+
+/** Project only demonstrable preference changes from another window. A
+ * bare invalidation still retires held actions, without replacing rendered
+ * references or a local completion mark on an unrelated storage write.
+ * Explicit refreshes, including storage.clear(), read all three lists. */
+export function refreshSessionPreferences(
+  current: SessionUiState, storage: SessionStateStorage | null = defaultStorage(),
+  change?: Pick<StorageEvent, 'oldValue' | 'newValue'>,
+): SessionUiState {
+  if (!storage) return current;
+  try {
+    const latest = preferenceSnapshot(storage.getItem(SESSION_STATE_STORAGE_KEY));
+    if (!latest) return current;
+    const from = change && preferenceSnapshot(change.oldValue);
+    const to = change && preferenceSnapshot(change.newValue);
+    let next = current;
+    for (const key of sessionPreferences) {
+      const entries = latest.state[key];
+      if (sameIds(entries, current[key])) continue;
+      if (change && (!from || !to || sameIds(from.state[key], to.state[key]) ||
+          !sameIds(entries, to.state[key]))) continue;
+      next = { ...next, [key]: entries };
+    }
+    return next;
+  } catch {
+    return current;
+  }
+}
+
+/** The displayed menu authorizes changing one mark on one visible owner.
+ * Never toggle a newer choice, evict another ID or rewrite an adjacent key. */
+export function saveSessionPreference(
+  before: SessionUiState, key: SessionPreference, id: string,
+  storage: SessionStateStorage | null = defaultStorage(),
+): SessionUiState | 'stale' | 'full' | 'failed' {
+  if (!storage || !id || id.trim() !== id) return 'failed';
+  try {
+    const raw = storage.getItem(SESSION_STATE_STORAGE_KEY);
+    const latest = preferenceSnapshot(raw);
+    if (!latest) return 'failed';
+    const { state, source } = latest;
+    const entries = state[key];
+    const remove = entries.includes(id);
+    if (remove !== before[key].includes(id) ||
+        state.hidden.includes(id) !== before.hidden.includes(id) ||
+        state.archived.includes(id) !== before.archived.includes(id)) return 'stale';
+    if (!remove && entries.length >= MAX_SESSION_STATE_IDS) return 'full';
+    const changed = remove ? entries.filter(entry => entry !== id) : [...entries, id];
+    const body = JSON.stringify({ ...source, [key]: changed });
+    if (storage.getItem(SESSION_STATE_STORAGE_KEY) !== raw) return 'stale';
+    storage.setItem(SESSION_STATE_STORAGE_KEY, body);
+    return { ...before, [key]: changed };
+  } catch {
+    return 'failed';
+  }
+}
+
 /** A completion adds one mark to the current list. Only a mark that was
  * actually added here can be cleared automatically. Reject an intervening
  * read, manual edit or malformed list instead of replacing another window's

@@ -3,6 +3,7 @@
 //! widget overrides without changing text, cursor positions or hit targets.
 mod contrast;
 mod light;
+mod system;
 
 use super::Theme;
 use crate::tui::state::AppState;
@@ -28,6 +29,8 @@ pub enum ColorMode {
     Contrast,
     /// Use Copper Tide on a light canvas.
     Light,
+    /// Use the terminal's own background, text and ANSI palette for Copper Tide.
+    System,
 }
 
 /// A saved explicit color is already a locked mode. Auto follows the
@@ -81,17 +84,19 @@ impl ModeAction {
 }
 
 impl ColorMode {
-    pub(in crate::tui) const THEMES: [Self; 5] = [
+    pub(in crate::tui) const THEMES: [Self; 6] = [
         Self::Auto,
         Self::Always,
         Self::Contrast,
         Self::Never,
         Self::Light,
+        Self::System,
     ];
 
     pub(in crate::tui) fn matches(self, query: &str) -> bool {
         let names = match self {
-            Self::Auto => "auto default system terminal no_color no-color",
+            Self::Auto => "auto default no_color no-color",
+            Self::System => "system terminal ansi palette",
             Self::Always => "copper tide always dark",
             Self::Light => "copper tide light",
             Self::Never => "monochrome mono never no color",
@@ -107,6 +112,7 @@ impl ColorMode {
             Self::Light => "Copper Tide Light",
             Self::Never => "Monochrome",
             Self::Contrast => "High contrast",
+            Self::System => "System palette",
         }
     }
 }
@@ -170,6 +176,7 @@ impl LaunchColors {
             ColorMode::Never => monochrome(frame),
             ColorMode::Contrast => contrast::finish(frame),
             ColorMode::Light => light::finish(frame),
+            ColorMode::System => system::finish(frame),
             ColorMode::Auto | ColorMode::Always => {}
         }
     }
@@ -218,7 +225,7 @@ impl ColorOverride {
     pub(in crate::tui) fn apply(&mut self, launch: LaunchColors, saved: ColorMode) {
         if !matches!(
             launch.choice.unwrap_or(saved),
-            ColorMode::Always | ColorMode::Contrast | ColorMode::Light
+            ColorMode::Always | ColorMode::Contrast | ColorMode::Light | ColorMode::System
         ) {
             self.restore();
         } else if !self.forced && crossterm::style::Colored::ansi_color_disabled_memoized() {
@@ -240,17 +247,24 @@ impl Drop for ColorOverride {
     }
 }
 
+fn badge_color(bg: ratatui::style::Color, theme: &Theme) -> bool {
+    [
+        theme.accent,
+        theme.secondary,
+        theme.explore,
+        theme.warning,
+        theme.error,
+        theme.success,
+    ]
+    .contains(&bg)
+}
+
 fn monochrome(frame: &mut Frame) {
     let theme = Theme::default();
     for cell in &mut frame.buffer_mut().content {
         let mut emphasis = cell.modifier;
         let selected = cell.bg == theme.selection_bg;
-        let badge = cell.bg == theme.accent
-            || cell.bg == theme.secondary
-            || cell.bg == theme.explore
-            || cell.bg == theme.warning
-            || cell.bg == theme.error
-            || cell.bg == theme.success;
+        let badge = badge_color(cell.bg, &theme);
         let danger =
             cell.fg == theme.error || cell.fg == theme.warning || cell.fg == theme.diff_remove;
         let focus = cell.fg == theme.border_focus

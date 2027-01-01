@@ -551,3 +551,94 @@ fn theme_actions_follow_automatic_color_and_respect_mono_and_launch_flags() {
         }
     }
 }
+
+#[test]
+fn system_palette_keeps_native_surfaces_semantic_slots_and_selection_cues() {
+    use Color::{Indexed, Reset, Rgb};
+    let t = Theme::default();
+    let pairs = [
+        (t.text, t.ink, Reset),
+        (t.code_fg, t.code_bg, Reset),
+        (t.accent, t.surface, Indexed(5)),
+        (t.secondary, t.surface_alt, Indexed(6)),
+        (t.diff_add, t.diff_add_bg, Indexed(2)),
+        (t.diff_remove, t.diff_remove_bg, Indexed(1)),
+        (t.diff_hunk, t.diff_hunk_bg, Indexed(6)),
+        (t.warning, t.surface, Indexed(3)),
+        (t.error, t.surface, Indexed(1)),
+        (t.user, t.surface, Indexed(4)),
+        (t.ink, t.success, Indexed(2)),
+        (t.text, t.selection_bg, Reset),
+        (Rgb(170, 170, 168), t.code_bg, Reset),
+        (Rgb(236, 52, 28), t.code_bg, Indexed(1)),
+        (Indexed(46), t.code_bg, Indexed(2)),
+        (Indexed(244), t.code_bg, Reset),
+    ];
+    let mut term = Terminal::new(TestBackend::new(pairs.len() as u16, 1)).unwrap();
+    term.draw(|frame| {
+        for (cell, (fg, bg, _)) in frame.buffer_mut().content.iter_mut().zip(pairs) {
+            cell.set_symbol("a").set_style(
+                Style::new()
+                    .fg(fg)
+                    .bg(bg)
+                    .add_modifier(Modifier::UNDERLINED | Modifier::DIM),
+            );
+            cell.underline_color = t.user;
+        }
+        system::finish(frame);
+        let first = frame.buffer_mut().clone();
+        system::finish(frame);
+        assert_eq!(frame.buffer_mut(), &first);
+    })
+    .unwrap();
+    for ((fg, bg, expected), cell) in pairs.into_iter().zip(term.backend().buffer().content()) {
+        assert_eq!(
+            (cell.fg, cell.bg, cell.underline_color),
+            (expected, Reset, Indexed(4))
+        );
+        assert!(cell.modifier.contains(Modifier::UNDERLINED));
+        let reversed = bg == t.selection_bg || bg == t.success;
+        assert_eq!(cell.modifier.contains(Modifier::REVERSED), reversed);
+        if reversed || fg == t.error || fg == t.warning || fg == t.accent {
+            assert!(cell.modifier.contains(Modifier::BOLD));
+            assert!(!cell.modifier.contains(Modifier::DIM));
+        }
+    }
+}
+
+#[test]
+fn system_theme_preview_and_launch_override_leave_copper_tide_preferences_intact() {
+    let mut state = AppState::new(".");
+    state.colors = LaunchColors::from_env(None);
+    state.composer.set_text("Never lose my selection");
+    let original = draw(&mut state, true);
+    for query in ["system", "ansi", "terminal palette"] {
+        state.open_themes(query);
+        assert_eq!(state.frame_colors(), ColorMode::System);
+        let preview = draw(&mut state, true);
+        assert!(preview.content().iter().all(|cell| cell.bg == Color::Reset));
+        assert!(preview
+            .content()
+            .iter()
+            .any(|cell| cell.fg == Color::Indexed(5)));
+        state.overlay = Overlay::None;
+        assert_eq!(state.view.colors, ColorMode::Auto);
+        assert_eq!(draw(&mut state, true), original);
+    }
+    use crate::tui::display::Setting;
+    for mode in [
+        ColorMode::Never,
+        ColorMode::System,
+        ColorMode::Light,
+        ColorMode::Contrast,
+        ColorMode::Always,
+        ColorMode::Auto,
+    ] {
+        state.change_view(Setting::Colors, false);
+        assert_eq!(state.view.colors, mode);
+    }
+    state.view.colors = ColorMode::System;
+    state.colors.choice = Some(ColorMode::Always);
+    assert_eq!(draw(&mut state, true), original);
+    assert_eq!(state.view.colors, ColorMode::System);
+}

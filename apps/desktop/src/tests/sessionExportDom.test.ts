@@ -31,6 +31,7 @@ let root: Root;
 let container: HTMLDivElement;
 let pick: () => Promise<string | null>;
 let read: () => Promise<string>;
+let summary: () => Promise<string>;
 let source: typeof board;
 const recorded = 'Save the session as JSON to include recordings.';
 
@@ -41,6 +42,7 @@ beforeEach(async () => {
   localStorage.clear();
   pick = async () => '/private/Transcript.md';
   read = async () => '{}';
+  summary = async () => '{"sanitized":true}';
   source = board;
   invoke.mockReset().mockImplementation(async (cmd: string) => {
     switch (cmd) {
@@ -55,6 +57,7 @@ beforeEach(async () => {
       case 'save_opencode_session': return pick();
       case 'save_recorded_session_json': return pick();
       case 'export_session_json': return read();
+      case 'export_sanitized_session_json': return summary();
       default: throw new Error('Unavailable ' + cmd);
     }
   });
@@ -372,4 +375,72 @@ it('binds the command palette save to the active row and explains native failure
   }]]);
   expect(document.body.textContent).toContain('Choose a new file name.');
   expect(document.body.textContent).not.toContain('Markdown saved');
+});
+
+function mockClipboard() {
+  const writeText = vi.fn(async (_text: string) => {});
+  vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+  return writeText;
+}
+
+async function copyRow(id: string, action: 'id' | 'summary') {
+  const trigger = document.querySelector<HTMLButtonElement>('.session-row-wrap[data-session-id="' + id + '"] .session-row-actions')!;
+  await act(async () => trigger.click());
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-session-action="copy-' + action + '"]')!.click());
+  expect(document.activeElement).toBe(trigger);
+}
+
+it('copies the inactive summary alone and reports a refused request without exposing the error', async () => {
+  const writeText = mockClipboard();
+  await copyRow(other.id, 'summary');
+  expect(calls('export_sanitized_session_json')).toEqual([['export_sanitized_session_json', { sessionId: other.id }]]);
+  expect(calls('export_session_json')).toEqual([]);
+  expect(calls('load_session')).toEqual([]);
+  expect(writeText).toHaveBeenCalledExactlyOnceWith('{"sanitized":true}');
+  summary = async () => { throw new Error('/private/host'); };
+  await copyRow(active.id, 'summary');
+  expect(writeText).toHaveBeenCalledTimes(1);
+  expect(document.body.textContent).toContain('Could not copy the sanitized summary.');
+  expect(document.body.textContent).not.toContain('/private/host');
+});
+
+it.each(['row', 'palette', 'switch', 'copy', 'blur', 'unmount'])(
+  'does not finish an earlier summary after %s', async takeover => {
+    const writeText = mockClipboard();
+    let finish!: (text: string) => void;
+    summary = () => new Promise(resolve => { finish = resolve; });
+    await copyRow(other.id, 'summary');
+    expect(calls('export_sanitized_session_json')).toHaveLength(1);
+    if (takeover === 'row') await copyRow(other.id, 'id');
+    if (takeover === 'palette') await palette('Export session JSON');
+    if (takeover === 'switch') await act(async () => container.querySelector<HTMLButtonElement>('.sidebar-brand')!.click());
+    if (takeover === 'copy') document.dispatchEvent(new Event('copy', { bubbles: true }));
+    if (takeover === 'blur') act(() => { window.dispatchEvent(new Event('blur')); });
+    if (takeover === 'unmount') {
+      act(() => root.unmount());
+      root = createRoot(container);
+    }
+    await act(async () => finish('older summary'));
+    expect(writeText.mock.calls).toEqual(takeover === 'row' ? [[other.id]] : takeover === 'palette' ? [['{}']] : []);
+    expect(document.body.textContent).not.toContain('Sanitized summary copied.');
+    expect(document.body.textContent).not.toContain('Could not copy');
+  },
+);
+
+it.each(['menu', 'palette', 'cut', 'failure'])('retires a pending JSON copy on a later %s', async takeover => {
+  const writeText = mockClipboard();
+  let finish!: () => void;
+  read = () => new Promise((resolve, reject) => {
+    finish = () => takeover === 'failure' ? reject(recorded) : resolve('older JSON');
+  });
+  await palette('Export session JSON');
+  expect(calls('export_session_json')).toEqual([['export_session_json', { sessionId: active.id }]]);
+  if (takeover === 'menu' || takeover === 'failure') await copyRow(other.id, 'id');
+  if (takeover === 'palette') await palette('Copy session ID');
+  if (takeover === 'cut') document.dispatchEvent(new Event('cut', { bubbles: true }));
+  await act(async () => finish());
+  expect(writeText.mock.calls).toEqual(takeover === 'cut' ? [] : [[takeover === 'palette' ? active.id : other.id]]);
+  expect(document.body.textContent).not.toContain('JSON copied.');
+  expect(document.body.textContent).not.toContain(recorded);
+  expect(calls('save_recorded_session_json')).toEqual([]);
 });

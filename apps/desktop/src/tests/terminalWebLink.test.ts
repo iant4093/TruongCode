@@ -1,7 +1,7 @@
 import type { IViewportRange, Terminal } from '@xterm/xterm';
 import { expect, it } from 'vitest';
 import { publicTerminalAddress, terminalBrowserDestination } from '../lib/browserTerminalLink';
-import { terminalWebCells } from '../lib/terminalLinks';
+import { terminalEncodedWebCells, terminalWebCells } from '../lib/terminalLinks';
 
 it('offers an unmodified public HTTPS documentation URL and displays only the host', () => {
   expect(terminalBrowserDestination('HTTPS://Docs.Example.Com')).toEqual({
@@ -39,8 +39,8 @@ it('rejects credentials, ambiguous hosts, IPs and private names before invoking 
 });
 
 const uri = 'https://docs.example.com/guide';
-function cells(text = uri) {
-  const columns = 16;
+function cells(text = uri, columns = 16) {
+  const styles = { concealed: -1, foreground: -1, background: -1 };
   const chars = Array.from('去_ ' + text + ' end');
   const end = uri.length + 3;
   const range = { start: { x: 4, y: 1 }, end: { x: end % columns, y: Math.floor(end / columns) + 1 } };
@@ -52,7 +52,12 @@ function cells(text = uri) {
         isWrapped: index !== 0, length: columns,
         getCell(x: number) {
           const pos = index * columns + x;
-          return { getChars: () => chars[pos] ?? '', getWidth: () => pos === 0 ? 2 : pos === 1 ? 0 : 1 };
+          return {
+            getChars: () => chars[pos] ?? '', getWidth: () => pos === 0 ? 2 : pos === 1 ? 0 : 1,
+            isInvisible: () => Number(pos === styles.concealed),
+            isFgDefault: () => pos !== styles.foreground,
+            isBgDefault: () => pos !== styles.background,
+          };
         },
       };
     },
@@ -61,7 +66,7 @@ function cells(text = uri) {
   const term = { cols: columns, rows: 6, buffer: { active: buffer }, hasSelection: () => selected };
   const review = (value = uri, bounds: IViewportRange = range) =>
     terminalWebCells(term as unknown as Terminal, value, bounds);
-  return { term, buffer, review, range, select: () => { selected = true; }, chars };
+  return { term, buffer, review, range, styles, select: () => { selected = true; }, chars };
 }
 
 it('binds the initial soft-wrapped cells and invalidates replacements, selection, reflow and buffer changes', () => {
@@ -94,4 +99,29 @@ it('does not accept a truncated or embedded token, but supports a link ending at
   const embedded = cells();
   embedded.chars[2] = '@';
   expect(embedded.review()).toBeNull();
+});
+
+it('requires a complete identical OSC 8 label with visible cells on the same physical line', () => {
+  const review = (text: string, cols = 64) => {
+    const row = cells(text, cols);
+    return terminalEncodedWebCells(row.term as unknown as Terminal, uri, row.range);
+  };
+  expect(review(uri)?.()).toBe(true);
+  for (const text of ['Open docs', uri.toUpperCase(), uri + '?more', uri.slice(0, -1), uri.replace('/guide', '/other')]) {
+    expect(review(text), text).toBeNull();
+  }
+  expect(review(uri, 16)).toBeNull();
+});
+
+it.each(['concealed', 'foreground', 'background'] as const)('rechecks %s styling before terminal approval', style => {
+  const { term, styles, range, chars } = cells(uri, 64);
+  const check = () => terminalEncodedWebCells(term as unknown as Terminal, uri, range);
+  const current = check();
+  expect(current?.()).toBe(true);
+  styles[style] = 7;
+  expect(current?.()).toBe(false);
+  expect(check()).toBeNull();
+  styles[style] = -1;
+  chars[7] = 'X';
+  expect(current?.()).toBe(false);
 });

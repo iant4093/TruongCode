@@ -49,6 +49,7 @@ import { placePopover } from '../lib/popover';
 import { placeContextMenu, type ContextMenuPoint } from '../lib/contextMenu';
 import {
   CROSS_PROJECT_MENU_NOTE,
+  sessionCopyTitle,
   sessionMenuSections,
   type SessionActionId,
   type SessionMenuOptions,
@@ -184,7 +185,17 @@ export function SessionMenu({
   }, [anchor]);
   const [position, setPosition] = useState<CSSProperties>({});
   const title = sessionTitle(session);
+  const canCopyTitle = sessionCopyTitle(session.title, session.created_at, session.parent_id !== null) !== null;
+  const focusedTitle = useRef(false);
+  useLayoutEffect(() => {
+    // A live refresh can remove the focused button. Keep arrows and Escape
+    // here without redirecting a held Enter to a different menu action.
+    if (!canCopyTitle && focusedTitle.current && document.activeElement === document.body) {
+      menuRef.current?.focus({ preventScroll: true });
+    }
+  }, [canCopyTitle]);
   const sections = sessionMenuSections({
+    canCopyTitle,
     sectionLabel,
     pinFolder,
     pinMove,
@@ -342,6 +353,7 @@ export function SessionMenu({
       style={position}
       data-context-menu={point ? 'session' : undefined}
       data-pointer-mode={point ? 'true' : undefined}
+      onFocusCapture={event => { focusedTitle.current = event.target.dataset.sessionAction === 'copy-title'; }}
       onKeyDown={handleMenuKeyDown}
       onContextMenu={(event) => {
         event.preventDefault();
@@ -389,7 +401,7 @@ export function SessionMenu({
                 }`}
                 title={item.hint ?? item.description}
                 data-session-action={item.id}
-                onKeyDown={item.id === 'stop' || item.id === 'save-opencode' ? guardStopKey : undefined}
+                onKeyDown={item.id === 'stop' || item.id === 'save-opencode' || item.id === 'copy-title' ? guardStopKey : undefined}
                 disabled={item.disabled === true}
                 aria-disabled={item.disabled === true ? 'true' : undefined}
                 tabIndex={-1}

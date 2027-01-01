@@ -28,6 +28,56 @@ impl FromStr for LaunchSession {
     }
 }
 
+// Clap's standard FromStr diagnostic repeats the whole argument, including
+// embedded newlines. A pasted path or prompt should not end up in stderr.
+#[derive(Clone)]
+struct Selector;
+
+impl clap::builder::ValueParserFactory for LaunchSession {
+    type Parser = clap::builder::ValueParser;
+
+    fn value_parser() -> Self::Parser {
+        Self::Parser::new(Selector)
+    }
+}
+
+impl clap::builder::TypedValueParser for Selector {
+    type Value = LaunchSession;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &std::ffi::OsStr,
+    ) -> Result<LaunchSession, clap::Error> {
+        let raw = value.to_str().unwrap_or_default();
+        raw.parse::<LaunchSession>().map_err(|reason| {
+            // Include only small, plain words to help spot a typo. Everything
+            // else gets the same actionable advice without quoting the input.
+            let mut message = String::from("Invalid session ID");
+            if (1..=16).contains(&raw.len())
+                && raw
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || matches!(b, b'_' | b'-'))
+                && !["sk-", "sk_", "ghp_", "gho_"]
+                    .iter()
+                    .any(|prefix| raw.starts_with(prefix))
+            {
+                message.push_str(": ");
+                message.push_str(raw);
+            }
+            let field = arg
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "session".to_owned());
+            clap::Error::raw(
+                clap::error::ErrorKind::ValueValidation,
+                format!("{message}\n  invalid value for '{field}': {reason}"),
+            )
+            .with_cmd(cmd)
+        })
+    }
+}
+
 impl LaunchSession {
     pub(super) fn name(&self) -> Option<&SessionName> {
         match self {

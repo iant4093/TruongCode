@@ -89,6 +89,22 @@ it('answers the exact initial challenge once for a clean window and locks input 
   expect(dialog()).toBeNull();
 });
 
+it('keeps the reviewed close choice and backward selection at the local scale', async () => {
+  await edit('draft to keep');
+  await key('-', { metaKey: true, code: 'Minus' });
+  await notice(challenge);
+  expect(dialog()).toBe(document.querySelector('body > .chat-window-close'));
+  expect(document.activeElement).toBe(button('Keep editing'));
+  await key('=', { metaKey: true, code: 'Equal' });
+  expect(document.body.style.getPropertyValue('--chat-window-panel-zoom')).toBe('0.9');
+  await key('Escape');
+  expect(choices()).toEqual(['review', 'keep']);
+  expect(document.activeElement).toBe(field());
+  expect([field().value, field().selectionStart, field().selectionEnd, field().selectionDirection])
+    .toEqual(['draft to keep', 2, 7, 'backward']);
+  expect(host.send).not.toHaveBeenCalled();
+});
+
 it('keeps the native close challenge live during hidden updates and restores the reviewed draft', async () => {
   await edit('draft to keep');
   const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true);

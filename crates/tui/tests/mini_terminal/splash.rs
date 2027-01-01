@@ -330,3 +330,86 @@ fn private_resume_hint_is_withheld_for_stale_private_or_interrupted_chats() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_chat_resume_hint_names_only_a_reviewed_title_after_exiting_the_private_screen() {
+    const PROMPT: &str = "Private first prompt";
+    for mode in ["tui", "mini"] {
+        for generated in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let (mut cmd, db, turns, defaults) = continue_fixture(root, true).await;
+            let title_path = root.join("title.jsonl");
+            // A text-only reply, or a non-retryable error to exercise the local
+            // fallback. The ordinary chat reply is identical in both cases.
+            let tape = approval_cassette("read", serde_json::json!({}));
+            let response = if generated {
+                tape.lines().last().unwrap()
+            } else {
+                r#"{"status":400}"#
+            };
+            fs::write(&title_path, response).unwrap();
+            let titles = MockCassetteServer::start(title_path).await;
+            let catalog = root.join("models.toml");
+            let models = fs::read_to_string(&catalog).unwrap();
+            fs::write(
+                &catalog,
+                models.replace(defaults.base_url(), titles.base_url()),
+            )
+            .unwrap();
+            let paths = ConfigPaths::from_roots(
+                root.join("config"),
+                root.join("empty-data"),
+                cmd.get_current_dir().unwrap(),
+            );
+            fs::write(
+                paths.data_dir.join("tui-view.json"),
+                r#"{"terminal_title":true}"#,
+            )
+            .unwrap();
+            cmd.args([mode, "--resume-hint", "--show-chat-title"]);
+            let mut term = Pty::attach(cmd, false);
+            let mut screen = WorkbenchScreen::new();
+            screen.wait(&mut term, &["fixture"]);
+            term.send(PROMPT.as_bytes());
+            screen.wait(&mut term, &[PROMPT]);
+            term.send(b"\r");
+            screen.wait(&mut term, &["All done", "● ready"]);
+            if generated {
+                term.wait("\x1b]2;TruongCode - All done\x07");
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let row = loop {
+                let rows = db.list_sessions().unwrap();
+                assert_eq!(rows.len(), 1);
+                if rows[0].title == if generated { "All done" } else { PROMPT } {
+                    break rows[0].clone();
+                }
+                assert!(Instant::now() < deadline, "{}", rows[0].title);
+                term.pump();
+            };
+            let resume = format!("opencode-rs {mode} --session {}", row.id);
+            assert!(!String::from_utf8_lossy(&term.bytes).contains(&resume));
+            term.shutdown();
+            let history = Pty::primary(&term.bytes);
+            let label = if generated { "All done" } else { "New session" };
+            let brand = if mode == "mini" { HEADER } else { "TruongCode" };
+            assert!(
+                history.contains(&format!("{brand} - {label}")),
+                "{mode} {history:?}"
+            );
+            assert_eq!(history.matches(&resume).count(), 1);
+            assert!(!history.contains(PROMPT) && !history.contains("e2e-bash-ok"));
+            let wire = String::from_utf8_lossy(&term.bytes);
+            assert!(wire.rfind(LEAVE) < wire.find(&resume));
+            assert!(!wire.contains(&format!("\x1b]2;TruongCode - {PROMPT}")));
+            assert_eq!(db.load_messages(row.id).unwrap().len(), 2);
+            assert_eq!(turns.request_count(), 1);
+            assert_eq!(titles.request_count(), 1);
+            assert_eq!(defaults.request_count(), 0);
+            titles.shutdown().await;
+            defaults.shutdown().await;
+            turns.shutdown().await;
+        }
+    }
+}

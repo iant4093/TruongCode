@@ -687,7 +687,7 @@ import {
 } from './lib/sidebarProjects';
 import { adjacentSessionId, fallbackSessionId, sessionSubtreeIds, sessionTitle, upsertSession, validateSessionTitle } from './lib/sessions';
 import {
-  copyableSessionTitle, normalizeSessionId, sessionLinkPresentation, sessionMentionDirectory,
+  normalizeSessionId, sessionLinkPresentation, sessionMentionDirectory,
 } from './lib/sessionMentions';
 import {
   destination,
@@ -966,7 +966,7 @@ import { ArchiveSync, mergeSessionArchives } from './lib/archive';
 import {
   ARCHIVE_TOAST_MS, ArchiveHistory, restoredArchiveTabs, type ArchiveBatch,
 } from './lib/archiveHistory';
-import type { SessionActionId } from './lib/sessionActions';
+import { sessionCopyTitle, type SessionActionId } from './lib/sessionActions';
 import { sessionMenuRow, type SessionMenuTarget } from './lib/sessionMenu';
 import {
   ATTACHMENT_ERRORS,
@@ -1033,9 +1033,10 @@ import {
   loadSessionState,
   MAX_SESSION_STATE_IDS,
   readSessionState,
+  refreshSessionPreferences,
   saveCompletionMark,
   saveHomeRead,
-  markSessionRead,
+  saveSessionPreference,
   markSessionUnread,
   SESSION_STATE_STORAGE_KEY,
   adoptPinLayout,
@@ -1044,9 +1045,8 @@ import {
   withPinOrder,
   shouldMarkUnreadOnTurnFinish,
   toggleHidden,
-  toggleMuted,
   togglePinned,
-  toggleUnread,
+  type SessionPreference,
   type SessionUiState,
 } from './lib/sessionState';
 import { MOVE_BUSY_HINT, moveSuccessToast } from './lib/moveSession';
@@ -2839,9 +2839,11 @@ export function App() {
     notificationTaps.dispose();
   }, [notificationTaps]);
   const chipMenuSequence = useRef(0);
+  const sessionCopy = useRef<AbortController | null>(null);
   const questionLoad = useRef(0);
   useEffect(() => () => {
     replyMount.current += 1;
+    sessionCopy.current?.abort();
     displayReviews.check();
     const importing = ref.current.importing;
     if (!importing?.committing) discardSessionImport(importing?.review?.ticket);
@@ -12566,10 +12568,57 @@ export function App() {
     }
   }
 
-  /** Copy one session value to the clipboard and toast success/failure. */
-  async function copySessionValue(value: string, success: string, failure: string) {
-    const copied = await copyToClipboard(value);
-    pushToast(copied ? 'success' : 'error', copied ? success : failure);
+  // Reserve the copy at the gesture, before a native read. The most recent
+  // choice owns both the clipboard fallback and the result notice.
+  async function copySessionValue(
+    value: string | (() => Promise<string>), success: string, failure: string,
+    options: { anchor?: HTMLElement; owns?: () => boolean; fullExport?: boolean } = {},
+  ) {
+    sessionCopy.current?.abort();
+    const control = new AbortController();
+    sessionCopy.current = control;
+    const { signal } = control;
+    const origin = ref.current;
+    const { anchor } = options;
+    let fallback: HTMLTextAreaElement | undefined;
+    const current = (area?: HTMLTextAreaElement) => {
+      fallback = area;
+      const live = ref.current;
+      return sessionCopy.current === control && !signal.aborted && !streamDocumentHidden() &&
+        !live.sessionMenu && !live.paletteOpen && !getContextMenuRequest() &&
+        !live.pendingSessionId && !live.workspaceBusy && live.view === origin.view &&
+        live.composerOwner === origin.composerOwner && live.preferences.activeTabId === origin.preferences.activeTabId &&
+        sameComposerOrigin(live.board, origin.board) &&
+        live.board.activeSession?.created_at === origin.board.activeSession?.created_at &&
+        (!anchor || (anchor.isConnected && document.activeElement === (area ?? anchor))) &&
+        (!options.owns || options.owns());
+    };
+    // A new gesture can copy elsewhere before the host or clipboard replies.
+    // The helper's own temporary textarea may itself dispatch a copy event.
+    const retire = (event: Event) => {
+      if (event.type !== 'copy' || !fallback || event.target !== fallback) control.abort();
+    };
+    for (const type of ['copy', 'cut', 'beforeinput', 'pointerdown', 'keydown']) {
+      window.addEventListener(type, retire, { capture: true, signal });
+    }
+    window.addEventListener('blur', retire, { signal });
+    window.addEventListener('pagehide', retire, { signal });
+    signal.addEventListener('abort', watchVisibility(() => control.abort()), { once: true });
+    try {
+      if (!current()) return;
+      const text = typeof value === 'string' ? value : await value();
+      if (!current()) return;
+      if (typeof text !== 'string' || !text) throw new Error('Invalid session copy');
+      const copied = await copyToClipboard(text, current, anchor);
+      if (current()) pushToast(copied ? 'success' : 'error', copied ? success : failure);
+    } catch (error) {
+      if (!current()) return;
+      if (options.fullExport && error === RECORDED_SESSION_EXPORT) pushToast('info', RECORDED_SESSION_EXPORT);
+      else pushToast('error', options.fullExport ? 'Could not export the session.' : failure);
+    } finally {
+      control.abort();
+      if (sessionCopy.current === control) sessionCopy.current = null;
+    }
   }
 
   function handleSessionAction(action: SessionActionId, menu: AppState['sessionMenu']) {
@@ -12595,7 +12644,20 @@ export function App() {
       return;
     }
     const sessionId = menu.sessionId;
-    closeSessionMenu(false, menu);
+    const focus = document.activeElement;
+    const restore = action.startsWith('copy-') && (focus === menu.anchor || focus === document.body ||
+      !!document.getElementById(SESSION_MENU_ID)?.contains(focus));
+    closeSessionMenu(restore, menu);
+    const copy = (value: string | (() => Promise<string>), success: string, failure: string) => {
+      if (!restore) return;
+      void copySessionValue(value, success, failure, {
+        anchor: menu.anchor,
+        owns: () => {
+          const live = currentMenuRow(ref.current, menu);
+          return !!live && (action !== 'copy-title' || live.title === session.title);
+        },
+      });
+    };
     switch (action) {
       case 'stop':
         // T78: targeted background Stop — does not switch the display/project
@@ -12664,26 +12726,24 @@ export function App() {
         handleToggleHidden(sessionId);
         return;
       case 'copy-id':
-        void copySessionValue(
+        copy(
           sessionId,
           'Session ID copied.',
           'Could not copy the session ID to the clipboard.',
         );
         return;
-      case 'copy-title':
-        void copySessionValue(
-          sessionTitle(session),
-          'Session title copied.',
-          'Could not copy the session title to the clipboard.',
-        );
+      case 'copy-title': {
+        const title = sessionCopyTitle(session.title, session.created_at, session.parent_id !== null);
+        if (title) copy(title, 'Session title copied.', 'Could not copy the session title to the clipboard.');
         return;
+      }
       case 'copy-project': {
         const projectPath = menu.workspacePath ?? ref.current.board.workspacePath;
         if (projectPath.trim().length === 0) {
           pushToast('error', 'There is no project path to copy.');
           return;
         }
-        void copySessionValue(
+        copy(
           projectPath,
           'Project path copied.',
           'Could not copy the project path to the clipboard.',
@@ -12691,7 +12751,7 @@ export function App() {
         return;
       }
       case 'copy-summary':
-        void handleCopySanitizedSummary(sessionId);
+        copy(() => exportSanitizedSessionJson(sessionId), 'Sanitized summary copied.', 'Could not copy the sanitized summary.');
         return;
       case 'save-json':
       case 'save-markdown':
@@ -12898,6 +12958,35 @@ export function App() {
         ...s, sessionUi, sessionMenu: null, pinFolderDialog: null,
       };
     });
+  }
+
+  function syncSessionPreferences(change?: StorageEvent) {
+    const { sessionUi, sessionMenu } = ref.current;
+    const next = refreshSessionPreferences(sessionUi, undefined, change);
+    if (next === sessionUi) return;
+    if (sessionMenu && (['unread', 'muted', 'hidden'] as const).some(key =>
+        next[key].includes(sessionMenu.sessionId) !== sessionUi[key].includes(sessionMenu.sessionId))) {
+      const focused = document.getElementById(SESSION_MENU_ID)?.contains(document.activeElement);
+      closeSessionMenu(!!focused && !next.hidden.includes(sessionMenu.sessionId), sessionMenu);
+    }
+    update(s => ({ ...s, sessionUi: next }));
+  }
+
+  function commitSessionPreference(id: string, key: SessionPreference, viewing = false) {
+    const next = saveSessionPreference(ref.current.sessionUi, key, id);
+    if (typeof next === 'string') {
+      syncSessionPreferences();
+      if (!viewing) {
+        const list = key === 'hidden' ? 'hidden sessions' : key === 'muted' ? 'muted sessions' : 'unread sessions';
+        pushToast('warning', next === 'full' ? 'The list of ' + list + ' is full. Remove a mark first.'
+          : next === 'stale' ? 'Session preferences changed. Check the session and try again.'
+            : 'Could not update ' + list + '. Try again.');
+      }
+      return null;
+    }
+    if (key === 'unread' && unseenCompletion.current?.id === id) unseenCompletion.current = null;
+    update(s => ({ ...s, sessionUi: next }));
+    return next;
   }
 
   function commitPinMove(target: PinTarget, destination: PinDestination, revision: number, owner: number) {
@@ -13140,8 +13229,7 @@ export function App() {
   function handleUnhideSession(sessionId: string) {
     const cur = ref.current;
     if (!isSessionHidden(cur.sessionUi, sessionId)) return;
-    commitSessionUi(toggleHidden(cur.sessionUi, sessionId));
-    pushToast('success', 'Session unhidden.');
+    if (commitSessionPreference(sessionId, 'hidden')) pushToast('success', 'Session unhidden.');
   }
 
   function markUnreadFor(sessionId: string, failure?: TabFailure) {
@@ -13196,8 +13284,7 @@ export function App() {
     const cur = ref.current;
     if (!windowFocusedRef.current || !windowVisible() || !document.hasFocus() ||
         cur.board.activeSessionId !== sessionId || cur.board.activeSession?.id !== sessionId) return;
-    const next = markSessionRead(cur.sessionUi, sessionId);
-    if (next !== cur.sessionUi) commitSessionUi(next);
+    if (isSessionUnread(cur.sessionUi, sessionId)) commitSessionPreference(sessionId, 'unread', true);
   }
 
   /**
@@ -13207,25 +13294,22 @@ export function App() {
    * change, not when this state updates).
    */
   function handleToggleUnread(sessionId: string) {
-    const cur = ref.current;
-    const next = toggleUnread(cur.sessionUi, sessionId);
-    commitSessionUi(next);
+    const next = commitSessionPreference(sessionId, 'unread');
+    if (!next) return;
     pushToast('success', isSessionUnread(next, sessionId) ? 'Marked as unread.' : 'Marked as read.');
   }
 
   /** T31 menu action: Mute / Unmute. Persists until unmuted; never auto-clears. */
   function handleToggleMuted(sessionId: string) {
-    const cur = ref.current;
-    const next = toggleMuted(cur.sessionUi, sessionId);
-    commitSessionUi(next);
+    const next = commitSessionPreference(sessionId, 'muted');
+    if (!next) return;
     pushToast('success', isSessionMuted(next, sessionId) ? 'Session muted.' : 'Session unmuted.');
   }
 
   /** T31 menu action: Hide / Unhide. The active row stays visible until switched away. */
   function handleToggleHidden(sessionId: string) {
-    const cur = ref.current;
-    const next = toggleHidden(cur.sessionUi, sessionId);
-    commitSessionUi(next);
+    const next = commitSessionPreference(sessionId, 'hidden');
+    if (!next) return;
     pushToast(
       'success',
       isSessionHidden(next, sessionId)
@@ -15684,8 +15768,7 @@ export function App() {
     };
     const copy = async (value: string, message: string) => {
       if (!activate()) return;
-      const copied = await copyToClipboard(value, focused, anchor);
-      if (focused()) pushToast(copied ? 'success' : 'error', copied ? message : 'Could not copy to the clipboard.');
+      await copySessionValue(value, message, 'Could not copy to the clipboard.', { anchor, owns: current });
     };
     const items: ContextMenuItem[] = [];
     if (id !== activeSessionId) items.push({
@@ -15699,7 +15782,7 @@ export function App() {
         id: 'session-chip-copy-id', label: 'Copy session ID', icon: Copy,
         onSelect: () => copy(id, 'Session ID copied.'),
       });
-      const title = copyableSessionTitle(target.title);
+      const title = sessionCopyTitle(target.title, owner.createdAt, false);
       if (title) items.push({
         id: 'session-chip-copy-title', label: 'Copy session title', icon: Copy,
         onSelect: () => copy(title, 'Session title copied.'),
@@ -18740,11 +18823,13 @@ export function App() {
     for (const toast of ref.current.toasts) {
       if (toast.action?.terminalLink) dismissToast(toast.id);
     }
-    try {
-      await openExternalUrl(raw);
-      return;
-    } catch {
-      if (document.activeElement !== anchor || !available(false)) return;
+    if (!link.encoded) {
+      try {
+        await openExternalUrl(raw);
+        return;
+      } catch {
+        if (document.activeElement !== anchor || !available(false)) return;
+      }
     }
     const target = terminalBrowserDestination(raw);
     if (!target) {
@@ -18761,7 +18846,10 @@ export function App() {
       const button = focused instanceof HTMLElement && focused.dataset.terminalLink === String(ticket);
       return !used && performance.now() < deadline && (button || focused === anchor) && available(button);
     };
-    const ticket = pushToast('warning', 'Could not open ' + target.host + ' in the system browser.', {
+    const message = link.encoded
+      ? 'Open ' + target.host + ' from this terminal?'
+      : 'Could not open ' + target.host + ' in the system browser.';
+    const ticket = pushToast('warning', message, {
       duration,
       action: {
         label: 'View in Browser',
@@ -19228,6 +19316,11 @@ export function App() {
 
   function runPaletteCommand(id: PaletteCommandId) {
     const cur = ref.current;
+    if ((id === 'copy-session-id' || id === 'copy-project' || id === 'export-session') &&
+        (!cur.paletteOpen || !state.paletteOpen || cur.paletteMode !== state.paletteMode ||
+          cur.composerOwner !== state.composerOwner || cur.preferences.activeTabId !== state.preferences.activeTabId ||
+          !sameComposerOrigin(cur.board, state.board) ||
+          cur.board.activeSession?.created_at !== state.board.activeSession?.created_at)) return;
     switch (id) {
       case 'resume-previous-chat':
         resumePreviousChat(true);
@@ -19823,16 +19916,6 @@ export function App() {
     }
   }
 
-  async function handleCopySanitizedSummary(sessionId: string) {
-    const failure = 'Could not copy the sanitized summary.';
-    try {
-      const summary = await exportSanitizedSessionJson(sessionId);
-      await copySessionValue(summary, 'Sanitized summary copied.', failure);
-    } catch {
-      pushToast('error', failure);
-    }
-  }
-
   async function handleExportSession() {
     const cur = ref.current;
     const session = cur.board.activeSession;
@@ -19841,33 +19924,17 @@ export function App() {
       return;
     }
     const target = { sessionId: session.id, createdAt: session.created_at, workspace: cur.board.workspacePath };
-    const current = () => ref.current.composerOwner === cur.composerOwner && !ref.current.pendingSessionId &&
-      ref.current.view === cur.view && ref.current.preferences.activeTabId === cur.preferences.activeTabId &&
-      ref.current.board.activeSessionId === session.id && exportOwner(ref.current.board, target);
-    if (!current()) return;
+    const owns = () => !!exportOwner(ref.current.board, target);
+    if (!owns()) return;
     if (hasVisibleRecording(cur.board, session.id)) {
       pushToast('info', RECORDED_SESSION_EXPORT);
       return;
     }
-    try {
+    await copySessionValue(async () => {
       const json = await exportSessionJson(session.id);
-      if (!current()) return;
-      if (typeof json !== 'string' || !json) throw new Error('Invalid session export');
-      if (hasVisibleRecording(ref.current.board, session.id)) {
-        pushToast('info', RECORDED_SESSION_EXPORT);
-        return;
-      }
-      const copied = await copyToClipboard(json);
-      if (!copied) {
-        pushToast('error', 'Couldn’t copy JSON.');
-        return;
-      }
-      pushToast('success', 'JSON copied.');
-    } catch (reason) {
-      if (!current()) return;
-      if (reason === RECORDED_SESSION_EXPORT) pushToast('info', RECORDED_SESSION_EXPORT);
-      else pushToast('error', 'Could not export the session.');
-    }
+      if (hasVisibleRecording(ref.current.board, session.id)) throw RECORDED_SESSION_EXPORT;
+      return json;
+    }, 'JSON copied.', 'Couldn’t copy JSON.', { owns, fullExport: true });
   }
 
   async function handleSaveSessionExport(format: 'json' | 'markdown', origin?: SessionExportTarget) {
@@ -25869,6 +25936,7 @@ export function App() {
         unseenCompletion.current = null;
         homeReadRevision.current++;
         syncPinLayout();
+        syncSessionPreferences(event.key === null ? undefined : event);
       }
     };
     window.addEventListener('storage', receive);
