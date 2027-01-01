@@ -129,7 +129,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     } else if let Some(menu) = state.displayed_goal() {
         goal::draw(frame, menu, state.view.mouse_capture);
     } else if let Some(menu) = state.displayed_aside() {
-        aside::draw(frame, menu);
+        aside::draw(frame, menu, state.directory_blurred);
     } else if let Overlay::Update(menu) = &state.overlay {
         update::draw(frame, menu);
     } else if let Some(menu) = state.displayed_approvals() {
@@ -471,7 +471,7 @@ fn draw_active_screen(frame: &mut Frame, state: &mut AppState) -> bool {
         menu.invalidate();
     }
     if let Some(menu) = state.displayed_aside() {
-        let paint = aside::draw(frame, menu);
+        let paint = aside::draw(frame, menu, state.directory_blurred);
         if let Overlay::Aside(menu) = &mut state.overlay {
             menu.paint = paint;
         }

@@ -65,6 +65,7 @@ impl SessionMoveReview {
         let mut related = Vec::new();
         for (table, query) in [
             ("session_archives", "SELECT archived FROM session_archives WHERE session_id=?1"),
+            ("session_side_threads", "SELECT id, revision FROM session_side_threads WHERE session_id=?1 ORDER BY id"),
             ("session_goals", "SELECT revision FROM session_goals WHERE session_id=?1"),
             ("session_efforts", "SELECT agent_id, effective_model, effort FROM session_efforts
                 WHERE session_id=?1 ORDER BY agent_id"),

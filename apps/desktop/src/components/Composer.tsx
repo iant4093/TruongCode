@@ -373,6 +373,11 @@ function isCatalog(item?: PopupItem): item is CatalogMention {
   return item?.kind === 'project' || item?.kind === 'model';
 }
 
+function refreshTextInput(type: string) {
+  return ['insertText', 'insertCompositionText', 'insertFromComposition', 'deleteCompositionText',
+    'deleteByComposition', 'deleteContentBackward', 'deleteContentForward'].includes(type);
+}
+
 interface PopupChoice {
   owner: object;
   catalogOwner?: object;
@@ -483,6 +488,7 @@ function ComposerImpl({
   canSend: sendAllowed,
   locked,
   keepFocusWhileLocked = false,
+  refreshInput,
   lockedPlaceholder,
   lockedStatus,
   focusSignal,
@@ -617,6 +623,8 @@ function ComposerImpl({
   locked: boolean;
   /** Preserve the already-focused prompt and caret during a temporary refresh. */
   keepFocusWhileLocked?: boolean;
+  /** Direct typing in the foreground prompt while all actions stay locked. */
+  refreshInput?: (input: string) => void;
   /**
    * T56: placeholder while the composer is locked (for example while another
    * session's turn is running in the background). Falls back to the normal
@@ -956,6 +964,18 @@ function ComposerImpl({
       pendingCaret.current = null;
     };
   }, [viewport]);
+  const typingOnly = locked && keepFocusWhileLocked && !!refreshInput;
+  useLayoutEffect(() => {
+    const field = textareaRef.current;
+    if (!typingOnly || !field) return;
+    directoryBefore.current = beforeInput.current = null;
+    const filter = (event: Event) => {
+      if (!refreshTextInput((event as InputEvent).inputType)) event.preventDefault();
+    };
+    field.addEventListener('beforeinput', filter);
+    return () => field.removeEventListener('beforeinput', filter);
+  }, [typingOnly, editorKey]);
+
   const [caret, setCaret] = useState(value.length);
   const [dismissed, setDismissed] = useState(false);
   const [popupChoice, setPopupChoice] = useState<PopupChoice | null>(null);
@@ -2803,7 +2823,7 @@ function ComposerImpl({
   function handleKeydown(event: KeyboardEvent<HTMLTextAreaElement>) {
     directoryBefore.current = null;
     if (event.defaultPrevented) return;
-    if (pasteShortcut && event.shiftKey && !event.altKey && !event.getModifierState('AltGraph') &&
+    if (!locked && pasteShortcut && event.shiftKey && !event.altKey && !event.getModifierState('AltGraph') &&
         (keymap.isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey) &&
         (event.code === 'KeyV' || event.key.toLowerCase() === 'v')) {
       event.preventDefault();
@@ -2834,6 +2854,10 @@ function ComposerImpl({
     if (locked) {
       if (keepFocusWhileLocked) {
         event.stopPropagation();
+        if (typingOnly && !event.metaKey && (!event.ctrlKey || event.getModifierState('AltGraph') ||
+            (event.altKey && event.key.length === 1)) &&
+            (event.key.length === 1 || ['Dead', 'Backspace', 'Delete', 'ArrowLeft', 'ArrowRight',
+              'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key))) return;
         if (event.key !== 'Tab' && !((event.metaKey || event.ctrlKey) && !event.altKey &&
             ['a', 'c'].includes(event.key.toLowerCase()))) event.preventDefault();
       }
@@ -3826,8 +3850,20 @@ function ComposerImpl({
             }
           }}
           onChange={(event) => {
-            if (locked) return;
             const textarea = event.currentTarget;
+            if (locked) {
+              const type = (event.nativeEvent as InputEvent).inputType;
+              const before = directoryBefore.current;
+              directoryBefore.current = beforeInput.current = null;
+              // Native text input must own both sides of the edit. A paste
+              // fallback can emit an insertText event without beforeinput.
+              if (typingOnly && refreshTextInput(type) && before?.before === value &&
+                  refreshTextInput(before.inputType)) {
+                draftEditing?.forget();
+                refreshInput?.(textarea.value);
+              }
+              return;
+            }
             if (mediaEdit.current) {
               if (textarea.value === mediaEdit.current.operation.value) publishMediaEdit();
               return;
@@ -3915,8 +3951,8 @@ function ComposerImpl({
             if (!reviewButton.current || event.relatedTarget !== reviewButton.current) fileSearch.clear();
           }}
           disabled={locked && !keepFocusWhileLocked}
-          readOnly={locked && keepFocusWhileLocked}
-          aria-disabled={locked || undefined}
+          readOnly={locked && keepFocusWhileLocked && !typingOnly}
+          aria-disabled={(locked && !typingOnly) || undefined}
         />
         {dictation.status && (
           <DictationControls

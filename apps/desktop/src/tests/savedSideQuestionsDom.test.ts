@@ -1,0 +1,333 @@
+// @vitest-environment jsdom
+import { act, createElement, StrictMode } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { SideQuestionDialog } from '../components/SideQuestionDialog';
+import type { AsideKey, AsideSummary, SavedAside } from '../contract';
+import { asideTarget, type SideQuestion } from '../lib/sideQuestion';
+import { stateFromSnapshot } from '../lib/workbench';
+import { SESSION_ID_2, snapshot } from './fixtures';
+
+const host = vi.hoisted(() => ({
+  list: vi.fn(), open: vi.fn(), keep: vi.fn(), remove: vi.fn(), prepare: vi.fn(),
+  ask: vi.fn(), cancel: vi.fn(), close: vi.fn(),
+}));
+vi.mock('../contract', async original => ({
+  ...await original<typeof import('../contract')>(),
+  listAsideThreads: host.list, openAsideThread: host.open, saveAsideThread: host.keep, deleteAsideThread: host.remove,
+  prepareAside: host.prepare, askAside: host.ask, cancelAside: host.cancel,
+}));
+
+const target = asideTarget(stateFromSnapshot(snapshot()))!;
+const original: SideQuestion = { target, anchor: null, generation: 1, tab: 'tab', question: '' };
+const key: AsideKey = { id: crypto.randomUUID(), revision: crypto.randomUUID() };
+const advanced = { ...key, revision: crypto.randomUUID() };
+const row: AsideSummary = { key, updated_at: 1234567, count: 1, first_question: 'PRIVATE <a>first</a>' };
+const pair = { question: row.first_question!, answer: 'PRIVATE <img src="file:///hidden">' };
+const opened: SavedAside = {
+  key, session_id: target.chat.session_id, review_id: crypto.randomUUID(), exchanges: [pair],
+};
+const nonce = crypto.randomUUID();
+const question = 'PRIVATE follow up';
+const answer = 'PRIVATE answer';
+const preview = (pairs = [pair]) => ({
+  review_id: nonce, session_id: target.chat.session_id, provider: target.provider, model: target.chat.model,
+  input_cost_per_mtok: 1, output_cost_per_mtok: 2, output_limit: 512,
+  exchanges: pairs.length, excerpts: 0,
+  body: 'Side question: ' + JSON.stringify(question) + (pairs.length ?
+    '\n\nPrevious side exchanges, oldest first:' + pairs.map(p =>
+      '\nuser: ' + JSON.stringify(p.question) + '\nassistant: ' + JSON.stringify(p.answer)).join('') : ''),
+});
+
+let root: Root, panel: HTMLDivElement, current: boolean;
+function button(name: string) {
+  const found = Array.from(panel.querySelectorAll('button')).find(node =>
+    node.textContent === name || node.getAttribute('aria-label') === name);
+  if (!found) throw new Error('Missing button ' + name);
+  return found;
+}
+const click = (name: string) => act(async () => button(name).click());
+const first = () => panel.querySelector<HTMLButtonElement>('[data-saved-row]')!;
+const open = () => act(async () => first().click());
+const field = () => panel.querySelector<HTMLTextAreaElement>('textarea')!;
+const enter = (value: string) => act(async () => {
+  Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field(), value);
+  field().dispatchEvent(new Event('input', { bubbles: true }));
+});
+const escape = () => act(async () => {
+  window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+});
+const ctrlD = (init: KeyboardEventInit = {}) => act(async () => {
+  first().dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'd', ctrlKey: true, cancelable: true, ...init }));
+});
+const mount = (session = original) => act(async () => root.render(createElement(StrictMode, null,
+  createElement(SideQuestionDialog, { session, current: () => current, onClose: host.close }))));
+function pending<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(finish => { resolve = finish; });
+  return { resolve, promise };
+}
+
+beforeEach(async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  current = true;
+  for (const fn of Object.values(host)) fn.mockReset();
+  host.list.mockResolvedValue([row]);
+  host.open.mockResolvedValue(opened);
+  host.keep.mockResolvedValue(advanced);
+  host.prepare.mockResolvedValue(preview());
+  host.ask.mockResolvedValue(answer);
+  host.cancel.mockResolvedValue(true);
+  host.remove.mockResolvedValue(undefined);
+  panel = document.createElement('div');
+  document.body.append(panel);
+  root = createRoot(panel);
+  await mount();
+});
+afterEach(() => {
+  act(() => root.unmount());
+  expect(JSON.stringify(localStorage)).not.toContain('PRIVATE');
+  for (const fn of [host.open, host.list, host.keep, host.remove, host.cancel]) {
+    expect(JSON.stringify(fn.mock.calls)).not.toContain('PRIVATE');
+  }
+  panel.remove();
+  vi.unstubAllGlobals();
+});
+
+it('preserves the prefilled draft on Back and accepts the exact selected native copy only on confirmation', async () => {
+  await mount({ ...original, generation: 2, question });
+  const include = () => panel.querySelector<HTMLInputElement>('input[type=checkbox]')!;
+  await act(async () => include().click());
+  expect(host.list).not.toHaveBeenCalled();
+  await click('Saved');
+  expect(host.list).toHaveBeenCalledExactlyOnceWith(target);
+  expect(document.activeElement).toBe(first());
+  expect(panel.querySelector('a')).toBeNull();
+  await open();
+  expect(host.open).not.toHaveBeenCalled();
+  await escape();
+  expect(document.activeElement).toBe(first());
+  await click('Back');
+  expect(document.activeElement).toBe(field());
+  expect(field().value).toBe(question);
+  expect(include().checked).toBe(true);
+  await click('Saved');
+  await open();
+  await click('Discard and open');
+  expect(host.open).toHaveBeenCalledExactlyOnceWith(expect.any(String), target, key);
+  expect(panel.querySelector('pre')?.textContent).toBe(pair.answer);
+  expect(panel.querySelector('img,a')).toBeNull();
+  expect(panel.textContent).not.toContain(question);
+  expect(panel.textContent).not.toContain('Review update');
+  expect(host.ask).not.toHaveBeenCalled();
+  expect(host.keep).not.toHaveBeenCalled();
+  await click('New question');
+  expect(host.cancel).toHaveBeenCalledExactlyOnceWith(host.open.mock.calls[0][0]);
+  expect(field().value).toBe('');
+  expect(include().checked).toBe(false);
+});
+
+it('reviews the last six complete pairs, replaces only the selected revision and retains its successor', async () => {
+  const exchanges = [pair, ...Array.from({ length: 5 }, (_, i) =>
+    ({ question: 'PRIVATE Q' + i, answer: 'PRIVATE A' + i }))];
+  host.list.mockResolvedValue([{ ...row, count: 6 }]);
+  host.open.mockResolvedValue({ ...opened, exchanges });
+  host.prepare.mockResolvedValueOnce(preview(exchanges));
+  await click('Saved');
+  await open();
+  for (const p of exchanges) {
+    expect(panel.textContent).toContain(p.question);
+    expect(panel.textContent).toContain(p.answer);
+  }
+  await click('Follow up');
+  await enter(question);
+  await click('Review request');
+  const request = host.prepare.mock.calls[0][0];
+  expect(host.prepare).toHaveBeenCalledExactlyOnceWith(request, target, question, false,
+    { kind: 'follow', request_id: host.open.mock.calls[0][0], review_id: opened.review_id });
+  expect(host.ask).not.toHaveBeenCalled();
+  await click('Ask once');
+  await click('Review update');
+  expect(host.keep).not.toHaveBeenCalled();
+  expect(panel.textContent).toContain('replaces the previous local copy');
+  expect(panel.textContent).not.toContain(pair.question);
+  expect(panel.textContent).not.toContain(pair.answer);
+  const rows = Array.from(panel.querySelectorAll('.aside-save-pairs li'));
+  expect(rows.map(el => ({ question: el.querySelector('p')!.textContent, answer: el.querySelector('pre')!.textContent })))
+    .toEqual([...exchanges.slice(1), { question, answer }]);
+  await click('Cancel');
+  expect(host.keep).not.toHaveBeenCalled();
+  await click('Review update');
+  const write = pending<AsideKey>();
+  host.keep.mockReturnValueOnce(write.promise);
+  await act(async () => { const b = button('Replace saved copy'); b.click(); b.click(); });
+  expect(host.keep).toHaveBeenCalledExactlyOnceWith(target, { kind: 'follow', request_id: request, review_id: nonce }, key);
+  await escape();
+  expect(host.close).not.toHaveBeenCalled();
+  await act(async () => write.resolve(advanced));
+  expect(panel.textContent).toContain('Saved on this device');
+  expect(panel.textContent).not.toContain('Review update');
+  await click('Follow up');
+  await enter(question);
+  host.prepare.mockResolvedValueOnce(preview([{ question, answer }]));
+  await click('Review request');
+  await click('Ask once');
+  await click('Review update');
+  host.keep.mockResolvedValueOnce({ ...advanced, revision: crypto.randomUUID() });
+  await click('Replace saved copy');
+  expect(host.keep.mock.calls[1][2]).toEqual(advanced);
+});
+
+it('supports reviewed deletion by shortcut or button, including hidden titles and duplicate activation', async () => {
+  host.list.mockResolvedValue([{ ...row, first_question: null }]);
+  await click('Saved');
+  expect(first().textContent).toContain('Question hidden');
+  for (const init of [{ repeat: true }, { isComposing: true }, { altKey: true }, { metaKey: true }, { shiftKey: true }]) {
+    await ctrlD(init);
+    expect(panel.textContent).not.toContain('Delete copy');
+  }
+  await ctrlD();
+  expect(host.remove).not.toHaveBeenCalled();
+  expect(panel.textContent).toContain('cannot be undone');
+  await escape();
+  expect(document.activeElement).toBe(first());
+  await click('Delete saved question 1');
+  await act(async () => { const b = button('Delete copy'); b.click(); b.click(); });
+  expect(host.remove).toHaveBeenCalledExactlyOnceWith(target, key);
+  expect(panel.textContent).toContain('No saved questions');
+  expect(host.open).not.toHaveBeenCalled();
+  expect(host.ask).not.toHaveBeenCalled();
+  await escape();
+  expect(document.activeElement).toBe(field());
+});
+
+it('drops a delayed open after switching chats and keeps the new receipt independent', async () => {
+  const late = pending<SavedAside>();
+  host.open.mockReturnValueOnce(late.promise);
+  await click('Saved');
+  await open();
+  const old = host.open.mock.calls[0][0];
+  const other = { ...target, chat: { ...target.chat, session_id: SESSION_ID_2 } };
+  await mount({ ...original, generation: 2, target: other });
+  expect(host.cancel).toHaveBeenCalledExactlyOnceWith(old);
+  host.open.mockResolvedValueOnce({ ...opened, session_id: SESSION_ID_2 });
+  await click('Saved');
+  await open();
+  const fresh = host.open.mock.calls[1][0];
+  expect(fresh).not.toBe(old);
+  await act(async () => late.resolve({ ...opened, exchanges: [{ ...pair, answer: 'PRIVATE stale' }] }));
+  expect(panel.textContent).not.toContain('PRIVATE stale');
+  expect(host.cancel.mock.calls).toEqual([[old], [old]]);
+  await click('Follow up');
+  await enter(question);
+  host.prepare.mockResolvedValueOnce({ ...preview(), session_id: SESSION_ID_2 });
+  await click('Review request');
+  expect(host.prepare.mock.calls[0][4]).toEqual({ kind: 'follow', request_id: fresh, review_id: opened.review_id });
+});
+
+it('hides malformed list, wrong-owner and raw native responses, preserving the prior draft', async () => {
+  await enter(question);
+  host.list.mockResolvedValueOnce([row, { ...row, first_question: 'PRIVATE hidden\u202e' }]);
+  await click('Saved');
+  expect(panel.textContent).not.toContain('PRIVATE');
+  expect(host.open).not.toHaveBeenCalled();
+  await click('Refresh');
+  host.open.mockResolvedValueOnce({ ...opened, session_id: SESSION_ID_2 });
+  await open();
+  await click('Discard and open');
+  expect(host.cancel).toHaveBeenCalledExactlyOnceWith(host.open.mock.calls[0][0]);
+  expect(panel.textContent).not.toContain(pair.answer);
+  host.remove.mockRejectedValueOnce('PRIVATE raw error');
+  await ctrlD();
+  await click('Delete copy');
+  expect(panel.textContent).not.toContain('PRIVATE raw error');
+  expect(panel.textContent).toContain('Refresh the list');
+  await click('Back');
+  expect(field().value).toBe(question);
+});
+
+it('requires a complete scroll and a current answer before saving, including after review cancellation', async () => {
+  host.prepare.mockResolvedValueOnce(preview([]));
+  await enter(question);
+  await click('Review request');
+  await click('Ask once');
+  await click('Review save');
+  const body = panel.querySelector<HTMLElement>('.aside-body')!;
+  Object.defineProperties(body, { scrollHeight: { value: 900 }, clientHeight: { value: 300 } });
+  act(() => { body.dispatchEvent(new Event('scroll')); });
+  expect(button('Scroll to review').disabled).toBe(true);
+  await click('Scroll to review');
+  expect(host.keep).not.toHaveBeenCalled();
+  body.scrollTop = 600;
+  act(() => { body.dispatchEvent(new Event('scroll')); });
+  current = false;
+  await click('Save locally');
+  current = true;
+  await act(async () => {
+    const save = button('Save locally');
+    button('Cancel').click();
+    save.click();
+  });
+  expect(host.keep).not.toHaveBeenCalled();
+  expect(host.cancel).not.toHaveBeenCalled();
+  expect(panel.querySelector('pre')!.textContent).toBe(answer);
+  await click('Review save');
+  const late = pending<AsideKey>();
+  host.keep.mockReturnValueOnce(late.promise);
+  await click('Save locally');
+  expect(host.keep).toHaveBeenCalledExactlyOnceWith(target,
+    { kind: 'follow', request_id: host.prepare.mock.calls[0][0], review_id: nonce }, null);
+  await mount({ ...original, generation: 2, tab: 'new' });
+  await act(async () => late.resolve(key));
+  expect(panel.textContent).not.toContain('Saved on this device');
+  expect(panel.textContent).not.toContain('PRIVATE');
+  expect(host.cancel).toHaveBeenCalledExactlyOnceWith(host.prepare.mock.calls[0][0]);
+});
+
+it('rejects stale removal, malformed revision replies and an independent retry overwriting the saved copy', async () => {
+  await click('Saved');
+  await ctrlD();
+  await act(async () => {
+    const remove = button('Delete copy');
+    button('Cancel').click();
+    remove.click();
+  });
+  expect(host.remove).not.toHaveBeenCalled();
+  await open();
+  await click('Follow up');
+  await enter(question);
+  await click('Review request');
+  await click('Ask once');
+  await click('Review update');
+  host.keep.mockResolvedValueOnce(key);
+  await click('Replace saved copy');
+  expect(panel.textContent).toContain('Couldn’t confirm');
+  await click('Cancel');
+  expect(button('Review update')).toBeTruthy();
+  host.prepare.mockResolvedValueOnce(preview([]));
+  await click('Retry');
+  expect(host.prepare.mock.calls[1][4]).toEqual({ kind: 'new' });
+  await click('Ask once');
+  await click('Review save');
+  await click('Save locally');
+  expect(host.keep.mock.calls.map(call => call[2])).toEqual([key, null]);
+});
+
+it('drops a late list on Back and revokes only a cancelled open when another copy is viewed', async () => {
+  const lateList = pending<AsideSummary[]>();
+  host.list.mockReturnValueOnce(lateList.promise);
+  await click('Saved');
+  await escape();
+  await act(async () => lateList.resolve([row]));
+  expect(panel.textContent).not.toContain('PRIVATE');
+  const old = pending<SavedAside>();
+  host.open.mockReturnValueOnce(old.promise);
+  await click('Saved');
+  await open();
+  await click('Cancel');
+  expect(host.cancel).toHaveBeenCalledExactlyOnceWith(host.open.mock.calls[0][0]);
+  await open();
+  await act(async () => old.resolve({ ...opened, exchanges: [{ ...pair, answer: 'PRIVATE old' }] }));
+  expect(panel.querySelector('pre')!.textContent).toBe(pair.answer);
+  expect(host.cancel.mock.calls.map(call => call[0])).toEqual([host.open.mock.calls[0][0], host.open.mock.calls[0][0]]);
+});

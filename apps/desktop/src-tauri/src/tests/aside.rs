@@ -727,3 +727,234 @@ async fn side_history_survives_its_own_main_turn_finishing_without_inheriting_it
         provider.shutdown().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saved_aside_ipc_only_keeps_the_native_pairs_and_reopens_without_a_charge() {
+    let provider = MockProvider::start(vec![
+        ScriptedTurn::new(text_turn("Inspect @lib.rs.")),
+        ScriptedTurn::new(text_turn("Try the second branch.")),
+    ])
+    .await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _) = start_runtime(&fixture).await;
+    let row = runtime.new_session().await.unwrap().session;
+    let snapshot = runtime.bootstrap().await.unwrap();
+    let db = SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    db.append_message(&Message::text(row.id, Role::User, "Main chat only", 1))
+        .unwrap();
+    let main = db.load_messages(row.id).unwrap();
+    let app = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    app.manage(runtime.clone());
+    let view = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let other = WebviewWindowBuilder::new(&app, "settings", Default::default())
+        .build()
+        .unwrap();
+    let target = target(&snapshot);
+    let list = || invoke_ipc(&view, "list_aside_threads", json!({"target":target})).unwrap();
+    let request = Uuid::new_v4();
+    let preview=invoke_ipc(&view,"prepare_aside",json!({
+        "requestId":request,"target":target,"question":"Where?","includeContext":true,"thread":{"kind":"new"}
+    })).unwrap();
+    assert_eq!(preview["excerpts"], 1);
+    assert!(preview["body"].as_str().unwrap().contains("Main chat only"));
+    let source = json!({"kind":"follow","request_id":request,"review_id":preview["review_id"]});
+    let save = json!({"target":target,"source":source,"previous":null});
+    assert!(invoke_ipc(&view, "save_aside_thread", save.clone()).is_err());
+    assert!(invoke_ipc(&view, "list_aside_threads", json!({"target":target})).is_err());
+    assert_eq!(
+        invoke_ipc(
+            &view,
+            "ask_aside",
+            json!({"requestId":request,"reviewId":preview["review_id"]})
+        )
+        .unwrap(),
+        "Inspect @lib.rs."
+    );
+    assert_eq!(list(), json!([]));
+    assert!(invoke_ipc(&other, "save_aside_thread", save.clone()).is_err());
+    let mut forged = save.clone();
+    forged["source"]["answer"] = json!("Extra answer");
+    assert!(invoke_ipc(&view, "save_aside_thread", forged).is_err());
+    assert_eq!(list(), json!([]));
+    let draft = invoke_ipc(
+        &view,
+        "aside_handoff",
+        json!({"target":target,"source":source}),
+    )
+    .unwrap();
+    let draft = draft.as_str().unwrap();
+    assert!(draft.contains("Where?"));
+    assert!(draft.contains("Inspect \\u0040lib.rs."));
+    assert!(!draft.contains("Main chat only"));
+    assert_eq!(list(), json!([]));
+    let key = invoke_ipc(&view, "save_aside_thread", save.clone()).unwrap();
+    assert!(invoke_ipc(&view, "save_aside_thread", save).is_err());
+    assert!(runtime.cancel_aside(request).await);
+    assert!(invoke_ipc(
+        &view,
+        "aside_handoff",
+        json!({"target":target,"source":source})
+    )
+    .is_err());
+    assert!(invoke_ipc(&other, "list_aside_threads", json!({"target":target})).is_err());
+    let rows = list();
+    assert_eq!(rows[0]["key"], key);
+    assert_eq!(rows[0]["count"], 1);
+    assert_eq!(rows[0]["first_question"], "Where?");
+    assert!(!rows.to_string().contains("Inspect"));
+    let opened = Uuid::new_v4();
+    let open = json!({"target":target,"requestId":opened,"key":key});
+    assert!(invoke_ipc(&other, "open_aside_thread", open.clone()).is_err());
+    let copy = invoke_ipc(&view, "open_aside_thread", open.clone()).unwrap();
+    assert_eq!(copy["session_id"], row.id.to_string());
+    assert_eq!(copy["key"], key);
+    assert_ne!(copy["review_id"], preview["review_id"]);
+    assert_eq!(
+        copy["exchanges"],
+        json!([{"question":"Where?","answer":"Inspect @lib.rs."}])
+    );
+    assert!(!copy.to_string().contains("Main chat only"));
+    assert_eq!(provider.requests().len(), 1);
+    let restored = json!({"kind":"follow","request_id":opened,"review_id":copy["review_id"]});
+    let next = Uuid::new_v4();
+    let follow=invoke_ipc(&view,"prepare_aside",json!({
+        "requestId":next,"target":target,"question":"Which branch?","includeContext":false,"thread":restored
+    })).unwrap();
+    assert_eq!(follow["exchanges"], 1);
+    assert_eq!(follow["excerpts"], 0);
+    assert!(follow["body"]
+        .as_str()
+        .unwrap()
+        .contains("Inspect @lib.rs."));
+    assert_eq!(provider.requests().len(), 1);
+    assert_eq!(
+        invoke_ipc(
+            &view,
+            "ask_aside",
+            json!({"requestId":next,"reviewId":follow["review_id"]})
+        )
+        .unwrap(),
+        "Try the second branch."
+    );
+    assert_eq!(list()[0]["count"], 1);
+    let last = json!({"kind":"follow","request_id":next,"review_id":follow["review_id"]});
+    let mut replace = json!({"target":target,"source":last,"previous":null});
+    assert!(invoke_ipc(&view, "save_aside_thread", replace.clone()).is_err());
+    replace["previous"] = key.clone();
+    let updated = invoke_ipc(&view, "save_aside_thread", replace).unwrap();
+    assert_eq!(updated["id"], key["id"]);
+    assert_ne!(updated["revision"], key["revision"]);
+    assert_eq!(list()[0]["count"], 2);
+    assert!(runtime.cancel_aside(next).await);
+    assert!(invoke_ipc(&view, "open_aside_thread", open).is_err());
+    assert!(invoke_ipc(
+        &view,
+        "delete_aside_thread",
+        json!({"target":target,"key":key})
+    )
+    .is_err());
+    let delete = json!({"target":target,"key":updated});
+    assert!(invoke_ipc(&other, "delete_aside_thread", delete.clone()).is_err());
+    invoke_ipc(&view, "delete_aside_thread", delete).unwrap();
+    assert_eq!(list(), json!([]));
+    assert_eq!(provider.requests().len(), 2);
+    assert_eq!(db.load_messages(row.id).unwrap(), main);
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removed_saved_question_revokes_its_follow_up_even_after_paid_review() {
+    use crate::app::aside::ThreadRequest;
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _) = start_runtime(&fixture).await;
+    let id = runtime.new_session().await.unwrap().session.id;
+    let snapshot = runtime.bootstrap().await.unwrap();
+    let db = SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    let row = db.get_session(id).unwrap().unwrap();
+    let key = db
+        .save_side_thread(&row, None, &[("Original", "Text")])
+        .unwrap();
+    let req = Uuid::new_v4();
+    let restored = runtime
+        .open_aside_thread(req, owner(&snapshot), key.into())
+        .await
+        .unwrap();
+    let nonce = serde_json::to_value(restored).unwrap()["review_id"].clone();
+    let follow = ThreadRequest::Follow {
+        request_id: req,
+        review_id: serde_json::from_value(nonce).unwrap(),
+    };
+    let request = Uuid::new_v4();
+    let preview = runtime
+        .prepare_thread_question(
+            request,
+            owner(&snapshot),
+            "Any news?".to_string(),
+            false,
+            Some(follow),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preview.exchanges, 1);
+    db.delete_side_thread(&row, key).unwrap();
+    assert!(runtime.ask_aside(request, preview.review_id).await.is_err());
+    assert!(runtime
+        .aside_handoff(owner(&snapshot), follow)
+        .await
+        .is_err());
+    assert!(provider.requests().is_empty());
+    assert!(db.load_messages(id).unwrap().is_empty());
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saved_questions_reject_foreign_owner_archives_and_private_labels_but_allow_removal() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (runtime, _) = start_runtime(&fixture).await;
+    let id = runtime.new_session().await.unwrap().session.id;
+    let snapshot = runtime.bootstrap().await.unwrap();
+    let db = SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    let row = db.get_session(id).unwrap().unwrap();
+    let key = db
+        .save_side_thread(&row, None, &[("desktop-test-key", "Private answer")])
+        .unwrap();
+    let rows = runtime.list_aside_threads(owner(&snapshot)).await.unwrap();
+    let output = serde_json::to_value(rows).unwrap();
+    assert_eq!(output[0]["first_question"], Value::Null);
+    assert!(!output.to_string().contains("desktop-test-key"));
+    assert!(runtime
+        .open_aside_thread(Uuid::new_v4(), owner(&snapshot), key.into())
+        .await
+        .is_err());
+    let mut foreign = owner(&snapshot);
+    foreign.created_at += 1;
+    assert!(runtime.list_aside_threads(foreign.clone()).await.is_err());
+    assert!(runtime
+        .delete_aside_thread(foreign, key.into())
+        .await
+        .is_err());
+    db.set_session_archived(id, true).unwrap();
+    assert!(runtime
+        .delete_aside_thread(owner(&snapshot), key.into())
+        .await
+        .is_err());
+    db.set_session_archived(id, false).unwrap();
+    runtime
+        .delete_aside_thread(owner(&snapshot), key.into())
+        .await
+        .unwrap();
+    assert!(db.side_threads(&row).unwrap().is_empty());
+    assert!(provider.requests().is_empty());
+    runtime.shutdown().await;
+    provider.shutdown().await;
+}
+
+mod lookups;

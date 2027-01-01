@@ -14446,6 +14446,263 @@ async fn side_follow_up_keeps_two_approved_answers_out_of_scrollback_in_both_lay
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_saved_side_copy_needs_separate_painted_choices_in_both_layouts() {
+    for mode in ["mini", "tui"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let cassette = root.join("fixture.jsonl");
+        let turn = include_str!("../../../tests/cassettes/e2e/phase1_headless_gate.jsonl")
+            .lines()
+            .nth(3)
+            .unwrap()
+            .replace("All done", "PRIVATE_SAVED_REPLY");
+        fs::write(&cassette, format!("{turn}\n")).unwrap();
+        let server = MockCassetteServer::start(cassette).await;
+        let (mut cmd, session) =
+            Pty::session_fixture(root, server.base_url(), &[mode], None, None, None, None);
+        cmd.args(["-s", &session.to_string()]);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let row = db.get_session(session).unwrap().unwrap();
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"\x1b[200~/btw PRIVATE_SAVED_ASK\x1b[201~\r");
+        screen.wait(&mut term, &["Review side question", "Ctrl+Y Send once"]);
+        assert_eq!(server.request_count(), 0);
+        term.send(b"\x19");
+        screen.wait(&mut term, &["PRIVATE_SAVED_REPLY", "Ctrl+S Save"]);
+        term.send(b"\x13\x19");
+        screen.wait(
+            &mut term,
+            &[
+                "Review local save",
+                "PRIVATE_SAVED_REPLY",
+                "PRIVATE_SAVED_ASK",
+                "Ctrl+Y Save",
+            ],
+        );
+        assert!(db.side_threads(&row).unwrap().is_empty());
+        term.send(b"\x19");
+        screen.wait(&mut term, &["Saved locally in this chat", "F Follow up"]);
+        let records = db.side_threads(&row).unwrap();
+        assert_eq!(records.len(), 1);
+        let key = records[0].key;
+        let copy = db.open_side_thread(&row, key).unwrap();
+        assert_eq!(copy.len(), 1);
+        assert_eq!(copy[0].0.as_str(), "PRIVATE_SAVED_ASK");
+        assert_eq!(copy[0].1.as_str(), "PRIVATE_SAVED_REPLY: greeting.txt was read, edited, and the bash check printed e2e-bash-ok.");
+        term.send(b"\x1b");
+        screen.check(&mut term, &["RECENT_REPLY"], &["PRIVATE_SAVED_REPLY"]);
+        term.send(b"\x1b[200~/btw\x1b[201~\r");
+        screen.wait(&mut term, &["Ctrl+S Saved"]);
+        term.send(b"\x13");
+        screen.check(
+            &mut term,
+            &["Saved · /btw", "PRIVATE_SAVED_ASK", "Enter Read"],
+            &["PRIVATE_SAVED_REPLY"],
+        );
+        term.send(b"\r");
+        screen.wait(
+            &mut term,
+            &[
+                "Saved conversation · /btw",
+                "PRIVATE_SAVED_REPLY",
+                "F Follow up",
+            ],
+        );
+        term.send(b"\x1b");
+        screen.wait(&mut term, &["Saved · /btw", "Ctrl+D Delete"]);
+        term.send(b"\x04\x19");
+        screen.wait(
+            &mut term,
+            &[
+                "Delete saved conversation",
+                &key.revision.to_string(),
+                "Ctrl+Y Delete",
+            ],
+        );
+        assert_eq!(db.side_threads(&row).unwrap()[0].key, key);
+        term.send(b"\x19");
+        screen.wait(&mut term, &["Deleted this local copy"]);
+        assert!(db.side_threads(&row).unwrap().is_empty());
+        term.send(b"\x1b");
+        screen.check(&mut term, &["RECENT_REPLY"], &["Deleted this local copy"]);
+        term.shutdown();
+        let primary = Pty::primary(&term.bytes);
+        for text in [
+            "Review local save",
+            "Saved conversation · /btw",
+            "PRIVATE_SAVED_REPLY",
+            &key.id.to_string(),
+        ] {
+            assert!(!primary.contains(text), "{text}");
+        }
+        assert_eq!(server.request_count(), 1);
+        assert_eq!(db.load_messages(session).unwrap().len(), 4);
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_side_lookup_needs_separate_approvals_and_stays_private_in_both_layouts() {
+    for mini in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let file = root.join("fixture.jsonl");
+        let cassette = approval_cassette(
+            "lookup",
+            serde_json::json!({"kind":"read","target":"greeting.txt"}),
+        );
+        fs::write(&file, cassette.replace("All done", "PRIVATE_LOOKUP_ANSWER")).unwrap();
+        let server = MockCassetteServer::start(file).await;
+        let mut term = if mini {
+            Pty::launch(root, server.base_url(), &["--no-replay"])
+        } else {
+            Pty::launch_mode(root, server.base_url(), &["tui"], None, None)
+        };
+        term.wait(if mini {
+            "Scrollback on"
+        } else {
+            "RECENT_REPLY"
+        });
+        let mut screen = WorkbenchScreen::new();
+        term.send(b"\x1b[200~/btw PRIVATE_LOOKUP_ASK\x1b[201~\r");
+        screen.wait(
+            &mut term,
+            &["Review side question", "No tools", "L Lookups"],
+        );
+        term.send(b"\t");
+        screen.wait(&mut term, &["Tab Include chat", "L Lookups"]);
+        term.send(b"l\x19");
+        screen.wait(&mut term, &["Lookups on", "L Turn off", "Ctrl+Y Send once"]);
+        assert_eq!(server.request_count(), 0);
+        term.send(b"\x19\x0c");
+        screen.check(
+            &mut term,
+            &["Review local lookup", "greeting.txt", "Ctrl+L Run once"],
+            &["private tool payload"],
+        );
+        // A change after proposal but before approval must be what gets
+        // read and reviewed. Never prefetch or approve a source implicitly.
+        fs::write(root.join("project/greeting.txt"), "PRIVATE_APPROVED_QUOTE").unwrap();
+        term.send(b"\x0c\x19");
+        screen.wait(
+            &mut term,
+            &[
+                "Review side question",
+                "Quoted sources",
+                "PRIVATE_APPROVED_QUOTE",
+                "Ctrl+Y Send once",
+            ],
+        );
+        assert_eq!(server.request_count(), 1);
+        term.send(b"\x19");
+        screen.wait(&mut term, &["PRIVATE_LOOKUP_ANSWER", "F Follow up"]);
+        term.send(b"\x1b");
+        term.wait(if mini {
+            "Scrollback on"
+        } else {
+            "RECENT_REPLY"
+        });
+        term.shutdown();
+        let public = Pty::primary(&term.bytes);
+        for hidden in [
+            "PRIVATE_LOOKUP_ASK",
+            "Review local lookup",
+            "PRIVATE_APPROVED_QUOTE",
+            "PRIVATE_LOOKUP_ANSWER",
+        ] {
+            assert!(!public.contains(hidden), "{hidden}");
+        }
+        let calls = server.recorded_requests();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].json()["tools"][0]["name"], "lookup");
+        assert!(!calls[0].body.contains("PRIVATE_APPROVED_QUOTE"));
+        assert!(calls[1].body.contains("PRIVATE_APPROVED_QUOTE"));
+        assert!(!calls[1].body.contains("private tool payload"));
+        assert!(!calls[1].body.contains("RECENT_REPLY"));
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_side_handoff_drains_enter_and_keeps_the_review_private_in_both_layouts() {
+    let cassette = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/cassettes/e2e/phase1_headless_gate.jsonl");
+    let provider = MockCassetteServer::start(cassette).await;
+    for mode in ["mini", "tui"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let (mut cmd, session) =
+            Pty::session_fixture(root, provider.base_url(), &[mode], None, None, None, None);
+        cmd.args(["-s", &session.to_string()]);
+        let paths =
+            ConfigPaths::from_roots(root.join("config"), root.join("data"), root.join("project"));
+        let db = SqliteRepository::open(database_path(&paths)).unwrap();
+        let parent = db.get_session(session).unwrap().unwrap();
+        let key = db
+            .save_side_thread(
+                &parent,
+                None,
+                &[("PRIVATE_QUESTION", "ANSWER_STILL_UNSENT")],
+            )
+            .unwrap();
+        let mut term = Pty::attach(cmd, false);
+        let mut screen = WorkbenchScreen::new();
+        screen.wait(&mut term, &["RECENT_REPLY"]);
+        term.send(b"/btw\r");
+        screen.wait(&mut term, &["Ctrl+S Saved"]);
+        term.send(b"\x13");
+        screen.wait(&mut term, &["Saved · /btw", "Enter Read"]);
+        term.send(b"\r");
+        screen.wait(&mut term, &["H Draft", "ANSWER_STILL_UNSENT"]);
+        term.send(b"h\x19");
+        screen.wait(
+            &mut term,
+            &[
+                "Review main draft",
+                "Replaces only the unchanged /btw",
+                "saved locally",
+                "ANSWER_STILL_UNSENT",
+                "Ctrl+Y Insert",
+            ],
+        );
+        // The review is still on the alternate screen. Parse only
+        // completed screens and prove the live review has not exited.
+        let entered = term
+            .bytes
+            .windows(ENTER.len())
+            .rposition(|part| part == ENTER.as_bytes())
+            .unwrap();
+        assert!(!Pty::primary(&term.bytes[..entered]).contains("ANSWER_STILL_UNSENT"));
+        assert!(!term.bytes[entered..]
+            .windows(LEAVE.len())
+            .any(|part| part == LEAVE.as_bytes()));
+        term.send(b"\x19\r");
+        screen.check(
+            &mut term,
+            &["ANSWER_STILL_UNSENT"],
+            &["Review main draft", "Ctrl+Y Insert"],
+        );
+        // Typing must still edit this exact draft, never follow a hidden
+        // Enter into the foreground provider or a fresh empty prompt.
+        term.send(b" more");
+        screen.check(
+            &mut term,
+            &["ANSWER_STILL_UNSENT\" more"],
+            &["Review main draft"],
+        );
+        term.shutdown();
+        assert_eq!(provider.request_count(), 0);
+        assert_eq!(db.load_messages(session).unwrap().len(), 4);
+        assert_eq!(db.side_threads(&parent).unwrap()[0].key, key);
+    }
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn side_answer_source_is_a_separate_private_view_in_both_terminal_layouts() {
     for mini in [false, true] {
         let root = tempfile::tempdir().unwrap();

@@ -165,6 +165,17 @@ function expectNoSubmissions() {
     .toEqual(['Earlier queued worker prompt']);
 }
 
+async function closingFrame(close: () => Promise<void>) {
+  const frames: FrameRequestCallback[] = [];
+  const frame = vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback => frames.push(callback));
+  try {
+    await close();
+    await act(async () => { for (const callback of frames.splice(0)) callback(performance.now()); });
+  } finally {
+    frame.mockRestore();
+  }
+}
+
 async function typeDraft(text: string) {
   const input = container.querySelector<HTMLTextAreaElement>('.composer-input')!;
   await act(async () => {
@@ -420,6 +431,46 @@ describe('workspace commands before the first menu', () => {
     expect(reads).toHaveLength(1);
     await act(async () => reads[0]!.resolve(menu));
     expect(container.querySelector<HTMLInputElement>('#secret-name')?.value).toBe('EXAMPLE');
+    expectNoSubmissions();
+  });
+
+  it.each(['range', 'caret', 'changed'])('resumes only the current draft after rejected project switch (%s)', async change => {
+    await mount(false, false, 'build');
+    const editor = await typeDraft('Edit this part');
+    const end = change === 'caret' ? 5 : 9;
+    editor.setSelectionRange(5, end, 'forward');
+    editor.scrollTop = 72;
+    const invoke = bridge.invoke.getMockImplementation()!;
+    let fail!: () => void;
+    bridge.invoke.mockImplementation(async (name, args) => {
+      if (name === 'list_projects') return [{ path: '/work/alpha', name: 'Alpha', session_count: 2, updated_at: 33 }];
+      if (name === 'open_workspace') return new Promise((_resolve, reject) => { fail = () => reject(Error('offline')); });
+      return invoke(name, args);
+    });
+    const previous = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = vi.fn();
+    try {
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', {
+          key: 'o', code: 'KeyO', ctrlKey: true, bubbles: true, cancelable: true,
+        }));
+      });
+      const project = container.querySelector<HTMLElement>('.palette-project-row[data-path="/work/alpha"]')!;
+      await act(async () => project.click());
+      expect(bridge.invoke).toHaveBeenCalledWith('open_workspace', { path: '/work/alpha' });
+      if (change === 'changed') await typeDraft('A different draft');
+      await closingFrame(async () => { await act(async () => fail()); });
+    } finally {
+      Element.prototype.scrollIntoView = previous;
+    }
+    if (change === 'changed') {
+      expect(editor.value).toBe('A different draft');
+      expect(document.activeElement).not.toBe(editor);
+    } else {
+      expect(document.activeElement).toBe(editor);
+      expect([editor.selectionStart, editor.selectionEnd, editor.selectionDirection, editor.scrollTop])
+        .toEqual([5, end, 'forward', 72]);
+    }
     expectNoSubmissions();
   });
 
@@ -1320,6 +1371,45 @@ describe('Owner-checked desktop slash actions', () => {
   const save = async () => act(async () =>
     container.querySelector<HTMLButtonElement>('.rename-dialog [type=submit]')!.click());
 
+  it.each(['cancel', 'save', 'composition', 'reader', 'caret'])('resumes the editor after an interrupted rename (%s)', async change => {
+    await mount(false, false, 'build');
+    const editor = await typeDraft('Edit this part');
+    editor.setSelectionRange(5, 9, 'backward');
+    editor.scrollTop = 78;
+    await rename();
+    const reader = container.querySelector<HTMLElement>('.workbench-scroll')!;
+    await closingFrame(async () => {
+      if (change === 'save') {
+        await act(async () => {
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input(), 'Updated');
+          input()!.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        bridge.invoke.mockResolvedValueOnce(snapshot({ ...owner, title: 'Updated' }, false));
+        await save();
+      } else {
+        await act(async () => {
+          window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        });
+      }
+      if (change === 'composition') await act(async () => {
+        editor.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      });
+      if (change === 'caret') await act(async () => {
+        editor.focus();
+        editor.setSelectionRange(2, 2, 'forward');
+      });
+      if (change === 'reader') await act(async () => reader.focus());
+    });
+    expect(input()).toBeNull();
+    if (change === 'reader') expect(document.activeElement).toBe(reader);
+    else if (change === 'composition') expect(document.activeElement).not.toBe(editor);
+    else expect(document.activeElement).toBe(editor);
+    expect([editor.selectionStart, editor.selectionEnd, editor.selectionDirection, editor.scrollTop])
+      .toEqual(change === 'caret' ? [2, 2, 'forward', 78] : [5, 9, 'backward', 78]);
+    expect(requests('rename_session')).toHaveLength(change === 'save' ? 1 : 0);
+    expectNoSubmissions();
+  });
+
   it('sends a manual rename with the original title and no suggestion request', async () => {
     await mount(false, false, 'build');
     await rename();
@@ -1969,6 +2059,36 @@ describe('Selecting source in the active chat', () => {
       reader.dispatchEvent(new Event('load'));
     });
   }
+
+  it('keeps staged attachments and the action lock through a passive refresh', async () => {
+    await mount(false, false, 'build');
+    await (await beginPdf('staged.pdf'))();
+    const field = await typeDraft('Review this');
+    const invoke = bridge.invoke.getMockImplementation()!;
+    let finish!: () => void;
+    bridge.invoke.mockImplementation(async (name, ...args) => {
+      if (name === 'bootstrap') return new Promise(resolve => { finish = () => resolve(snapshot(owner, false)); });
+      return invoke(name, ...args);
+    });
+    const afterLaunch = Date.now() + 2_000;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(afterLaunch);
+    try {
+      await act(async () => {
+        field.focus();
+        window.dispatchEvent(new Event('focus'));
+      });
+      expect(field.readOnly).toBe(true);
+      await enterDraft();
+      expectNoSubmissions();
+      await act(async () => finish());
+    } finally {
+      clock.mockRestore();
+    }
+    expect(field.readOnly).toBe(false);
+    expect(field.value).toBe('Review this');
+    expect(staged()?.textContent).toContain('staged.pdf');
+    expectNoSubmissions();
+  });
 
   function rejectLater(command = 'send_prompt') {
     const host = bridge.invoke.getMockImplementation()!;

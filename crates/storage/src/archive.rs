@@ -269,6 +269,12 @@ impl SqliteRepository {
         } else {
             "AND NOT EXISTS(SELECT 1 FROM session_fork_origins WHERE session_id=s.id OR source_session_id=s.id)"
         };
+        // A user can save a side answer before the first main turn.
+        let threads = if db.table_exists(None, "session_side_threads")? {
+            "AND NOT EXISTS(SELECT 1 FROM session_side_threads WHERE session_id=s.id)"
+        } else {
+            ""
+        };
         // A named launch can be waiting for its first message in a
         // different client. Older read-only histories have no alias table.
         let names = if db.table_exists(None, "session_names")? {
@@ -281,7 +287,7 @@ impl SqliteRepository {
              WHERE s.parent_id IS NULL AND (?1 IS NULL OR s.workspace_path=?1)
                AND NOT EXISTS(SELECT 1 FROM sessions WHERE parent_id=s.id)
                AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=s.id)
-               {filter} {forks} {names}
+               {filter} {forks} {names} {threads}
              ORDER BY s.updated_at DESC, s.rowid DESC"
         ))?;
         let mut rows = query.query([workspace])?;
@@ -334,6 +340,7 @@ impl SqliteRepository {
                AND NOT EXISTS(SELECT 1 FROM sessions WHERE parent_id=?1)
                AND NOT EXISTS(SELECT 1 FROM messages WHERE session_id=?1)
                AND NOT EXISTS(SELECT 1 FROM session_names WHERE session_id=?1)
+               AND NOT EXISTS(SELECT 1 FROM session_side_threads WHERE session_id=?1)
                AND NOT EXISTS(SELECT 1 FROM session_fork_origins WHERE session_id=?1 OR source_session_id=?1)
                AND NOT EXISTS(SELECT 1 FROM session_archives WHERE session_id=?1 AND archived=1)",
             params![id.to_string(), title, workspace],

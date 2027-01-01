@@ -12,6 +12,13 @@ use zeroize::Zeroizing;
 use super::state::{AppState, Effect, NoticeKind, Overlay};
 use crate::worktrees::WorkspaceDirectory;
 
+#[path = "aside_handoff.rs"]
+pub(in crate::tui) mod handoff;
+#[path = "aside_lookup.rs"]
+pub(in crate::tui) mod lookup;
+#[path = "aside_saved.rs"]
+pub(in crate::tui) mod saved;
+
 pub(super) use crate::runtime::aside::MAX_QUESTION;
 pub(super) const STALE: &str = "The chat, model or permissions changed. Close and reopen /btw.";
 const IDLE: &str = "Use /btw in a primary chat without --auto. Finish any pending decisions first.";
@@ -82,6 +89,9 @@ pub(super) struct Review {
     // gateway without rates. Keep that distinction in the approved value.
     pub pricing_known: bool,
     pub body: Zeroizing<String>,
+    // With no prior results, an opted-in and an ordinary request may
+    // have identical text. The enabled methods still change the request.
+    pub exploration: Option<crate::runtime::aside::explore::Exploration>,
     pub entries: usize,
     pub exchanges: usize,
     pub limit: u32,
@@ -138,12 +148,17 @@ pub(super) enum Phase {
     Edit,
     Review(Arc<Review>),
     Waiting(Arc<Review>, Arc<Running>),
+    Lookup(Arc<Review>, Arc<lookup::Plan>),
+    Looking(Arc<Review>, Arc<Running>),
     Answer(Arc<Review>, Zeroizing<String>, AnswerView),
     Failed(&'static str),
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct Paint {
+    pub screen: Option<ratatui::layout::Size>,
+    pub saved: Option<saved::Mark>,
+    pub empty_edit: bool,
     pub width: u16,
     pub height: u16,
     pub page: usize,
@@ -166,6 +181,8 @@ pub struct Menu {
     pub(super) slash: Option<Zeroizing<String>>,
     pub(super) question: Zeroizing<String>,
     pub(super) history: crate::runtime::aside::SideHistory,
+    pub(super) saved: saved::Saved,
+    pub(super) destination: Option<handoff::Target>,
     pub(super) cursor: usize,
     pub(super) include: bool,
     pub(super) phase: Phase,
@@ -173,6 +190,8 @@ pub struct Menu {
     pub(super) paint: Paint,
     pub(super) pending: Option<Uuid>,
     pub(super) answer_key: Option<KeyCode>,
+    lookup_ticket: Option<lookup::Ticket>,
+    pub(super) check_lookup_page: bool,
 }
 
 impl fmt::Debug for Menu {
@@ -183,14 +202,20 @@ impl fmt::Debug for Menu {
 
 impl Menu {
     pub(super) fn invalidate(&mut self) {
+        self.saved.invalidate();
+        self.lookup_ticket = None;
+        self.check_lookup_page = true;
         self.pending = None;
         self.answer_key = None;
         self.paint = Paint::default();
     }
 
     pub(super) fn set_phase(&mut self, phase: Phase) {
-        self.invalidate();
-        self.error = None;
+        self.local_view(None);
+        if matches!(phase, Phase::Failed(_)) && self.saved.origin.is_some() {
+            self.saved.origin = None;
+            self.history = Default::default();
+        }
         self.phase = phase;
     }
 
@@ -201,7 +226,14 @@ impl Menu {
     }
 
     pub(super) fn paste(&mut self, text: &str) {
-        if matches!(self.phase, Phase::Answer(..)) {
+        if self.saved.panel.is_some() || self.saved.pending() {
+            self.local_view(None);
+            self.error = Some("Paste cancelled the local review.");
+            return;
+        }
+        if matches!(self.phase, Phase::Answer(..) | Phase::Lookup(..))
+            || matches!(&self.phase, Phase::Review(review) if review.exploration.is_some())
+        {
             self.invalidate();
             return;
         }
@@ -240,8 +272,9 @@ impl Menu {
                 if key.modifiers == KeyModifiers::CONTROL
                     && key.kind == KeyEventKind::Press
                     && self.paint.visible
-                    && !self.history.is_empty() =>
+                    && (!self.history.is_empty() || self.saved.origin.is_some()) =>
             {
+                self.saved.origin = None;
                 self.history = Default::default();
                 self.error =
                     Some("Previous side answers removed. Your current question is unchanged.");
@@ -278,7 +311,9 @@ impl Menu {
         let Phase::Answer(_, _, view) = &self.phase else {
             return false;
         };
-        self.paint.visible
+        self.saved.panel.is_none()
+            && self.paint.saved.is_none()
+            && self.paint.visible
             && key.kind == KeyEventKind::Press
             && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
             && match key.code {
@@ -302,13 +337,22 @@ impl Menu {
         };
         if offset != p.offset {
             p.visible = false;
+            self.check_lookup_page = true;
             p.offset = offset;
             self.pending = None;
+            self.lookup_ticket = None;
         }
     }
 
     pub(super) fn wheel(&mut self, kind: MouseEventKind) {
-        if matches!(self.phase, Phase::Review(_) | Phase::Answer(..)) {
+        if self.saved.panel.is_some() {
+            self.local_wheel(kind);
+            return;
+        }
+        if matches!(
+            self.phase,
+            Phase::Review(_) | Phase::Lookup(..) | Phase::Answer(..)
+        ) {
             let rows = self.paint.page.min(3);
             match kind {
                 MouseEventKind::ScrollUp => self.scroll(KeyCode::Up, rows),
@@ -352,7 +396,7 @@ impl AppState {
         }
         // An approved question still owns its original snapshot after the
         // foreground turn settles. A pending review needs a fresh decision.
-        if matches!(menu.phase, Phase::Review(_) | Phase::Edit) {
+        if matches!(menu.phase, Phase::Review(_) | Phase::Edit) && !menu.owns_paid_question() {
             menu.turn = None;
             menu.set_phase(Phase::Edit);
             menu.error = Some("Turn finished. Enter reviews the updated chat.");
@@ -441,12 +485,16 @@ impl AppState {
             cursor: question.len(),
             question,
             history: Default::default(),
+            saved: Default::default(),
+            destination: None,
             include: true,
             phase: Phase::Edit,
             error: None,
             paint: Paint::default(),
             pending: None,
             answer_key: None,
+            lookup_ticket: None,
+            check_lookup_page: false,
         };
         let effects = if menu.question.is_empty() {
             Vec::new()
@@ -477,9 +525,8 @@ impl AppState {
         let press = key.kind == KeyEventKind::Press;
         if self.displayed_aside().is_none()
             || press
-                && (key.code == KeyCode::Esc
-                    || key.modifiers == KeyModifiers::CONTROL
-                        && matches!(key.code, KeyCode::Char('c' | 'C')))
+                && key.modifiers == KeyModifiers::CONTROL
+                && matches!(key.code, KeyCode::Char('c' | 'C'))
         {
             self.close_overlay();
             self.suppress_repeat = true;
@@ -488,7 +535,13 @@ impl AppState {
         let Overlay::Aside(menu) = &mut self.overlay else {
             return Vec::new();
         };
-        if menu.pending.is_some() {
+        if let Some(actions) = menu.local_key(key) {
+            self.suppress_repeat = true;
+            return actions;
+        }
+        if press && key.code == KeyCode::Esc {
+            self.close_overlay();
+            self.suppress_repeat = true;
             return Vec::new();
         }
         if matches!(menu.phase, Phase::Edit) {
@@ -500,7 +553,14 @@ impl AppState {
             menu.answer_key = Some(key.code);
             return vec![Effect::AsideAnswer(id)];
         }
-        if matches!(menu.phase, Phase::Review(_)) && press && menu.paint.visible {
+        if let Some(action) = menu.lookup_key(key) {
+            self.suppress_repeat = true;
+            return vec![action];
+        }
+        if matches!(&menu.phase, Phase::Review(review) if review.exploration.is_none())
+            && press
+            && menu.paint.visible
+        {
             if key.modifiers.is_empty() && key.code == KeyCode::Tab {
                 menu.include = !menu.include;
                 menu.set_phase(Phase::Edit);

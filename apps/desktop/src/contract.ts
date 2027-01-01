@@ -1867,8 +1867,54 @@ export type AsideThread =
   | { kind: 'new' }
   | { kind: 'follow'; request_id: string; review_id: string };
 
+export interface AsideKey {
+  id: string;
+  revision: string;
+}
+
+export interface AsideSummary {
+  key: AsideKey;
+  updated_at: number;
+  count: number;
+  first_question: string | null;
+}
+
+export interface SavedAside {
+  session_id: string;
+  review_id: string;
+  key: AsideKey;
+  exchanges: { question: string; answer: string }[];
+}
+
+export function listAsideThreads(target: AsideTarget): Promise<AsideSummary[]> {
+  return invoke<AsideSummary[]>('list_aside_threads', { target });
+}
+
+export function openAsideThread(requestId: string, target: AsideTarget, key: AsideKey): Promise<SavedAside> {
+  return invoke<SavedAside>('open_aside_thread', { requestId, target, key });
+}
+
+export function deleteAsideThread(target: AsideTarget, key: AsideKey): Promise<void> {
+  return invoke<void>('delete_aside_thread', { target, key });
+}
+
+// Text never comes from the WebView. Only the receipt for the latest
+// completed answer can identify the local copy to save or hand over.
+export function saveAsideThread(
+  target: AsideTarget, source: Extract<AsideThread, { kind: 'follow' }>, previous: AsideKey | null,
+): Promise<AsideKey> {
+  return invoke<AsideKey>('save_aside_thread', { target, source, previous });
+}
+
+export function asideHandoff(
+  target: AsideTarget, source: Extract<AsideThread, { kind: 'follow' }>,
+): Promise<string> {
+  return invoke<string>('aside_handoff', { target, source });
+}
+
 export interface AsidePreview {
   review_id: string;
+  lookups?: { choices: string[]; sources: string[] };
   session_id: string;
   provider: string;
   model: string;
@@ -1889,6 +1935,26 @@ export function prepareAside(
 
 export function askAside(requestId: string, reviewId: string): Promise<string> {
   return invoke<string>('ask_aside', { requestId, reviewId });
+}
+
+/** Read-only lookups are opt-in for one question. Each charge and each
+ * local read uses a different native, single-use decision. */
+export type AsideLookupReply =
+  | { kind: 'answer'; answer: string }
+  | { kind: 'lookup'; approval_id: string; description: string };
+
+export function prepareAsideLookup(
+  requestId: string, target: AsideTarget, question: string, includeContext: boolean, thread: AsideThread,
+): Promise<AsidePreview> {
+  return invoke<AsidePreview>('prepare_aside_lookup', { requestId, target, question, includeContext, thread });
+}
+
+export function askAsideLookup(requestId: string, reviewId: string): Promise<AsideLookupReply> {
+  return invoke<AsideLookupReply>('ask_aside_lookup', { requestId, reviewId });
+}
+
+export function approveAsideLookup(requestId: string, approvalId: string): Promise<AsidePreview> {
+  return invoke<AsidePreview>('approve_aside_lookup', { requestId, approvalId });
 }
 
 export function cancelAside(requestId: string): Promise<boolean> {

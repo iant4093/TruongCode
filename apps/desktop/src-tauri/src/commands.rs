@@ -366,12 +366,90 @@ pub(crate) async fn prepare_aside(
 }
 
 #[tauri::command]
+pub(crate) async fn prepare_aside_lookup(
+    state: State<'_, Arc<AppRuntime>>,
+    request_id: uuid::Uuid,
+    target: crate::app::aside::Target,
+    question: String,
+    include_context: bool,
+    thread: crate::app::aside::ThreadRequest,
+) -> Result<crate::app::aside::Preview, String> {
+    state
+        .prepare_aside_lookup(request_id, target, question, include_context, thread)
+        .await
+}
+
+#[tauri::command]
+pub(crate) async fn ask_aside_lookup(
+    state: State<'_, Arc<AppRuntime>>,
+    request_id: uuid::Uuid,
+    review_id: uuid::Uuid,
+) -> Result<crate::app::aside::LookupReply, String> {
+    state.ask_aside_lookup(request_id, review_id).await
+}
+
+#[tauri::command]
+pub(crate) async fn approve_aside_lookup(
+    state: State<'_, Arc<AppRuntime>>,
+    request_id: uuid::Uuid,
+    approval_id: uuid::Uuid,
+) -> Result<crate::app::aside::Preview, String> {
+    state.approve_aside_lookup(request_id, approval_id).await
+}
+
+#[tauri::command]
 pub(crate) async fn ask_aside(
     state: State<'_, Arc<AppRuntime>>,
     request_id: uuid::Uuid,
     review_id: uuid::Uuid,
 ) -> Result<String, String> {
     state.ask_aside(request_id, review_id).await
+}
+
+#[tauri::command]
+pub(crate) async fn list_aside_threads(
+    state: State<'_, Arc<AppRuntime>>,
+    target: crate::app::aside::Target,
+) -> Result<Vec<crate::app::aside::Summary>, String> {
+    state.list_aside_threads(target).await
+}
+
+#[tauri::command]
+pub(crate) async fn open_aside_thread(
+    state: State<'_, Arc<AppRuntime>>,
+    request_id: uuid::Uuid,
+    target: crate::app::aside::Target,
+    key: crate::app::aside::Key,
+) -> Result<crate::app::aside::Opened, String> {
+    state.open_aside_thread(request_id, target, key).await
+}
+
+#[tauri::command]
+pub(crate) async fn save_aside_thread(
+    state: State<'_, Arc<AppRuntime>>,
+    target: crate::app::aside::Target,
+    source: crate::app::aside::ThreadRequest,
+    previous: Option<crate::app::aside::Key>,
+) -> Result<crate::app::aside::Key, String> {
+    state.save_aside_thread(target, source, previous).await
+}
+
+#[tauri::command]
+pub(crate) async fn delete_aside_thread(
+    state: State<'_, Arc<AppRuntime>>,
+    target: crate::app::aside::Target,
+    key: crate::app::aside::Key,
+) -> Result<(), String> {
+    state.delete_aside_thread(target, key).await
+}
+
+#[tauri::command]
+pub(crate) async fn aside_handoff(
+    state: State<'_, Arc<AppRuntime>>,
+    target: crate::app::aside::Target,
+    source: crate::app::aside::ThreadRequest,
+) -> Result<String, String> {
+    state.aside_handoff(target, source).await
 }
 
 #[tauri::command]

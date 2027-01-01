@@ -68,7 +68,7 @@ impl ShellAccess {
     // A long-lived client does not necessarily have a denial just saved
     // by another one. This engine can veto but never authorize anything.
     // It has no persistence hooks: safe even under the directory transaction.
-    fn policy(&self, rules: &[ApprovalRecord]) -> Option<PermissionEngine> {
+    pub(super) fn policy(&self, rules: &[ApprovalRecord]) -> Option<PermissionEngine> {
         let ordered = self
             .loaded
             .config

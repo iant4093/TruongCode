@@ -122,6 +122,24 @@ impl Composer {
         !self.edit.undo.is_empty() || !self.edit.redo.is_empty()
     }
 
+    // Replacing a reviewed bare slash is safe only if it was the one
+    // addition to an empty field. An earlier delete or a saved redo
+    // would otherwise disappear with the old editor.
+    pub(in crate::tui) fn isolated_side_command(&self) -> bool {
+        self.plain_queue_input()
+            && self.parked.is_none()
+            && self.edit.selection.anchor.is_none()
+            && self.edit.redo.is_empty()
+            && self.edit.undo.len() == 1
+            && self.edit.undo.front().is_some_and(|change| {
+                change.span == (0..self.chars.len())
+                    && change.removed.is_empty()
+                    && change.appended.is_none()
+                    && change.selection.anchor.is_none()
+                    && change.cursor == 0
+            })
+    }
+
     /// Selected characters, in source order, excluding the end.
     pub fn selection(&self) -> Option<Range<usize>> {
         let anchor = self.edit.selection.anchor?;

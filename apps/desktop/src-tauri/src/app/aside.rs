@@ -1,4 +1,4 @@
-//! Ephemeral text-only side questions. The frontend may request a review,
+//! Text-only side questions, private unless explicitly saved. The frontend may request a review,
 //! never supply a provider, a prompt body, or a list of context messages.
 use std::sync::{atomic::Ordering, Arc, Weak};
 
@@ -11,10 +11,21 @@ use opencode_integrations::{
     env_secrets::EnvSecretStore,
 };
 use opencode_storage::repository::ChatWindowMessage;
-use opencode_tui::runtime::aside::{collect, Guard, PrivateText, SideHistory};
+use opencode_tui::runtime::aside::{
+    explore::{collect_reviewed, Exploration, Reply},
+    lookup::LookupReview,
+    Guard, PrivateText, SideHistory,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use uuid::Uuid;
+
+mod explore;
+pub(crate) use explore::LookupReply;
+use explore::{Dispatch, LookupInfo, Proposed};
+mod saved;
+use opencode_tui::runtime::aside::SideThreadKey;
+pub(crate) use saved::{Key, Opened, Summary};
 
 use super::{
     chat_window::external_text, session_control::Route, AgentMode, AgentRunner, AppRuntime,
@@ -52,6 +63,8 @@ pub(crate) struct Preview {
     pub output_limit: u32,
     #[serde(flatten)]
     rates: ReviewedRates,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lookups: Option<LookupInfo>,
 }
 
 /// Bind the displayed rates and their provenance to the one-use review.
@@ -82,10 +95,13 @@ pub(crate) enum ThreadRequest {
     Follow { request_id: Uuid, review_id: Uuid },
 }
 
+#[derive(Clone)]
 struct Question {
+    exploration: Option<Exploration>,
     text: PrivateText,
     include_context: bool,
     previous: Option<(Arc<Source>, Option<Uuid>)>,
+    saved: Option<SideThreadKey>,
 }
 
 // Keep only explicitly continued questions and successful answers. Never
@@ -104,6 +120,8 @@ pub(super) struct Conversation {
     slot: Slot,
     source: Arc<Source>,
     until: tokio::time::Instant,
+    saved: Option<SideThreadKey>,
+    dirty: bool,
 }
 
 impl Conversation {
@@ -153,6 +171,7 @@ impl Inner {
 
 /// Keep credentials and native routes out of IPC. A display replacement
 /// invalidates a ticket even when the same chat is reopened immediately.
+#[derive(Clone)]
 struct Owner {
     window: u64,
     request: Uuid,
@@ -168,6 +187,7 @@ struct Owner {
 enum Phase {
     Preparing,
     Reviewed(Box<Review>),
+    Proposed(Box<Proposed>),
     Sending(oneshot::Sender<()>),
     Answered,
 }
@@ -223,12 +243,25 @@ impl Slot {
         }
     }
 
+    fn has_dispatched(&self) -> bool {
+        match &self.phase {
+            Phase::Sending(_) | Phase::Proposed(_) | Phase::Answered => true,
+            // A confirmed lookup always belongs to a question that has
+            // already reached its provider. Keep the original excerpts
+            // sealed while the user reads the result before sending again.
+            Phase::Reviewed(review) => review
+                .question
+                .exploration
+                .as_ref()
+                .is_some_and(|active| !active.is_empty()),
+            Phase::Preparing => false,
+        }
+    }
+
     /// An already sent request may outlast the primary turn. Seal its final
     /// revision before any new send or display transition can acquire the lock.
     pub(super) fn finish(&mut self, turn: &RunningTurn) {
-        if self.owner.turn == Some(turn.id)
-            && matches!(self.phase, Phase::Sending(_) | Phase::Answered)
-            && !turn.runner.is_cancelled()
+        if self.owner.turn == Some(turn.id) && self.has_dispatched() && !turn.runner.is_cancelled()
         {
             let db = &turn.runtime.repository;
             self.settled = db
@@ -334,8 +367,22 @@ fn visible(message: &ChatWindowMessage) -> Option<(&'static str, &str)> {
     Some((role, &message.text))
 }
 
+// The same local identity and privacy checks gate paid requests and
+// explicit, no-provider access to previously saved text.
+struct Checked {
+    guard: Guard,
+    directory: WorkspaceDirectory,
+    rules: Vec<PermissionRule>,
+    auth: Option<AuthRevision>,
+    rates: ReviewedRates,
+    route: Route,
+    row: SessionRecord,
+    revision: Uuid,
+    messages: Vec<ChatWindowMessage>,
+}
+
 impl Read {
-    fn capture(&self, question: &Question, prior: Option<Option<Uuid>>) -> Check<(Stamp, Guard)> {
+    fn snapshot(&self, include_context: bool) -> Check<Checked> {
         let owner = &self.owner;
         let target = &owner.target;
         let runtime = &self.runtime;
@@ -368,15 +415,11 @@ impl Read {
             .map(|entry| entry.revision());
         let guard = Guard::new(runtime, &EnvSecretStore::from_paths(paths))?;
         let address = format!("aside:{}/{}", target.provider, target.chat.model);
-        if !guard.safe(&address)
-            || address.len() > 256
-            || address.chars().any(char::is_control)
-            || !external_text(&question.text)
-        {
+        if !guard.safe(&address) || address.len() > 256 || address.chars().any(char::is_control) {
             return Err(PRIVATE);
         }
 
-        let (row, revision, messages) = if question.include_context {
+        let (row, revision, messages) = if include_context {
             let history = db
                 .review_side_question(owner.session, &target.chat.workspace, target.created_at)
                 .map_err(|_| STALE)?
@@ -400,6 +443,43 @@ impl Read {
         {
             return Err(STALE);
         }
+        let rates = ReviewedRates::new(&loaded.catalog, &self.runner.config().model);
+        Ok(Checked {
+            guard,
+            directory,
+            rules,
+            auth,
+            rates,
+            route,
+            row,
+            revision,
+            messages,
+        })
+    }
+
+    fn capture(&self, question: &Question, prior: Option<Option<Uuid>>) -> Check<(Stamp, Guard)> {
+        if !external_text(&question.text) {
+            return Err(PRIVATE);
+        }
+        let owner = &self.owner;
+        let runtime = &self.runtime;
+        let db = &runtime.repository;
+        let Checked {
+            guard,
+            directory,
+            rules,
+            auth,
+            rates,
+            route,
+            row,
+            revision,
+            messages,
+        } = self.snapshot(question.include_context)?;
+        if let Some(key) = question.saved {
+            // No stale follow-up after another client removed or saved
+            // over the restored version, even between review and approval.
+            guard.load_thread(db, &row, key)?;
+        }
         // An active assistant message can still be changing. Freeze the
         // prompt and earlier saved replies, never live deltas or future text.
         let end = match prior {
@@ -414,7 +494,6 @@ impl Read {
             None => messages.len(),
         };
         let horizon = messages[..end].last().map(|m| m.id);
-        let rates = ReviewedRates::new(&loaded.catalog, &self.runner.config().model);
         let empty = SideHistory::default();
         let history = if let Some((source, expected)) = &question.previous {
             if source.directory != directory
@@ -431,11 +510,12 @@ impl Read {
         } else {
             &empty
         };
-        let reviewed = guard.review_thread(
-            &self.runner.config().model,
+        let reviewed = guard.review_with_lookups(
+            &self.runner,
             &question.text,
             history,
             messages[..end].iter().rev().take(128).filter_map(visible),
+            question.exploration.as_ref(),
         )?;
         if !runtime.can_forward_verbatim(&reviewed.body)
             || !db
@@ -666,6 +746,38 @@ impl AppRuntime {
         include_context: bool,
         thread: Option<ThreadRequest>,
     ) -> Result<Preview, String> {
+        self.prepare_side_request(request_id, target, question, include_context, thread, false)
+            .await
+    }
+
+    pub(crate) async fn prepare_aside_lookup(
+        &self,
+        request_id: Uuid,
+        target: Target,
+        question: String,
+        include_context: bool,
+        thread: ThreadRequest,
+    ) -> Result<Preview, String> {
+        self.prepare_side_request(
+            request_id,
+            target,
+            question,
+            include_context,
+            Some(thread),
+            true,
+        )
+        .await
+    }
+
+    async fn prepare_side_request(
+        &self,
+        request_id: Uuid,
+        target: Target,
+        question: String,
+        include_context: bool,
+        thread: Option<ThreadRequest>,
+        lookups: bool,
+    ) -> Result<Preview, String> {
         let text = PrivateText::new(question);
         if text.len() > 2048 || text.trim().is_empty() {
             return Err("Enter a side question up to 2 KiB.".to_owned());
@@ -705,7 +817,12 @@ impl AppRuntime {
             if !slot.owns(&state) {
                 return Err(STALE.into());
             }
-            let previous = if matches!(thread, Some(ThreadRequest::Follow { .. })) {
+            let exploration = if lookups {
+                Some(Exploration::new(state.runner.as_deref().ok_or(STALE)?)?)
+            } else {
+                None
+            };
+            let (previous, saved) = if matches!(thread, Some(ThreadRequest::Follow { .. })) {
                 let memory = state
                     .aside_history
                     .as_ref()
@@ -717,18 +834,20 @@ impl AppRuntime {
                     .turn
                     .is_none()
                     .then(|| memory.slot.settled.unwrap_or(memory.source.revision));
-                Some((memory.source.clone(), expected))
+                (Some((memory.source.clone(), expected)), memory.saved)
             } else {
                 state.forget_aside();
-                None
+                (None, None)
             };
             state.aside = Some(slot);
             (
                 owner,
                 Arc::new(Question {
+                    exploration,
                     text,
                     include_context,
                     previous,
+                    saved,
                 }),
             )
         };
@@ -742,8 +861,16 @@ impl AppRuntime {
                 return Err(reason.into());
             }
         };
+        let preview = Self::preview(&owner, &runner, &stamp, &question);
+        state.aside.as_mut().ok_or(STALE)?.phase =
+            Phase::Reviewed(Box::new(Review { question, stamp }));
+        Ok(preview)
+    }
+
+    fn preview(owner: &Owner, runner: &AgentRunner, stamp: &Stamp, question: &Question) -> Preview {
         let model = &runner.config().model;
-        let preview = Preview {
+        Preview {
+            lookups: question.exploration.as_ref().map(LookupInfo::from),
             review_id: owner.nonce,
             session_id: owner.session,
             provider: model.provider.clone(),
@@ -753,14 +880,17 @@ impl AppRuntime {
             exchanges: stamp.exchanges,
             output_limit: stamp.output_limit,
             rates: stamp.rates,
-        };
-        state.aside.as_mut().ok_or(STALE)?.phase =
-            Phase::Reviewed(Box::new(Review { question, stamp }));
-        Ok(preview)
+        }
     }
 
-    async fn dispatch_aside(&self, owner: &Arc<Owner>, approved: &Review) -> Check<String> {
-        let (fresh, guard, runner) = self.inspect_aside(owner, &approved.question, None).await?;
+    async fn dispatch_aside(&self, owner: &Arc<Owner>, approved: &Review) -> Check<Dispatch> {
+        let exploration = approved.question.exploration.as_ref();
+        // After a read the user approved the original main excerpts plus
+        // one quote, not any additional messages from an ongoing turn.
+        let prior = exploration
+            .is_some_and(|e| !e.is_empty())
+            .then_some(&approved.stamp);
+        let (fresh, guard, runner) = self.inspect_aside(owner, &approved.question, prior).await?;
         if approved.stamp != fresh || !approved.stamp.directory.is_current() {
             return Err(STALE);
         }
@@ -777,7 +907,15 @@ impl AppRuntime {
                 config.store.as_ref(),
                 &config.events,
             );
-            collect(provider, owner.session, model, &fresh.body, &mut meter).await?
+            collect_reviewed(
+                provider,
+                owner.session,
+                model,
+                &fresh.body,
+                &mut meter,
+                exploration,
+            )
+            .await?
         };
         let (after, current, _) = self
             .inspect_aside(owner, &approved.question, Some(&fresh))
@@ -785,10 +923,24 @@ impl AppRuntime {
         if after != fresh {
             return Err(STALE);
         }
-        if !guard.safe(&answer) || !current.safe(&answer) {
-            return Err(PRIVATE);
+        match answer {
+            Reply::Answer(answer) => {
+                if !guard.safe(&answer) || !current.safe(&answer) {
+                    return Err(PRIVATE);
+                }
+                Ok(Dispatch::Answer(answer))
+            }
+            Reply::Lookup(proposal) => {
+                let plan = explore::prepare_plan(owner.clone(), runner, proposal).await?;
+                if !guard.safe(plan.description())
+                    || !current.safe(plan.description())
+                    || plan.description().len() > 16384
+                {
+                    return Err(PRIVATE);
+                }
+                Ok(Dispatch::Lookup(plan))
+            }
         }
-        Ok(answer.to_string())
     }
 
     pub(crate) async fn ask_aside(
@@ -796,6 +948,26 @@ impl AppRuntime {
         request_id: Uuid,
         review_id: Uuid,
     ) -> Result<String, String> {
+        match self.ask_side_step(request_id, review_id, false).await? {
+            LookupReply::Answer { answer } => Ok(answer),
+            LookupReply::Lookup { .. } => Err(STALE.into()),
+        }
+    }
+
+    pub(crate) async fn ask_aside_lookup(
+        &self,
+        request_id: Uuid,
+        review_id: Uuid,
+    ) -> Result<LookupReply, String> {
+        self.ask_side_step(request_id, review_id, true).await
+    }
+
+    async fn ask_side_step(
+        &self,
+        request_id: Uuid,
+        review_id: Uuid,
+        lookups: bool,
+    ) -> Result<LookupReply, String> {
         let (cancel, stopped) = oneshot::channel();
         let (owner, review) = {
             let mut state = self.inner.lock().await;
@@ -805,7 +977,7 @@ impl AppRuntime {
                 .filter(|slot| {
                     slot.owner.request == request_id
                         && slot.owner.nonce == review_id
-                        && matches!(slot.phase, Phase::Reviewed(_))
+                        && matches!(&slot.phase, Phase::Reviewed(review) if review.question.exploration.is_some()==lookups)
                 })
                 .ok_or(STALE)?;
             // Consume before any await, including validation failures. Retries
@@ -820,7 +992,7 @@ impl AppRuntime {
         let result = tokio::select! {
             biased;
             _ = stopped => Err(CANCELLED),
-            value = self.dispatch_aside(&owner,&review) => value,
+            value = Box::pin(self.dispatch_aside(&owner,&review)) => value,
         };
         let mut state = self.inner.lock().await;
         if !state
@@ -833,7 +1005,23 @@ impl AppRuntime {
         let checked = self.check_aside(&state, &owner).map(|_| ());
         let mut slot = state.aside.take().ok_or(CANCELLED)?;
         checked?;
-        let answer = result.map_err(str::to_owned)?;
+        let answer = match result.map_err(str::to_owned)? {
+            Dispatch::Answer(answer) => answer,
+            Dispatch::Lookup(plan) => {
+                let approval_id = Uuid::new_v4();
+                let description = plan.description().to_owned();
+                slot.phase = Phase::Proposed(Box::new(Proposed {
+                    review,
+                    plan,
+                    approval_id,
+                }));
+                state.aside = Some(slot);
+                return Ok(LookupReply::Lookup {
+                    approval_id,
+                    description,
+                });
+            }
+        };
         if owner.thread.is_some() {
             let mut history = review
                 .question
@@ -860,32 +1048,47 @@ impl AppRuntime {
                 rates,
                 revision,
             });
-            slot.phase = Phase::Answered;
-            let until = tokio::time::Instant::now() + std::time::Duration::from_secs(15 * 60);
-            state.aside_history = Some(Conversation {
-                slot,
-                source,
-                until,
-            });
-            // An idle or lost frontend must not retain private answers
-            // indefinitely. Do not keep the application or chat alive.
-            let weak = Arc::downgrade(&self.inner);
-            let nonce = owner.nonce;
-            tokio::spawn(async move {
-                tokio::time::sleep_until(until).await;
-                if let Some(inner) = weak.upgrade() {
-                    let mut state = inner.lock().await;
-                    if state
-                        .aside_history
-                        .as_ref()
-                        .is_some_and(|memory| memory.slot.owner.nonce == nonce)
-                    {
-                        state.forget_aside();
-                    }
-                }
-            });
+            self.remember_aside(&mut state, slot, source, review.question.saved, true);
         }
-        Ok(answer)
+        Ok(LookupReply::Answer {
+            answer: answer.to_string(),
+        })
+    }
+
+    fn remember_aside(
+        &self,
+        state: &mut Inner,
+        mut slot: Slot,
+        source: Arc<Source>,
+        saved: Option<SideThreadKey>,
+        dirty: bool,
+    ) {
+        slot.phase = Phase::Answered;
+        let nonce = slot.owner.nonce;
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(15 * 60);
+        state.aside_history = Some(Conversation {
+            slot,
+            source,
+            until,
+            saved,
+            dirty,
+        });
+        // An idle or lost frontend must not retain private answers
+        // indefinitely. Do not keep the application or chat alive.
+        let weak = Arc::downgrade(&self.inner);
+        tokio::spawn(async move {
+            tokio::time::sleep_until(until).await;
+            if let Some(inner) = weak.upgrade() {
+                let mut state = inner.lock().await;
+                if state
+                    .aside_history
+                    .as_ref()
+                    .is_some_and(|memory| memory.slot.owner.nonce == nonce)
+                {
+                    state.forget_aside();
+                }
+            }
+        });
     }
 
     pub(crate) async fn cancel_aside(&self, request_id: Uuid) -> bool {

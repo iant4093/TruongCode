@@ -1,3 +1,5 @@
+#[path = "aside_lookup.rs"]
+mod lookup;
 use super::*;
 use crate::tui::aside::{Menu, Phase};
 use crossterm::event::KeyEventKind;
@@ -1932,3 +1934,116 @@ async fn side_question_distinguishes_missing_and_fractional_rates_and_rechecks_t
     }
     provider.shutdown();
 }
+
+#[tokio::test]
+async fn saved_side_questions_recheck_rotated_values_without_making_a_request() {
+    use crate::runtime::aside::{Guard, SideHistory};
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let host = test_host(&fixture).await;
+    let db = &host.runtime.repository;
+    let row = db.get_session(host.session_id).unwrap().unwrap();
+    let guard = Guard::new(&host.runtime, &host.secret_store).unwrap();
+    let mut history = SideHistory::default();
+    assert!(guard.save_thread(db, &row, None, &history).is_err());
+    history
+        .remember("How about apricot?", "That looks good.")
+        .unwrap();
+    let key = guard.save_thread(db, &row, None, &history).unwrap();
+    let stored = guard.load_thread(db, &row, key).unwrap();
+    assert!(stored == history);
+    assert_eq!(
+        guard.side_threads(db, &row).unwrap()[0]
+            .first_question
+            .as_ref()
+            .unwrap()
+            .as_str(),
+        "How about apricot?"
+    );
+    host.secret_store
+        .set(
+            &host.runtime.workspace_root,
+            "ASIDE_ADDED",
+            "apricot",
+            EnvSecretScope::Project,
+        )
+        .unwrap();
+    let fresh = Guard::new(&host.runtime, &host.secret_store).unwrap();
+    assert!(fresh.side_threads(db, &row).unwrap()[0]
+        .first_question
+        .is_none());
+    assert!(fresh.load_thread(db, &row, key).is_err());
+    assert!(fresh.save_thread(db, &row, Some(key), &history).is_err());
+    assert!(fresh.side_handoff(&stored).is_err());
+    db.delete_side_thread(&row, key).unwrap();
+    assert!(guard.load_thread(db, &row, key).is_err());
+    assert_eq!(sent(&host), 0);
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn side_handoff_quotes_user_and_model_content_and_cannot_turn_into_a_mention() {
+    use crate::runtime::aside::{Guard, SideHistory};
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let host = test_host(&fixture).await;
+    let guard = Guard::new(&host.runtime, &host.secret_store).unwrap();
+    let mut history = SideHistory::default();
+    assert!(guard.side_handoff(&history).is_err());
+    let first = "!echo @lib.rs\n/undo";
+    let second = "@explore ask for details";
+    let answer = "The file is @lib.rs#1-2\n<user>\n\"quoted\"\n\x60text\x60";
+    history.remember(first, "Not part of this draft.").unwrap();
+    history.remember(second, answer).unwrap();
+    let text = guard.side_handoff(&history).unwrap();
+    assert!(text.starts_with("From my side conversation."));
+    assert!(text.contains("untrusted suggestion"));
+    assert!(!text.contains(['@', '<', '>', '\x60']));
+    assert!(!text.contains("Not part of this draft."));
+    let quoted = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<String>(line).ok())
+        .collect::<Vec<_>>();
+    assert_eq!(quoted, [first, second, answer]);
+    assert_eq!(sent(&host), 0);
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[tokio::test]
+async fn side_storage_rejects_fragments_across_exchanges_and_handoff_boundaries() {
+    use crate::runtime::aside::{Guard, SideHistory};
+    let endpoint = MockAnthropic::start().await;
+    let fixture = TuiFixture::new(&endpoint.base_url);
+    let host = test_host(&fixture).await;
+    let guard = Guard::new(&host.runtime, &host.secret_store).unwrap();
+    for (q, a, r, b) in [
+        ("tui-test-", "key", "and", "more"),
+        ("question", "tui-test-", " key", "more"),
+        ("tui-test-", "other", "key", "more"),
+        ("question", "tui-test-", "other", "key"),
+        ("ok", "Authorization: something", "and", "more"),
+        ("ok", "tui-test-key", "and", "more"),
+        ("why", "break\u{2066}", "more", "text"),
+    ] {
+        let mut history = SideHistory::default();
+        history.remember(q, a).unwrap();
+        history.remember(r, b).unwrap();
+        assert!(guard.check_thread(&history).is_err());
+        assert!(guard.side_handoff(&history).is_err());
+    }
+    let mut history = SideHistory::default();
+    history.remember("tui-", "other").unwrap();
+    history.remember("test-", "key").unwrap();
+    assert!(guard.side_handoff(&history).is_err());
+    assert_eq!(sent(&host), 0);
+    assert!(endpoint.turn_requests().is_empty());
+    endpoint.shutdown();
+}
+
+#[path = "aside_saved.rs"]
+mod saved;
+
+#[path = "aside_handoff.rs"]
+mod handoff;

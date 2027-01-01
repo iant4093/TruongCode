@@ -1,17 +1,13 @@
 //! Shared transport for a single approved, text-only side question.
 //! Hosts own context selection, privacy checks, approval and cancellation.
 
-use std::time::Duration;
-
-use futures::StreamExt;
-use opencode_core::{
-    agent::AuxiliaryMeter, now_millis, CompletionRequest, Message, ModelSpec, Provider, Role,
-    StreamChunk,
-};
+pub mod explore;
+use opencode_core::{agent::AuxiliaryMeter, ModelSpec, Provider};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 pub use crate::tui::app::Guard;
+pub mod lookup;
 
 impl super::Runtime {
     /// Paid, tool-free requests still need the exact primary agent, model
@@ -72,10 +68,13 @@ pub(crate) fn settings_current(loaded: &super::LoadedConfig) -> bool {
 /// Question, request body or answer cleared from memory when dropped.
 pub type PrivateText = Zeroizing<String>;
 
-pub(crate) const MAX_QUESTION: usize = 2048;
+pub use opencode_storage::repository::side_threads::{
+    SideThreadKey, SideThreadSummary, MAX_EXCHANGES, MAX_QUESTION,
+};
 
 /// Completed exchanges from one explicitly continued side conversation.
 /// No debug or wire representation. Dropping a dialog drops its history.
+/// A separate, explicit decision may save a checked local copy.
 #[derive(Clone, Default, PartialEq)]
 pub struct SideHistory {
     pub(crate) exchanges: std::collections::VecDeque<(PrivateText, PrivateText)>,
@@ -92,7 +91,7 @@ impl SideHistory {
         {
             return Err("This exchange cannot be used for a follow-up.");
         }
-        if self.exchanges.len() == 6 {
+        if self.exchanges.len() == MAX_EXCHANGES {
             self.exchanges.pop_front();
         }
         self.exchanges.push_back((
@@ -100,6 +99,11 @@ impl SideHistory {
             PrivateText::new(answer.to_owned()),
         ));
         Ok(())
+    }
+
+    /// Complete question/answer pairs for explicit review, oldest first.
+    pub fn pairs(&self) -> impl DoubleEndedIterator<Item = (&str, &str)> + Clone {
+        self.exchanges.iter().map(|(q, a)| (q.as_str(), a.as_str()))
     }
 
     /// Count of retained pairs before applying the selected model’s budget.
@@ -136,7 +140,7 @@ const FAILED: &str =
     "No complete text answer was received. The provider may have charged for this request.";
 const TIMEOUT: &str = "The answer timed out. The provider may have charged for this request.";
 pub(crate) const MAX_BODY: usize = 8192;
-const MAX_ANSWER: usize = 32768;
+use opencode_storage::repository::side_threads::MAX_ANSWER;
 
 /// Excerpt budget in UTF-8 bytes and the normal answer allowance.
 /// Optional context must never reduce the available answer. A longer
@@ -173,62 +177,8 @@ pub async fn collect(
     body: &str,
     meter: &mut AuxiliaryMeter<'_>,
 ) -> Result<PrivateText, &'static str> {
-    let output = fitted_output(model, body)?;
-    tokio::time::timeout(Duration::from_secs(90), async {
-        let request = CompletionRequest {
-            model_id: model.id.clone(),
-            system_prompt: SYSTEM.to_owned(),
-            messages: vec![Message::text(session, Role::User, body, now_millis())],
-            tools: Vec::new(),
-            max_tokens: output,
-            temperature: None,
-            reasoning_effort: None,
-            prompt_cache_breakpoints: Vec::new(),
-        };
-        let mut stream = provider.stream(request).await.map_err(|_| FAILED)?;
-        let mut answer = Zeroizing::new(String::new());
-        let mut valid = true;
-        while let Some(chunk) = stream.next().await {
-            match chunk.map_err(|_| FAILED)? {
-                StreamChunk::TextDelta(delta) => {
-                    if answer.len().saturating_add(delta.len()) > MAX_ANSWER {
-                        valid = false;
-                    }
-                    if valid {
-                        answer.push_str(&delta);
-                    }
-                }
-                StreamChunk::ToolCallStart { .. } | StreamChunk::ToolCallArgsDelta { .. } => {
-                    valid = false
-                }
-                StreamChunk::Done { stop_reason } => {
-                    return if valid
-                        && !answer.trim().is_empty()
-                        && matches!(
-                            stop_reason.trim().to_ascii_lowercase().as_str(),
-                            "stop"
-                                | "stop_sequence"
-                                | "end"
-                                | "end_turn"
-                                | "eos"
-                                | "done"
-                                | "complete"
-                                | "completed"
-                                | "success"
-                        ) {
-                        Ok(answer)
-                    } else {
-                        Err(FAILED)
-                    };
-                }
-                usage @ (StreamChunk::Usage(_) | StreamChunk::ProviderCharge { .. }) => {
-                    meter.observe(usage)
-                }
-                _ => {}
-            }
-        }
-        Err(FAILED)
-    })
-    .await
-    .unwrap_or(Err(TIMEOUT))
+    match explore::collect_reviewed(provider, session, model, body, meter, None).await? {
+        explore::Reply::Answer(text) => Ok(text),
+        explore::Reply::Lookup(_) => Err(FAILED),
+    }
 }

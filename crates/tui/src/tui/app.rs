@@ -470,7 +470,7 @@ use background_pointer::BackgroundPointer;
 
 // Bind the physical leader or slash acceptance to one editor handoff.
 // Retain identities only. The draft is read after the final eligibility check.
-struct EditorField {
+pub(super) struct EditorField {
     slash: bool,
     tab: super::tabs::Identity,
     checkout: std::sync::Weak<()>,
@@ -2037,10 +2037,13 @@ impl Host {
             }
             Overlay::Aside(menu) => {
                 !menu.paint.visible
-                    && matches!(
-                        menu.phase,
-                        super::aside::Phase::Review(_) | super::aside::Phase::Answer(..)
-                    )
+                    && (menu.saved.panel.is_some()
+                        || matches!(
+                            menu.phase,
+                            super::aside::Phase::Review(_)
+                                | super::aside::Phase::Lookup(..)
+                                | super::aside::Phase::Answer(..)
+                        ))
             }
             _ if self.state.reviewing_delete() => !self.state.delete_frame_current(),
             _ => {
@@ -2229,6 +2232,8 @@ impl Host {
                 self.prepare_file_search(true);
                 self.refresh_worker_launches();
                 self.refresh_interruption_notice();
+                self.refresh_saved_aside_page();
+                self.refresh_lookup_page();
                 self.expire_compact_preview();
                 if !title_failed
                     && window_title
@@ -2590,6 +2595,9 @@ impl Host {
                             // A key can arrive before the terminal's resize event.
                             if let Overlay::Goal(menu) = &mut self.state.overlay {
                                 menu.check_screen(terminal.size()?);
+                            }
+                            if let Overlay::Aside(menu) = &mut self.state.overlay {
+                                menu.check_size(terminal.size()?);
                             }
                             if let Event::Key(key) = &event {
                                 if let Some(pointer) = &self.attachment_pointer {
@@ -3893,6 +3901,11 @@ impl Host {
         if let Overlay::Media(menu) = &mut self.state.overlay {
             menu.pointer.interrupt(&event);
         }
+        if matches!(event, Event::FocusLost | Event::FocusGained) {
+            if let Overlay::Aside(menu) = &mut self.state.overlay {
+                menu.invalidate();
+            }
+        }
         if !matches!(event, Event::Mouse(_)) {
             self.state.latest_pointer = None;
             self.state.directory_pointer = None;
@@ -4258,6 +4271,7 @@ impl Host {
         }
         match event {
             Event::Key(mut key) => 'key_input: {
+                let source_key = key;
                 if self.state.tab_button_blocks(key, windows) {
                     return true;
                 }
@@ -4593,19 +4607,30 @@ impl Host {
                         .is_some_and(|frame| frame.current(self));
                 // The completion owns literal /fork input until this
                 // Enter. A synthetic effect or pasted command has no chain.
-                let typed_fork = local
+                let physical_enter = local
                     && !selected
                     && !clipboard
                     && completion_press.is_none()
                     && key.kind == crossterm::event::KeyEventKind::Press
                     && key.code == crossterm::event::KeyCode::Enter
-                    && key.modifiers.is_empty()
-                    && self.state.composer.chars() == ['/', 'f', 'o', 'r', 'k']
+                    && key.modifiers.is_empty();
+                let may_open_side = physical_enter
+                    && source_key == key
+                    && !matches!(self.state.overlay, Overlay::Aside(_));
+                let typed_command = physical_enter
+                    && matches!(
+                        self.state.composer.chars(),
+                        ['/', 'f', 'o', 'r', 'k']
+                            | ['/', 'b', 't', 'w']
+                            | ['/', 's', 'i', 'd', 'e']
+                    )
                     && self
                         .state
                         .command_input
                         .as_deref()
                         .is_some_and(|typed| typed.current(self));
+                let typed_fork =
+                    typed_command && self.state.composer.chars() == ['/', 'f', 'o', 'r', 'k'];
                 let plain_send = direct_key
                     && key.code == crossterm::event::KeyCode::Enter
                     && key.modifiers.is_empty()
@@ -4745,6 +4770,9 @@ impl Host {
                         excerpt_host::reference_protection(&self.runtime, &self.secret_store)
                     }),
                 );
+                if may_open_side && matches!(self.state.overlay, Overlay::Aside(_)) {
+                    self.bind_aside_destination(typed_command);
+                }
                 if direct_key && matches!(self.state.overlay, Overlay::Palette(_)) {
                     self.bind_prompt_history();
                 }
@@ -4931,6 +4959,20 @@ impl Host {
                                 super::clipboard::send_reviewed,
                             ))
                             .await
+                        }
+                        Effect::AsideLookup(id) => {
+                            if !clipboard && !selected && local && source_key == key {
+                                self.aside_lookup_key(source_key, id);
+                            } else if let Overlay::Aside(menu) = &mut self.state.overlay {
+                                menu.invalidate();
+                            }
+                        }
+                        Effect::AsideSaved(id) => {
+                            if !clipboard && !selected && local && source_key == key {
+                                self.saved_aside_key(source_key, id);
+                            } else if let Overlay::Aside(menu) = &mut self.state.overlay {
+                                menu.invalidate();
+                            }
                         }
                         Effect::AsideAnswer(id) if !clipboard => {
                             self.answer_from_key(key, id, super::clipboard::send_reviewed)
@@ -5857,6 +5899,8 @@ impl Host {
             Effect::CopyDebug(ticket) => self.copy_debug(ticket, super::clipboard::send).await,
             // Only handle_terminal_event carries proof of a physical key.
             Effect::AsideAnswer(_)
+            | Effect::AsideSaved(_)
+            | Effect::AsideLookup(_)
             | Effect::ExpandStoppedShell(_)
             | Effect::ToggleVisibleSummary
             | Effect::ToggleVisibleGroup

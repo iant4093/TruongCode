@@ -327,7 +327,7 @@ import type { ReviewFirstQueued } from './lib/queueEnter';
 import { GoalDialog, GoalIndicator, useGoalStatus } from './components/GoalDialog';
 import { goalIntent, goalTarget, sameGoalTarget, type GoalSession } from './lib/goal';
 import { SideQuestionDialog } from './components/SideQuestionDialog';
-import { asideTarget, sameAsideTarget, type SideQuestion } from './lib/sideQuestion';
+import { asideTarget, sameAsideTarget, type SideDraft, type SideQuestion } from './lib/sideQuestion';
 import { WorkspaceStatsDialog } from './components/WorkspaceStatsDialog';
 import type { WorkspaceStatsTarget } from './contract';
 import { ContextMeter, UsageDialog } from './components/ContextMeter';
@@ -1617,6 +1617,10 @@ interface AppState {
   importing: SessionImport | null;
   resyncing: boolean;
   keepPromptFocus?: boolean;
+  /** One focused editor, rotated after each accepted local keystroke. */
+  refreshEdit?: { field: HTMLTextAreaElement };
+  /** An inconsistent passive reply cannot reassign an ID-keyed draft. */
+  unverifiedDraft?: Extract<QueueTarget, { kind: 'chat' }>;
   /** An active display-changing fork. One reply can adopt one exact owner. */
   forkRequest: symbol | null;
   /** T78: sessions with a targeted background Stop in flight ("Stopping…"). */
@@ -3532,6 +3536,16 @@ export function App() {
         previous.workspaceBusy !== next.workspaceBusy || previous.pendingSessionId !== next.pendingSessionId) {
       next = { ...next, composerRevision: previous.composerRevision + 1 };
     }
+    if (changedOwner && next.unverifiedDraft?.sessionId === next.board.activeSessionId &&
+        !sameQueueTarget(next.unverifiedDraft, displayedQueueTarget(next.board))) {
+      // A tab may have been re-opened while its ID is still under review.
+      next = { ...next, draft: '', historyCursor: null, historyDraft: '' };
+    }
+    if (next.refreshEdit && (!next.resyncing || promptOwnerChanged ||
+        (next.refreshEdit === previous.refreshEdit && next.composerRevision !== previous.composerRevision) ||
+        !editableDuringRefresh(next))) {
+      next = { ...next, refreshEdit: undefined };
+    }
     if (next.update.phase === 'confirming' && (!reviewingUpdates(next) || restartChanged(previous, next))) {
       next = { ...next, update: updateReducer(next.update, {
         type: 'install-cancelled', changed: reviewingUpdates(next),
@@ -4969,6 +4983,14 @@ export function App() {
     await syncWorkspace(preserveDisplay, 'refresh');
   }
 
+  function editableDuringRefresh(s: AppState) {
+    return !s.board.busy && s.unverifiedDraft?.sessionId !== s.board.activeSessionId &&
+      !s.openingChat && !s.setupFromComposer && !s.secretReview && !!displayedQueueTarget(s.board) &&
+      s.historyCursor === null && !s.pendingAttachments.length && !s.quotes.length &&
+      s.draft.length <= MAX_DRAFT_LENGTH && !s.draft.trimStart().startsWith('/') &&
+      primaryComposerAvailable(s.resyncing ? { ...s, resyncing: false } : s);
+  }
+
   async function syncWorkspace(
     preserveDisplay: boolean | 'background', source: 'refresh' | 'reload' | 'focus', safeFailure?: string,
   ): Promise<boolean> {
@@ -4981,6 +5003,7 @@ export function App() {
     flushPendingDeltas();
     if (resyncInFlightRef.current) {
       resyncQueuedRef.current = true;
+      if (ref.current.refreshEdit) update(s => ({ ...s, refreshEdit: undefined }));
       return false;
     }
     resyncInFlightRef.current = true;
@@ -4988,10 +5011,17 @@ export function App() {
     const beforeRefresh = ref.current;
     const completion = unseenCompletion.current;
     const origin = beforeRefresh.board;
-    const keepPromptFocus = document.activeElement?.matches('textarea.composer-input') === true;
+    const field = document.activeElement;
+    const keepPromptFocus = field?.matches('textarea.composer-input') === true;
+    // Only the passive foreground read can overlap ordinary local editing.
+    // Completion, explicit reloads and a queued second read keep the full lock.
+    const refreshEdit = source === 'focus' && !preserveDisplay && keepPromptFocus &&
+      field instanceof HTMLTextAreaElement && !field.readOnly && !field.disabled &&
+      field.value === beforeRefresh.draft && !sendInFlightRef.current && editableDuringRefresh(beforeRefresh)
+      ? { field } : undefined;
     let resyncOk = true;
     let applied = false;
-    update((s) => ({ ...s, resyncing: true, keepPromptFocus, turnRedo: reload ? null : s.turnRedo }));
+    update((s) => ({ ...s, resyncing: true, keepPromptFocus, refreshEdit, turnRedo: reload ? null : s.turnRedo }));
     try {
       const snapshot = reload
         ? await reloadWorkspace(effortOwner(origin).target)
@@ -5042,17 +5072,28 @@ export function App() {
         const nextBoard = stateFromSnapshot(snapshot, s.board, request ? {
           optimistic: { request, sending: pendingStop.current?.visible(s.board) === true },
         } : undefined);
+        const pending = s.unverifiedDraft?.sessionId === nextSessionId ? s.unverifiedDraft : undefined;
+        const original = pending ?? (source === 'focus' && s.draft ? displayedQueueTarget(origin) : undefined);
+        if (original?.kind === 'chat' && nextSessionId === original.sessionId &&
+            !sameQueueTarget(original, displayedQueueTarget(nextBoard))) {
+          resyncOk = false;
+          return {
+            ...s, resyncing: false, unverifiedDraft: original,
+            board: pushAlert(s.board, 'error', 'The chat changed. Return to this window to verify the draft before sending.'),
+          };
+        }
         applied = true;
         return {
           ...s,
           board: nextBoard,
+          unverifiedDraft: pending ? undefined : s.unverifiedDraft,
           // T78: drop "Stopping…" markers for sessions no longer running.
           stoppingSessionIds: reconcileStoppingSessions(
             s.stoppingSessionIds,
             runningSessionIdsOf(nextBoard),
           ),
           resyncing: false,
-          ...(switched
+          ...(switched || (pending && !sameQueueTarget(pending, displayedQueueTarget(origin)))
             ? { draft: draftForSession(nextSessionId), historyCursor: null, historyDraft: '' }
             : null),
         };
@@ -9259,7 +9300,7 @@ export function App() {
     ) {
       return;
     }
-    if (Date.now() - lastResyncAtRef.current < 1500) {
+    if (cur.unverifiedDraft?.sessionId !== cur.board.activeSessionId && Date.now() - lastResyncAtRef.current < 1500) {
       observeCompletion();
       return;
     }
@@ -11122,6 +11163,7 @@ export function App() {
   async function handleSend(source?: DirectSubmit) {
     flushPendingDeltas();
     const cur = ref.current;
+    if (cur.resyncing || cur.unverifiedDraft?.sessionId === cur.board.activeSessionId) return;
     if (source === 'queue-fallback' && needsDirectSend(cur)) return;
     if (editingQuoteComment(cur.quotes) || cur.attachmentRead || cur.selection || cur.switchingEffort) return;
     if (workerParentId(cur.board) !== null || cur.fast?.status === 'confirming' || consumeDesktopAction(cur, source !== 'queue-fallback')) return;
@@ -12991,6 +13033,9 @@ export function App() {
     if (target && ((target === active && (cur.board.busy || cur.board.cancelling)) ||
         runningSessionIdsOf(cur.board).includes(target) || cur.stoppingSessionIds.includes(target))) {
       return FORK_BUSY_MESSAGE;
+    }
+    if (cur.retainedSubmission || (active && cur.unverifiedDraft?.sessionId === active)) {
+      return 'Wait for this chat to be verified before forking.';
     }
     if (verifyDraft && active && draftForSession(active) !== draftForSessionId(loadDrafts(), active)) {
       return 'Could not verify the saved draft. Check your text before forking.';
@@ -15420,6 +15465,28 @@ export function App() {
     });
   }
 
+  // A modal blurs the live textarea without discarding its native selection.
+  // A fresh focusSignal would instead move the caret to the end of the draft.
+  function resumePrompt(phase: 'closing' | 'dismissed') {
+    const field = document.querySelector<HTMLTextAreaElement>('textarea.composer-input');
+    if (!field || ref.current.shellMode) {
+      update((s) => ({ ...s, focusSignal: s.focusSignal + 1 }));
+      return;
+    }
+    const { composerRevision, preferences: { activeTabId } } = ref.current;
+    const allowed = shellFocusGuard(field);
+    const restore = () => {
+      const cur = ref.current;
+      if (!allowed() || !field.isConnected || field.closest('[inert]') || field.disabled ||
+          field.readOnly || field.dataset.composing || cur.composerRevision !== composerRevision ||
+          cur.preferences.activeTabId !== activeTabId || cur.draft !== field.value) return;
+      field.focus({ preventScroll: true });
+    };
+    // Permission dismissal already runs after the modal has been removed.
+    if (phase === 'dismissed') restore();
+    else requestAnimationFrame(restore);
+  }
+
   /** Restore focus to a remembered element, falling back to the composer. */
   function restoreShellFocus(anchor: HTMLElement | null, ownsReturn?: () => boolean) {
     deferShellFocus(anchor, () => {
@@ -17376,6 +17443,7 @@ export function App() {
     const entry: SideQuestion = {
       target, question: slash ?? '', generation: cur.composerOwner,
       tab: cur.preferences.activeTabId, anchor: anchor ?? document.querySelector('.composer-input'),
+      editor: composeInput.target.current?.field,
     };
     const parked = draftForSession(target.chat.session_id);
     update((s) => ({
@@ -17392,6 +17460,60 @@ export function App() {
     if (!entry || ref.current.sideQuestion !== entry) return;
     update((s) => ({ ...s, sideQuestion: null }));
     restoreShellFocus(entry.anchor);
+  }
+
+  function beginSideDraft(): SideDraft | string {
+    const entry = state.sideQuestion;
+    const field = entry?.editor;
+    const changed = 'The chat or its draft changed. Return to the answer before trying again.';
+    if (!entry || !field) return changed;
+    const { workspace, session_id: id } = entry.target.chat;
+    // Check the primary editor as it would be after closing just this
+    // dialog. The rest of the window stays inert until the write succeeds.
+    const blocked = () => {
+      const cur = ref.current;
+      if (cur.sideQuestion !== entry || cur.preferences.activeTabId !== entry.tab ||
+          cur.composerOwner !== entry.generation || cur.composerEditor !== state.composerEditor ||
+          cur.composerRevision !== state.composerRevision || cur.selectionRevision !== state.selectionRevision ||
+          !sameAsideTarget(entry.target, asideTarget(cur.board)) || sideQuestionBlocked(cur) ||
+          !windowVisible() || !windowFocusedRef.current || !document.hasFocus() ||
+          composeInput.target.current?.field !== field || !field.isConnected || field.disabled || field.readOnly ||
+          field.dataset.composing || field.closest('[hidden],[aria-hidden="true"],[inert]:not(.app-window-frame)') ||
+          field.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) === false ||
+          dockCoversWorkbench(cur.workspaceDock)) return changed;
+      if (cur.draft || field.value || cur.historyDraft || draftForSession(id) ||
+          cur.pendingAttachments.length || cur.quotes.length || cur.historyCursor !== null) {
+        return 'This needs an empty composer. Your current draft, files and quotes will stay in place.';
+      }
+      const idle = { ...cur, sideQuestion: null };
+      if (cur.board.busy || runningSessionIdsOf(cur.board).includes(id) || cur.pickedCommand ||
+          pendingDraft.current || pendingStop.current || sendInFlightRef.current || mcpPromptBusyRef.current ||
+          !acceptsQueueDraft(idle) || !queueRemovalAvailable(idle) || cur.queuedFiles ||
+          allSessionPrompts(queuesRef.current, id).length ||
+          document.querySelector('.dictation-status, .composer-popup, .prompt-history, [data-queue-lifted], [role="menu"]')) {
+        return 'Finish the current turn or pending composer actions before creating a draft.';
+      }
+      if (undoOwner(idle)?.access !== 'ask' || loadAccessModes()[id] !== cur.accessModes[id]) {
+        return 'Choose Ask access in this chat before creating a draft.';
+      }
+      // An equal replacement checks the exact on-disk contents without
+      // writing. The final save also refuses to evict another chat.
+      const saved = replaceSavedDraft(id, '', '');
+      if (!saved || Object.entries(withoutPending(draftsRef.current)).some(([key, text]) => saved[key] !== text) ||
+          !canAppendSavedQueue(withoutPending(queuesRef.current))) {
+        return 'Check your saved drafts and queued messages before trying again.';
+      }
+    };
+    return blocked() ?? {
+      current: () => !blocked(),
+      insert(text) {
+        if (blocked() || !saveMatchingDraft(workspace, id, '', text)) return false;
+        update(s => ({
+          ...s, sideQuestion: null, draft: text, authoredDraft: undefined, focusSignal: s.focusSignal + 1,
+        }));
+        return true;
+      },
+    };
   }
 
   function showWorkspaceStats(anchor: HTMLElement | null) {
@@ -19169,8 +19291,9 @@ export function App() {
     if (ref.current.renameBusy || ref.current.renameTarget !== target) return;
     update((s) => ({
       ...s, renameOpen: false, renameTarget: null, renameSuggest: false,
-      renameError: null, focusSignal: s.focusSignal + 1,
+      renameError: null,
     }));
+    resumePrompt('closing');
   }
 
   // The same title/owner compare-and-swap protects the plain dialog,
@@ -19212,8 +19335,9 @@ export function App() {
           updated_at: renamed.updated_at,
         }),
         renameOpen: false, renameTarget: null, renameSuggest: false,
-        renameBusy: false, renameError: null, focusSignal: s.focusSignal + 1,
+        renameBusy: false, renameError: null, focusSignal: inline ? s.focusSignal + 1 : s.focusSignal,
       }));
+      if (!inline) resumePrompt('closing');
       void refreshProjects(true);
       void refreshHomeOverview(true);
       pushToast('success', 'Session renamed.');
@@ -19478,6 +19602,7 @@ export function App() {
     if (checkout && (document.hidden || origin.composerOwner !== ref.current.composerOwner ||
         ref.current.board.busy || !sameSetupDraft(origin, ref.current.board))) return false;
     update((s) => ({ ...s, workspaceBusy: true, workspaceError: null }));
+    const revision = ref.current.composerRevision;
     try {
       const snapshot = recall ? await restoreDraftCheckout(recall.source, recall.target)
         : checkout ? await openWorktree(path, origin.board.workspacePath, checkout.reviewId)
@@ -19532,18 +19657,18 @@ export function App() {
         return false;
       }
       const message = describeError(reason);
+      const current = ref.current;
       update((s) => ({
         ...s,
         workspaceBusy: false,
         workspaceError: message,
         board: pushAlert(s.board, 'error', `Could not open workspace: ${message}`),
-        // A switch picked from the project menu has no dialog to return focus
-        // to; put focus back in the composer. A modal switch keeps its focus,
-        // and a create-and-open from the worktree picker keeps the popover so
-        // its inline error stays visible.
-        focusSignal:
-          s.workspaceOpen || keepPopoverOnError ? s.focusSignal : s.focusSignal + 1,
       }));
+      // A modal switch or worktree popover keeps its own error and focus.
+      if (!current.workspaceOpen && !keepPopoverOnError && current.composerRevision === revision &&
+          current.composerOwner === origin.composerOwner && current.preferences.activeTabId === origin.preferences.activeTabId) {
+        resumePrompt('closing');
+      }
       return false;
     }
   }
@@ -20525,8 +20650,18 @@ export function App() {
   // new-thread bucket) and leaves history-browsing mode. History recall itself
   // updates only the visible draft, so the saved in-progress draft is never
   // overwritten until the user edits, sends, or switches sessions.
-  const handleDraftChange = useCallback((input: string, media?: MediaChange, edit?: DirectoryEdit) => {
+  const handleDraftChange = useCallback((input: string, media?: MediaChange, edit?: DirectoryEdit,
+    refresh?: AppState['refreshEdit']) => {
     const current = ref.current;
+    if (refresh && (refresh !== current.refreshEdit || refresh.field !== document.activeElement ||
+        !refresh.field.isConnected || refresh.field.closest('[inert]') || refresh.field.value !== input ||
+        streamDocumentHidden() || !current.resyncing)) return;
+    if (refresh && (input.length > MAX_DRAFT_LENGTH || input.trimStart().startsWith('/') ||
+        (!current.draft && input.startsWith('!')))) {
+      // Do not consume a shell or slash shortcut and then accept its suffix as chat text.
+      update(s => ({ ...s, refreshEdit: undefined }));
+      return;
+    }
     if (state.composerEditor !== current.composerEditor || current.openingChat || current.forkRequest || current.retainedSubmission) return;
     if (edit && (edit.before !== current.draft || state.composerOwner !== current.composerOwner ||
         state.preferences.activeTabId !== current.preferences.activeTabId ||
@@ -20545,6 +20680,7 @@ export function App() {
         ? s
         : {
           ...s, draft: next, historyCursor: null, historyDraft: '',
+          refreshEdit: refresh ? { field: refresh.field } : s.refreshEdit,
           authoredDraft: !media && !edit && !command && (!s.draft || s.authoredDraft) ? Symbol() : undefined,
           pendingAttachments: media ? (input === next ? media.next : plainAttachments(media.next)) : s.pendingAttachments,
         },
@@ -25687,8 +25823,9 @@ export function App() {
   // Streaming turns should not invalidate the memoized composer while its
   // compatibility, limits and warnings stay unchanged.
   const media = useMemo(() => checked, [checked.input, checked.blocked, checked.warning, checked.command]);
+  const unverifiedPrompt = state.unverifiedDraft?.sessionId === board.activeSessionId;
   const canSend =
-    workerParent === null &&
+    !unverifiedPrompt && workerParent === null &&
     !media.blocked && !state.selection && !state.switchingEffort &&
     !state.attachmentRead &&
     state.phase === 'ready' &&
@@ -26304,7 +26441,7 @@ export function App() {
   // and can restore its own active control when the dialog closes.
   useEffect(() => {
     if (lastPermissionIdRef.current !== null && permissionId === null && !ref.current.sessionJobs) {
-      if (!ref.current.fileViewerOpen) update((s) => ({ ...s, focusSignal: s.focusSignal + 1 }));
+      if (!ref.current.fileViewerOpen) resumePrompt('dismissed');
       else if (document.activeElement === document.body) {
         const viewer = document.querySelector('.file-viewer-layer:not([inert])');
         (viewer?.querySelector<HTMLElement>('[data-source-editor] textarea') ??
@@ -26445,6 +26582,7 @@ export function App() {
       focusReturnTicket.current += 1;
       disarmPanelClose();
       windowFocusedRef.current = false;
+      if (ref.current.refreshEdit) update(s => ({ ...s, refreshEdit: undefined }));
       taskbar?.focus(false);
       refreshMcpForm();
       if (draftRead.current) {
@@ -27878,10 +28016,11 @@ export function App() {
               cancelling={board.cancelling}
               statusText={state.forkRequest && board.busy ? 'Creating the fork…' : statusText}
               canSend={canSend}
-              locked={state.resyncing || !!state.forkRequest || !!state.retainedSubmission || !!state.openingChat}
-              lockedStatus={state.retainedSubmission ? 'Waiting for acceptance…' : state.forkRequest ? 'Creating the fork…'
+              locked={state.resyncing || unverifiedPrompt || !!state.forkRequest || !!state.retainedSubmission || !!state.openingChat}
+              refreshInput={state.refreshEdit && ((input) => handleDraftChange(input, undefined, undefined, state.refreshEdit))}
+              lockedStatus={unverifiedPrompt ? 'Return to this window to verify the chat.' : state.retainedSubmission ? 'Waiting for acceptance…' : state.forkRequest ? 'Creating the fork…'
                 : state.openingChat ? 'Opening chat…' : undefined}
-              keepFocusWhileLocked={!!state.retainedSubmission || !!state.openingChat || (state.resyncing && state.keepPromptFocus)}
+              keepFocusWhileLocked={!!state.retainedSubmission || !!state.openingChat || unverifiedPrompt || (state.resyncing && state.keepPromptFocus)}
               focusSignal={editorFocusSignal}
               mode={board.mode}
               agents={board.agents}
@@ -29259,6 +29398,7 @@ export function App() {
       {state.sideQuestion && (
         <SideQuestionDialog session={state.sideQuestion}
           current={() => ref.current.sideQuestion === state.sideQuestion}
+          beginDraft={beginSideDraft}
           onClose={dismissSideQuestion} />
       )}
       {state.workspaceStats && (

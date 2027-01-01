@@ -69,6 +69,7 @@ mod session_delete;
 mod session_delete_tests;
 pub(crate) mod skill_origins;
 pub use skill_origins::mcp_skill_header;
+pub mod side_threads;
 mod steering;
 mod timeline_projection;
 mod tool_changes;
@@ -132,6 +133,12 @@ pub enum StorageError {
         "session name unavailable in this workspace. Check the project or choose a different name"
     )]
     SessionNameUnavailable,
+    /// A saved side conversation, its active chat or the reviewed revision changed.
+    #[error("Reopen side questions in the original chat and try again.")]
+    SideThreadUnavailable,
+    /// No previously kept conversation is discarded to make space.
+    #[error("This chat already has 20 saved side conversations. Delete one to save another.")]
+    SideThreadLimit,
     /// A session move was requested with an empty/blank target workspace path.
     #[error("workspace path cannot be empty")]
     InvalidWorkspacePath,
@@ -428,6 +435,7 @@ impl SqliteRepository {
         // every open (including in-memory test databases).
         crate::session_agents::ensure_table(&connection)?;
         named_sessions::ensure_table(&connection)?;
+        side_threads::ensure_tables(&connection)?;
         crate::session_effort::ensure_table(&connection)?;
         crate::archive::ensure_table(&connection)?;
         crate::auxiliary::ensure_table(&mut connection)?;

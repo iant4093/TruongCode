@@ -218,7 +218,7 @@ impl Row {
             Handoffs => ("Manage terminal chat handoffs", "System", ""),
             Update => ("Check for a signed CLI update", "System", ""),
             Approvals => ("Review saved project approvals", "System", ""),
-            Aside => ("Ask a side question", "Session", ""),
+            Aside => ("Ask a side question or open a saved one", "Session", ""),
             Goal => ("Manage goal", "Session", ""),
             Editor => ("Edit in external editor", "Prompt", "Ctrl+X E"),
             Fast => ("Review one Fast turn · est. 2×", "Prompt", "Ctrl+X F"),

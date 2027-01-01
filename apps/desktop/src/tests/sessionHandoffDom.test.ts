@@ -159,6 +159,25 @@ it('preserves the editor and selection across the first received prompt, streami
   expect(calls('send_prompt')).toHaveLength(0);
 });
 
+it.each(['allow', 'deny'] as const)('resumes the live draft selection after permission %s', async decision => {
+  await mount(admitted());
+  await draft('Keep this selection');
+  const editor = input();
+  const direction = decision === 'allow' ? 'forward' : 'backward';
+  editor.setSelectionRange(5, 9, direction);
+  editor.scrollTop = 115;
+  const request = { id: 'pause', session_id: receiver.id, action: 'read' as const, target: 'src/file' };
+  await emit({ type: 'permission_requested', request });
+  expect(get('[role=alertdialog]')).not.toBeNull();
+  expect(document.activeElement).not.toBe(editor);
+  await emit({ type: 'permission_resolved', request_id: request.id, decision });
+  expect(document.activeElement).toBe(editor);
+  expect([editor.selectionStart, editor.selectionEnd, editor.selectionDirection, editor.scrollTop])
+    .toEqual([5, 9, direction, 115]);
+  expect(editor.value).toBe('Keep this selection');
+  expect(calls('send_prompt')).toHaveLength(0);
+});
+
 it.each(['allow', 'deny'] as const)('waits for explicit rename review under Accept all and applies remote %s', async (decision) => {
   saveAccessModes({ [sender.id]: 'acceptAll', [receiver.id]: 'acceptAll' });
   await mount(snapshot({
@@ -340,6 +359,199 @@ function holdNextSync() {
   });
   return (result: WorkspaceSnapshot) => act(async () => resolve(result));
 }
+
+async function foregroundRefresh(reject = false) {
+  const settle = holdNextSync();
+  if (reject) {
+    const invoke = host.invoke.getMockImplementation()!;
+    host.invoke.mockImplementation(async (name, ...args) => {
+      const result = await invoke(name, ...args);
+      if (name === 'bootstrap') throw Error('Could not refresh');
+      return result;
+    });
+  }
+  // Return to the window after the initial bootstrap's 1.5s cooldown.
+  const afterLaunch = Date.now() + 2_000;
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(afterLaunch);
+  try {
+    await act(async () => {
+      window.dispatchEvent(new Event('blur'));
+      window.dispatchEvent(new Event('focus'));
+    });
+  } finally {
+    clock.mockRestore();
+  }
+  expect(calls('bootstrap')).toHaveLength(2);
+  return settle;
+}
+
+async function refreshEdit(editor: HTMLTextAreaElement, value: string, inputType = 'insertText') {
+  await act(async () => {
+    const event = new InputEvent('beforeinput', { inputType, bubbles: true, cancelable: true });
+    editor.dispatchEvent(event);
+    if (event.defaultPrevented) return;
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(editor, value);
+    editor.dispatchEvent(new InputEvent('input', { inputType, bubbles: true }));
+  });
+}
+
+it.each(['success', 'failure', 'storage', 'new chat'])('retains local typing through a passive refresh (%s)', async change => {
+  const start = change === 'new chat' ? snapshot({ session: null }) : completed();
+  await mount(start);
+  await draft('New');
+  const editor = input();
+  const settle = await foregroundRefresh(change === 'failure');
+  expect(editor.readOnly).toBe(false);
+  expect(editor.hasAttribute('aria-disabled')).toBe(false);
+  expect(document.activeElement).toBe(editor);
+  const write = change === 'storage' ? vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+    throw Error('Storage unavailable');
+  }) : undefined;
+  try {
+    await refreshEdit(editor, 'New a');
+    await refreshEdit(editor, 'New ab');
+    await refreshEdit(editor, 'New a', 'deleteContentBackward');
+    expect(editor.value).toBe('New a');
+    for (const options of [{}, { altKey: true }, { ctrlKey: true }]) {
+      const key = new KeyboardEvent('keydown', { ...options, key: 'Enter', bubbles: true, cancelable: true });
+      await act(async () => { editor.dispatchEvent(key); });
+      expect(key.defaultPrevented).toBe(true);
+    }
+    await settle(start);
+  } finally {
+    write?.mockRestore();
+  }
+  expect(editor).toBe(input());
+  expect(editor.readOnly).toBe(false);
+  expect(editor.value).toBe('New a');
+  if (change === 'new chat') expect(draftAt(loadWorkspaceDrafts(), start.workspace_path)?.text).toBe('New a');
+  else if (!write) expect(loadDrafts()[draftStorageKey(receiver.id)]).toBe('New a');
+  expect(send).not.toHaveBeenCalled();
+});
+
+it('keeps a composing edit local across passive refresh and a late composition end', async () => {
+  await mount(completed());
+  await draft('Draft ');
+  const editor = input();
+  await act(async () => { editor.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+  const settle = await foregroundRefresh();
+  await refreshEdit(editor, 'Draft 猫', 'insertCompositionText');
+  await key('Enter');
+  await settle(completed());
+  await key('Enter');
+  await act(async () => { editor.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+  expect(input().value).toBe('Draft 猫');
+  expect(send).not.toHaveBeenCalled();
+});
+
+it('holds clipboard, attachments, history and unpaired input while the prompt can accept typing', async () => {
+  await mount(completed());
+  await draft('Keep');
+  const editor = input();
+  const settle = await foregroundRefresh();
+  const read = vi.fn();
+  for (const type of ['paste', 'drop']) {
+    const event = new Event(type, { bubbles: true, cancelable: true });
+    Object.defineProperty(event, type === 'paste' ? 'clipboardData' : 'dataTransfer', { value: { getData: read } });
+    await act(async () => { editor.dispatchEvent(event); });
+    expect(event.defaultPrevented).toBe(true);
+  }
+  expect(read).not.toHaveBeenCalled();
+  for (const type of ['insertFromPaste', 'insertFromDrop', 'historyUndo', 'historyRedo']) {
+    const event = new InputEvent('beforeinput', { inputType: type, bubbles: true, cancelable: true });
+    await act(async () => { editor.dispatchEvent(event); });
+    expect(event.defaultPrevented).toBe(true);
+  }
+  await act(async () => { setFieldValue(editor, 'Unpaired script text', 20); });
+  expect(editor.value).toBe('Keep');
+  await settle(completed());
+  expect(editor.value).toBe('Keep');
+  expect(calls('read_workspace_file')).toHaveLength(0);
+  expect(send).not.toHaveBeenCalled();
+});
+
+it.each(['!', '/'])('does not run a shortcut or adopt its arguments as plain text for %s', async character => {
+  await mount(completed());
+  await draft('');
+  const editor = input();
+  const settle = await foregroundRefresh();
+  await refreshEdit(editor, character);
+  expect(editor.readOnly).toBe(true);
+  await refreshEdit(editor, 'arguments');
+  await key('Enter');
+  await settle(completed());
+  expect(get('.shell-composer, .palette-search-input')).toBeNull();
+  expect(editor.value).toBe('');
+  expect(send).not.toHaveBeenCalled();
+});
+
+it.each(['change chat', 'change project'])('parks pending edits with the old owner on %s', async change => {
+  await mount(completed());
+  await draft('Before');
+  const editor = input();
+  const settle = await foregroundRefresh();
+  await refreshEdit(editor, 'Before edited');
+  const next = change === 'change chat' ? snapshot({ session: sender, sessions: [receiver, sender] }) :
+    snapshot({ session: null, workspace_path: '/work/other', sessions: [] });
+  await settle(next);
+  expect(input()).not.toBe(editor);
+  expect(input().value).toBe('');
+  expect(loadDrafts()[draftStorageKey(receiver.id)]).toBe('Before edited');
+  await refreshEdit(editor, 'Stale');
+  expect(input().value).toBe('');
+  expect(send).not.toHaveBeenCalled();
+});
+
+it.each(['blur', 'permission', 'completion'])('retires pending typing on %s', async change => {
+  await mount(completed());
+  await draft('Before');
+  const editor = input();
+  const settle = await foregroundRefresh();
+  await refreshEdit(editor, 'Before edited');
+  expect(editor.value).toBe('Before edited');
+  if (change === 'blur') await act(async () => { window.dispatchEvent(new Event('blur')); });
+  if (change === 'permission') await emit({
+    type: 'permission_requested', request: { id: 'late', action: 'read', session_id: receiver.id, target: 'file' },
+  });
+  if (change === 'completion') await emit(finish);
+  expect(editor.readOnly).toBe(true);
+  await refreshEdit(editor, 'Stale');
+  expect(editor.value).toBe('Before edited');
+  await settle(completed());
+  expect(input().value).toBe('Before edited');
+  expect(send).not.toHaveBeenCalled();
+});
+
+it('holds a conflicting creation stamp through failure and unlocks only for the verified chat', async () => {
+  await mount(completed());
+  await draft('Local');
+  const editor = input();
+  const settle = await foregroundRefresh();
+  await refreshEdit(editor, 'Local text');
+  const replacement = { ...receiver, title: 'Replacement', created_at: receiver.created_at + 1 };
+  await settle(snapshot({ session: replacement, sessions: [replacement] }));
+  expect(editor.value).toBe('Local text');
+  expect(editor.readOnly).toBe(true);
+  expect(get('.workbench-scroll').textContent).toContain('Reviewed');
+  await key('Enter');
+  expect(send).not.toHaveBeenCalled();
+  const invoke = host.invoke.getMockImplementation()!;
+  host.invoke.mockImplementation(async (name, ...args) => {
+    if (name === 'bootstrap') throw Error('Offline');
+    return invoke(name, ...args);
+  });
+  await act(async () => { window.dispatchEvent(new Event('focus')); });
+  expect(calls('bootstrap')).toHaveLength(3);
+  expect(editor.readOnly).toBe(true);
+  await key('Enter');
+  expect(send).not.toHaveBeenCalled();
+  host.invoke.mockImplementation(invoke);
+  await act(async () => { window.dispatchEvent(new Event('focus')); });
+  expect(calls('bootstrap')).toHaveLength(4);
+  expect(editor.value).toBe('Local text');
+  expect(editor.readOnly).toBe(false);
+  expect(send).not.toHaveBeenCalled();
+});
 
 it('holds the focused prompt read-only through a slow finish refresh without admitting input or shortcuts', async () => {
   await mount(snapshot({ session: receiver, sessions: [sender, receiver] }));

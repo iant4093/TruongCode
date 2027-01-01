@@ -329,6 +329,10 @@ pub enum Effect {
     Aside(Uuid),
     /// A key-bound copy or fresh edit of a visible side answer.
     AsideAnswer(Uuid),
+    /// A physical control in the private /btw dialog. Never a paid send.
+    AsideSaved(Uuid),
+    /// One physical opt-in, lookup approval, or separately priced side request.
+    AsideLookup(Uuid),
     /// One host action bound to a visible local goal panel.
     Goal(Uuid),
     /// Browse already visible attachments or confirm removal of a staged file.

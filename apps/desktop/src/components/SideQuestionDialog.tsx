@@ -1,38 +1,63 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState, type MouseEvent } from 'react';
 import { Check, Copy, X } from 'lucide-react';
-import { askAside, cancelAside, prepareAside, type AsidePreview, type AsideThread } from '../contract';
+import { askAside, cancelAside, prepareAside, type AsideKey, type AsidePreview, type AsideThread } from '../contract';
 import { copyToClipboard } from '../lib/clipboard';
 import { useDialogKeyboard } from '../lib/dialogKeyboard';
 import {
-  asideFailure, questionError, reviewRates, safeAsideAnswer, validAsidePreview, type SideExchange, type SideQuestion,
+  asideFailure, questionError, reviewRates, safeAsideAnswer, validAsidePreview, type SideDraft, type SideExchange, type SideQuestion,
 } from '../lib/sideQuestion';
 import { getContextMenuRequest } from './ContextMenu';
+import { SideHandoff, type DraftView } from './SideHandoff';
+import { SideLookup, type LookupView } from './SideLookup';
+import { SavedSideQuestions, type SavedView } from './SavedSideQuestions';
 
 type Phase =
   | { kind: 'edit' | 'preparing' | 'asking' }
   | { kind: 'review'; preview: AsidePreview }
-  | { kind: 'answer'; text: string; canFollow: boolean }
+  | { kind: 'answer'; text: string; canFollow: boolean; saved?: boolean }
   | { kind: 'failed'; message: string };
 
 interface Props {
   session: SideQuestion;
   current: () => boolean;
   onClose: () => void;
+  beginDraft?: () => SideDraft | string;
 }
 
 function release(request: string) {
   void cancelAside(request).catch(() => undefined);
 }
 
+// A quick reply can replace a primary action with another decision, or
+// move the backdrop underneath the pointer. Preserve double-click selection
+// in the text while requiring a fresh press for the next action.
+function blockRepeatedAction(event: MouseEvent<HTMLDivElement>) {
+  if (event.detail > 1 && event.target instanceof Element &&
+      (event.target === event.currentTarget || event.target.closest('button, header, footer'))) {
+    event.preventDefault();
+    event.stopPropagation();
+  }
+}
+
 /** Keep the question, review and reply in this modal only. The two actions
  * are deliberately separate. No form submission or mount can approve a send. */
-export function SideQuestionDialog({ session, current, onClose }: Props) {
+export function SideQuestionDialog(props: Props) {
+  const { generation, target, tab } = props.session;
+  return <QuestionSession key={JSON.stringify([generation, tab, target])} {...props} />;
+}
+
+function QuestionSession({ session, current, onClose, beginDraft }: Props) {
   const { target } = session;
   const [question, setQuestion] = useState(session.question);
   const [include, setInclude] = useState(false);
+  const [allowLookups, setAllowLookups] = useState(false);
+  const [lookup, setLookup] = useState<LookupView | null>(null);
   const [history, setHistory] = useState<SideExchange[]>([]);
   const [expanded, setExpanded] = useState(false);
   const [phase, setPhase] = useState<Phase>({ kind: 'edit' });
+  const [local, setLocal] = useState<SavedView | DraftView | null>(null);
+  const savedKey = useRef<AsideKey | null>(null);
+  const back = useRef<(() => void) | null>(null);
   const [ready, setReady] = useState(false);
   const [copy, setCopy] = useState<'idle' | 'ok' | 'failed'>('idle');
   const dialog = useRef<HTMLDivElement>(null);
@@ -56,6 +81,7 @@ export function SideQuestionDialog({ session, current, onClose }: Props) {
 
   function forget() {
     const previous = source.current;
+    savedKey.current = null;
     source.current = null;
     if (previous) release(previous.request_id);
   }
@@ -67,7 +93,20 @@ export function SideQuestionDialog({ session, current, onClose }: Props) {
     onClose();
   }
 
-  useDialogKeyboard(dialog, { blocked: () => composing.current || !!getContextMenuRequest(), onCancel: dismiss });
+  function cancel() {
+    if (lookup) cancelLookup();
+    else if (back.current) back.current();
+    else dismiss();
+  }
+
+  function cancelLookup(message?: string) {
+    if (!owns() || !lookup || active.current !== lookup.request) return;
+    revoke();
+    setLookup(null);
+    setPhase(message ? { kind: 'failed', message } : { kind: 'edit' });
+  }
+
+  useDialogKeyboard(dialog, { blocked: () => composing.current || !!getContextMenuRequest(), onCancel: cancel });
   useLayoutEffect(() => {
     mounted.current = true;
     return () => {
@@ -98,11 +137,12 @@ export function SideQuestionDialog({ session, current, onClose }: Props) {
     const observer = new ResizeObserver(measure);
     observer.observe(node);
     return () => observer.disconnect();
-  }, [phase]);
+  }, [phase, local]);
 
   function editQuestion(independent: boolean) {
     if (!owns() || pending || composing.current) return;
     revoke();
+    setAllowLookups(false);
     if (independent) {
       forget();
       setHistory([]);
@@ -116,15 +156,17 @@ export function SideQuestionDialog({ session, current, onClose }: Props) {
     if (!owns() || phase.kind !== 'answer' || !phase.canFollow || !source.current) return;
     setHistory([...history, { question, answer: phase.text }].slice(-6));
     setQuestion('');
+    setAllowLookups(false);
     setInclude(false);
     setExpanded(false);
     setPhase({ kind: 'edit' });
   }
 
   async function review() {
-    if (!owns() || active.current || !question.trim() || error || composing.current) return;
+    if (!owns() || active.current || !question.trim() || error || composing.current || getContextMenuRequest()) return;
     setCopy('idle');
     setReady(false);
+    setAllowLookups(false);
     if (typeof globalThis.crypto?.randomUUID !== 'function') {
       setPhase({ kind: 'failed', message: 'A secure review could not be created.' });
       return;
@@ -144,6 +186,10 @@ export function SideQuestionDialog({ session, current, onClose }: Props) {
     const request = crypto.randomUUID();
     active.current = request;
     setPhase({ kind: 'preparing' });
+    if (phase.kind === 'edit' && allowLookups) {
+      setLookup({ request, thread, question, include: excerpts, history: previous });
+      return;
+    }
     try {
       const preview = await prepareAside(request, target, question, excerpts, thread);
       if (!owns() || request !== active.current) {
@@ -190,15 +236,93 @@ export function SideQuestionDialog({ session, current, onClose }: Props) {
   const canFollow = phase.kind === 'answer' && phase.canFollow;
   const hasHistory = history.length > 0;
   const preview = phase.kind === 'review' ? phase.preview : null;
+  const clean = phase.kind === 'answer' && phase.saved;
+  function showLocal(draft = false) {
+    if (!owns() || active.current || local || composing.current || getContextMenuRequest()) return;
+    if (!draft && phase.kind === 'edit' && !source.current && !history.length) {
+      setLocal({ kind: 'saved', discardDraft: !!question || include || allowLookups });
+    } else if (phase.kind === 'answer' && source.current && phase.canFollow) {
+      const review = { source: source.current, previous: savedKey.current,
+        pairs: [...history, { question, answer: phase.text }].slice(-6), trimmed: history.length === 6 };
+      if (draft && beginDraft) setLocal({ ...review, kind: 'handoff', draft: beginDraft(), saved: !!phase.saved });
+      else if (!draft && !phase.saved) setLocal({ ...review, kind: 'save-review' });
+    }
+  }
+
+  if (lookup) {
+    const currentLookup = () => owns() && active.current === lookup.request &&
+      (lookup.thread.kind === 'new' || lookup.thread === source.current);
+    return (
+      <div className="modal-backdrop" onMouseDownCapture={blockRepeatedAction} onClickCapture={blockRepeatedAction}>
+        <div role="dialog" aria-modal="true" aria-labelledby="aside-title" ref={dialog}
+          className="panel confirm-dialog side-question" data-aside="lookup">
+          <SideLookup view={lookup} target={target} current={currentLookup} onClose={dismiss}
+            onBack={cancelLookup} onAnswer={(text, review_id) => {
+              if (!currentLookup()) return;
+              active.current = null;
+              source.current = { kind: 'follow', request_id: lookup.request, review_id };
+              setExpanded(false);
+              setLookup(null);
+              setPhase({ kind: 'answer', text, canFollow: true });
+            }} />
+        </div>
+      </div>
+    );
+  }
+  if (local) {
+    const currentView = () => owns() && !active.current && (local.kind === 'saved'
+      ? !source.current : source.current === local.source && savedKey.current === local.previous);
+    return (
+      <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) cancel(); }}>
+        <div role="dialog" aria-modal="true" aria-labelledby="aside-title" ref={dialog}
+          className="panel confirm-dialog side-question" data-aside={local.kind}>
+          {local.kind === 'handoff' ?
+            <SideHandoff view={local} target={target} current={currentView} back={back}
+              onClose={dismiss} onBack={() => setLocal(null)} /> :
+          <SavedSideQuestions view={local} target={target} current={currentView} back={back}
+            onClose={dismiss} onBack={() => setLocal(null)}
+            onSave={key => {
+              if (!currentView() || phase.kind !== 'answer') return;
+              savedKey.current = key;
+              setPhase({ ...phase, saved: true });
+              setLocal(null);
+            }}
+            onOpen={(reply, receipt) => {
+              if (!currentView()) { release(receipt.request_id); return; }
+              const last = reply.exchanges[reply.exchanges.length - 1];
+              source.current = receipt;
+              savedKey.current = reply.key;
+              setHistory(reply.exchanges.slice(0, -1));
+              setQuestion(last.question);
+              setInclude(false);
+              setAllowLookups(false);
+              setExpanded(true);
+              setCopy('idle');
+              setPhase({ kind: 'answer', text: last.answer, canFollow: true, saved: true });
+              setLocal(null);
+            }} />}
+        </div>
+      </div>
+    );
+  }
   return (
-    <div className="modal-backdrop" onMouseDown={(event) => {
-      if (event.target === event.currentTarget && !pending) dismiss();
-    }}>
+    <div className="modal-backdrop" onMouseDownCapture={blockRepeatedAction} onClickCapture={blockRepeatedAction}
+      onMouseDown={event => { if (event.target === event.currentTarget && !pending) dismiss(); }}>
       <div role="dialog" aria-modal="true" aria-labelledby="aside-title"
         ref={dialog} className="panel confirm-dialog side-question" data-aside={phase.kind}>
         <header>
           <h3 id="aside-title">{preview ? 'Review side question' :
             hasHistory && !answer ? 'Follow up' : 'Side question'}</h3>
+          {phase.kind === 'edit' && !hasHistory &&
+            <button type="button" className="button" onClick={() => showLocal()}>Saved</button>}
+          {canFollow && !clean && <button type="button" className="button" onClick={() => showLocal()}>
+            {savedKey.current ? 'Review update' : 'Review save'}
+          </button>}
+          {answer && <button type="button" className="button" onClick={() => {
+            if (!owns()) return;
+            editQuestion(true);
+            setQuestion('');
+          }}>New question</button>}
           <button type="button" className="icon-button" onClick={dismiss} aria-label="Close side question">
             <X size={16} aria-hidden="true" />
           </button>
@@ -221,8 +345,15 @@ export function SideQuestionDialog({ session, current, onClose }: Props) {
                 <input type="checkbox" checked={include} onChange={(event) => setInclude(event.target.checked)} />
                 Include recent chat excerpts
               </label>
-              <p id="aside-privacy">You’ll review the exact text before sending. This conversation stays out of
-                chat history. No tools or attachments are used.</p>
+              <label className="aside-context">
+                <input type="checkbox" data-aside-lookups checked={allowLookups} aria-describedby="aside-privacy"
+                  onChange={event => setAllowLookups(event.target.checked)} />
+                Let the model suggest read-only lookups
+              </label>
+              <p id="aside-privacy">{allowLookups ? 'For this question only, review up to three workspace or web lookups. ' +
+                'You approve each read and each model request separately. Each model request may incur a charge.' :
+                'You’ll review the exact text before sending. No tools or attachments are used.'} This conversation stays
+                out of chat history. Closing discards unsaved exchanges.</p>
               {hasHistory && <p>Follow-ups use recent questions and answers from this window.
                 You can continue for 15 minutes after each answer.</p>}
             </>
@@ -244,6 +375,10 @@ export function SideQuestionDialog({ session, current, onClose }: Props) {
           {phase.kind === 'failed' && <p role="alert" className="aside-error">{phase.message}</p>}
           {answer && (
             <>
+              {canFollow && beginDraft && <button type="button" className="button" onClick={() => showLocal(true)}>
+                Review chat draft
+              </button>}
+              {clean && <p role="status">Saved on this device with this chat.</p>}
               <p className="aside-prompt">{question}</p>
               <pre aria-label="Side answer">{answer}</pre>
               {copy === 'failed' && <p role="alert" className="aside-error">Couldn’t copy. Select the answer to copy it manually.</p>}

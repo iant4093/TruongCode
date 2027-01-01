@@ -37844,6 +37844,32 @@ button.turn-document:focus-visible { outline: 2px solid var(--text-secondary); }
   padding: 8px;
 }
 
+.side-question > header { flex-wrap: wrap; }
+.side-question > header h3 { overflow-wrap: anywhere; }
+.side-question > header .button { padding-inline: 8px; }
+.side-question .aside-save-pairs,
+.side-question .aside-saved-list { margin: 12px 0 0; padding: 0; list-style: none; }
+.side-question .aside-save-pairs li { padding: 12px 0 0; margin-top: 12px; border-top: 1px solid var(--border-subtle); }
+.side-question .aside-saved-list li { display: flex; align-items: center; gap: 6px; }
+.side-question .aside-saved-list li + li { margin-top: 6px; }
+.side-question .aside-saved-list .icon-button { flex: none; }
+.side-question .aside-saved-open {
+  display: grid;
+  justify-content: stretch;
+  flex: 1;
+  min-width: 0;
+  gap: 3px;
+  text-align: left;
+}
+.side-question .aside-saved-open span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.side-question .aside-saved-open small { color: var(--text-secondary); font-size: 11px; white-space: normal; }
+@media (max-width: 440px) {
+  .side-question > header,
+  .side-question > footer { gap: 5px; padding-inline: 10px; }
+  .side-question[data-aside="answer"] > header:has(.button + .button) h3 { flex-basis: 100%; }
+  .side-question > header .icon-button { margin-left: auto; }
+  .side-question > footer .button { padding: 5px 8px; }
+}
 .side-question .aside-prompt { white-space: pre-wrap; }
 .side-question .aside-transcript { margin-top: 12px; }
 .side-question .aside-transcript ol { padding: 0; margin: 0; list-style: none; }
@@ -37859,6 +37885,14 @@ button.turn-document:focus-visible { outline: 2px solid var(--text-secondary); }
   border-radius: 8px;
   border: 1px solid var(--border-subtle);
   background: var(--surface-card);
+}
+
+.side-question .aside-context + .aside-context { margin-block-start: 6px; }
+.side-question[data-aside="lookup"] .aside-body p { white-space: pre-wrap; }
+.side-question:is([data-aside="handoff"], [data-aside="lookup"]) .aside-body pre {
+  font-family: var(--font-mono);
+  font-variant-ligatures: none;
+  white-space: break-spaces;
 }
 
 @media (max-height: 470px) {

@@ -1,5 +1,10 @@
 //! A side answer replaces the review in the same private surface. Only
 //! contiguous, fully painted pages of the exact request enable sending.
+#[path = "aside_lookup.rs"]
+mod lookup;
+#[path = "aside_saved.rs"]
+mod saved;
+
 use super::{centered_rect, modal_block, render_text_block, Frame, Line, Paragraph, Style, Theme};
 use crate::tui::{
     aside::{escaped_source, AnswerView, Menu, Paint, Phase},
@@ -22,7 +27,7 @@ fn literal_layout(view: AnswerView, answer: &str) -> bool {
     }
 }
 
-pub(super) fn draw(frame: &mut Frame, menu: &Menu) -> Paint {
+pub(super) fn draw(frame: &mut Frame, menu: &Menu, blurred: bool) -> Paint {
     let area = frame.area();
     let width = area.width.saturating_sub(2).min(94);
     let height = area.height.saturating_sub(2);
@@ -39,14 +44,31 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu) -> Paint {
     }
     let columns = usize::from(width - 4);
     let rows = usize::from(height - 4);
+    if blurred
+        && (menu.saved.panel.is_some()
+            || menu
+                .receipt()
+                .is_some_and(|review| review.exploration.is_some()))
+    {
+        frame.render_widget(
+            Paragraph::new("Focus this terminal to review /btw").style(accent),
+            area,
+        );
+        return Paint::default();
+    }
+    if let Some(panel) = menu.saved.panel.as_deref() {
+        return saved::draw(frame, menu, panel, width, height, &theme);
+    }
     let mut cursor = None;
     let mut lines = Vec::new();
     let title = match &menu.phase {
         Phase::Edit => {
-            let hint = if menu.history.is_empty() {
-                "Ask about this chat without adding a turn. Review the exact text and cost before sending."
+            let hint = if menu.saved.origin.is_some() {
+                "Continuing a saved copy. Enter reviews the request. Only another explicit save replaces the copy. Ctrl+N starts fresh."
+            } else if menu.history.is_empty() {
+                "Ask about this chat without adding a turn. Review the exact text and cost before sending. Closing discards unsaved answers."
             } else {
-                "Recent side answers will be quoted for review. Ctrl+N removes them. Closing forgets this conversation."
+                "Recent side answers will be quoted for review. Ctrl+N removes them. Closing discards unsaved exchanges."
             };
             lines.extend(render_text_block(hint, columns, theme.muted_style(), &[]));
             lines.push(Line::default());
@@ -91,7 +113,14 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu) -> Paint {
                     .to_owned()
             };
             lines.extend(render_text_block(&rates, columns, theme.muted_style(), &[]));
-            lines.extend(render_text_block("No tools or attachments. TruongCode saves usage only. The question and answer stay out of chat history.",columns,text,&[]));
+            if let Some(error) = menu.error {
+                lines.extend(render_text_block(error, columns, warning, &[]));
+            }
+            if let Some(active) = &review.exploration {
+                lookup::policy(&mut lines, active, columns, &theme);
+            } else {
+                lines.extend(render_text_block("No tools or attachments. By default TruongCode saves usage only. The question and answer stay out of chat history.",columns,text,&[]));
+            }
             if menu.turn.is_some() {
                 lines.extend(render_text_block("Separate request. Context stops at the main prompt and excludes its streaming reply.", columns,text,&[]));
             }
@@ -114,12 +143,26 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu) -> Paint {
                     &[],
                 ));
             }
-            lines.extend(render_text_block(&review.body, columns, text, &[]));
+            if review.exploration.is_some() {
+                lookup::literal(&mut lines, &review.body, columns, text);
+            } else {
+                lines.extend(render_text_block(&review.body, columns, text, &[]));
+            }
             "Review side question"
         }
-        Phase::Waiting(_, _) => {
+        Phase::Lookup(_, plan) => lookup::review(&mut lines, &plan.request, columns, &theme),
+        Phase::Looking(..) => {
             lines.extend(render_text_block(
-                if menu.turn.is_some() {
+                "Waiting for the approved source. A separate review is required to send the result.",
+                columns, text, &[],
+            ));
+            "Reading source · /btw"
+        }
+        Phase::Waiting(review, _) => {
+            lines.extend(render_text_block(
+                if review.exploration.as_ref().is_some_and(|active| !active.choices().is_empty()) {
+                    "Waiting for an answer or a proposed lookup. Cancelling does not reverse charges already incurred."
+                } else if menu.turn.is_some() {
                     "Waiting for a text answer. Esc cancels only this request. Charges already incurred still apply."
                 } else {
                     "Waiting for a text answer. Cancelling does not reverse charges already incurred."
@@ -158,11 +201,17 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu) -> Paint {
         }
     };
 
-    let mut paint = if menu.paint.width == width && menu.paint.height == height {
+    let mut paint = if menu.paint.screen == Some(area.as_size())
+        && menu.paint.saved.is_none()
+        && menu.paint.width == width
+        && menu.paint.height == height
+    {
         menu.paint
     } else {
         Paint::default()
     };
+    paint.screen = Some(area.as_size());
+    paint.empty_edit = menu.can_browse();
     paint.width = width;
     paint.height = height;
     paint.max = lines.len().saturating_sub(rows);
@@ -192,15 +241,19 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu) -> Paint {
             menu.error
                 .unwrap_or("Shift+Enter New line · Ctrl+U Clear")
                 .to_owned(),
-            if menu.history.is_empty() {
+            if menu.can_browse() {
+                "Enter Review · Ctrl+S Saved · Esc Close"
+            } else if menu.history.is_empty() && menu.saved.origin.is_none() {
                 "Enter Review · Esc Close"
             } else {
                 "Enter Review · Ctrl+N New · Esc Close"
             },
         ),
-        Phase::Review(_) => {
+        Phase::Review(_) | Phase::Lookup(..) => {
             let status = if !paint.visible {
                 "Resize to review"
+            } else if paint.complete && matches!(menu.phase, Phase::Lookup(..)) {
+                "Ctrl+L Run once"
             } else if paint.complete {
                 "Ctrl+Y Send once"
             } else if paint.offset > paint.reviewed {
@@ -208,14 +261,10 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu) -> Paint {
             } else {
                 "PgDn to review"
             };
-            let hint = if menu.include {
-                "Tab Omit chat · Esc Cancel"
-            } else {
-                "Tab Include chat · Esc Cancel"
-            };
-            (format!("{status}   {scroll}"), hint)
+            (format!("{status}   {scroll}"), lookup::controls(menu))
         }
         Phase::Waiting(_, _) => ("".to_owned(), "Esc Cancel request"),
+        Phase::Looking(..) => ("".to_owned(), "Esc Cancel lookup"),
         Phase::Answer(_, _, AnswerView::Markdown) => (
             if scroll.is_empty() {
                 "Review the source before copying".to_owned()
@@ -247,11 +296,32 @@ pub(super) fn draw(frame: &mut Frame, menu: &Menu) -> Paint {
         Phase::Failed(_) => (scroll, "Esc Close"),
     };
     let rect = centered_rect(area, width, height);
-    let block = modal_block(title.to_owned(), theme.accent, &theme);
+    let title = if matches!(menu.phase, Phase::Answer(..)) {
+        let draft = if menu.destination.is_some() && paint.complete {
+            " · H Draft"
+        } else {
+            ""
+        };
+        let full = format!("{title} · Ctrl+S Save{draft}");
+        if super::Span::raw(&full).width() <= columns {
+            full
+        } else {
+            format!("Escaped tabs and \\ · Ctrl+S Save{draft}")
+        }
+    } else {
+        title.to_owned()
+    };
+    let block = modal_block(title, theme.accent, &theme);
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     let mut visible = visible;
     visible.resize_with(rows, Line::default);
+    let detail = if matches!(menu.phase, Phase::Answer(..)) {
+        menu.error
+            .map_or(detail, |note| super::truncate_display(note, columns))
+    } else {
+        detail
+    };
     visible.push(Line::styled(detail, accent));
     visible.push(Line::styled(controls, theme.muted_style()));
     frame.render_widget(Paragraph::new(visible), inner);

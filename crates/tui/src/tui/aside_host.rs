@@ -1,5 +1,13 @@
-//! A one-shot, text-only request to the displayed chat's actual provider.
-//! No runner turn, tools, file expansion, title generation or transcript writes.
+//! One approved request at a time to the displayed chat's actual provider.
+//! Optional source proposals have no execution authority. No runner turn,
+//! file expansion, title generation or transcript writes.
+#[path = "aside_host/handoff.rs"]
+mod handoff;
+#[path = "aside_host/lookup.rs"]
+mod lookup;
+#[path = "aside_host/saved.rs"]
+mod saved;
+
 use std::sync::Arc;
 
 use opencode_core::agent::{AuxiliaryKind, AuxiliaryMeter};
@@ -8,7 +16,10 @@ use zeroize::Zeroizing;
 
 use super::{aside_guard::PRIVATE, Background, Host, Overlay};
 use crate::{
-    runtime::aside,
+    runtime::aside::{
+        self,
+        explore::{self, Exploration},
+    },
     tui::{
         aside::{escaped_source, AnswerView, Menu, Phase, Review, Route, Running, STALE},
         export,
@@ -23,7 +34,12 @@ type Result<T> = std::result::Result<T, &'static str>;
 
 pub(super) struct Reply {
     id: Uuid,
-    result: Result<Zeroizing<String>>,
+    result: Result<Response>,
+}
+
+enum Response {
+    Provider(explore::Reply),
+    Source(aside::lookup::LookupResult),
 }
 
 // Removing markup can join fragments of a protected value. Check the
@@ -59,7 +75,7 @@ impl Host {
         {
             return false;
         }
-        let finishing = matches!(menu.phase, Phase::Waiting(..) | Phase::Answer(..))
+        let finishing = menu.owns_paid_question()
             && self.state.turn_finished_seen
             && self.state.last_stop == Some(super::TurnStopReason::Completed);
         if menu.settled {
@@ -78,9 +94,9 @@ impl Host {
             && Arc::ptr_eq(&config.permission_requester, &base.permission_requester)
     }
 
-    fn aside_review(&self) -> Result<(Review, aside::Guard)> {
+    fn aside_context(&self) -> Result<(opencode_storage::repository::SessionRecord, aside::Guard)> {
         let menu = self.state.displayed_aside().ok_or(STALE)?;
-        let mut row = self.prompt_owner(menu.session).ok_or(STALE)?;
+        let row = self.prompt_owner(menu.session).ok_or(STALE)?;
         let config = self.runner.config();
         let runtime = &self.runtime;
         let model = &config.model;
@@ -114,14 +130,37 @@ impl Host {
         if target.len() > 256 || !guard.safe(&target) || target.chars().any(char::is_control) {
             return Err(PRIVATE);
         }
-        let transcript = if menu.include {
+        self.check_saved_origin(menu, &row, &guard)?;
+        Ok((row, guard))
+    }
+
+    fn aside_review(&self) -> Result<(Review, aside::Guard)> {
+        let menu = self.state.displayed_aside().ok_or(STALE)?;
+        self.aside_review_for(
+            menu.receipt()
+                .and_then(|receipt| receipt.exploration.as_ref()),
+            menu.include,
+        )
+    }
+
+    fn aside_review_for(
+        &self,
+        exploration: Option<&Exploration>,
+        include: bool,
+    ) -> Result<(Review, aside::Guard)> {
+        let (mut row, guard) = self.aside_context()?;
+        let menu = self.state.displayed_aside().ok_or(STALE)?;
+        let config = self.runner.config();
+        let runtime = &self.runtime;
+        let model = &config.model;
+        let transcript = if include {
             let visible = &self.state.transcript;
             let end = menu.turn.map_or(visible.len(), |turn| turn.entries);
             visible.get(..end).ok_or(STALE)?
         } else {
             &[]
         };
-        let visible = menu.include.then(|| export::VisibleText::new(&self.state));
+        let visible = include.then(|| export::VisibleText::new(&self.state));
         let excerpts = transcript
             .iter()
             .enumerate()
@@ -129,7 +168,13 @@ impl Host {
             .take(128)
             .take_while(|(_, row)| !matches!(row, TranscriptEntry::Compaction { .. }))
             .filter_map(|(index, _)| visible.as_ref()?.part(index));
-        let request = guard.review_thread(model, &menu.question, &menu.history, excerpts)?;
+        let request = guard.review_with_lookups(
+            &self.runner,
+            &menu.question,
+            &menu.history,
+            excerpts,
+            exploration,
+        )?;
         if menu.turn.is_some() {
             // Auto-titling and recency can advance during a running turn.
             // Neither is sent. Keep every ownership field for comparison.
@@ -148,6 +193,7 @@ impl Host {
                     model,
                 ),
                 body: request.body,
+                exploration: exploration.cloned(),
                 entries: request.excerpts,
                 exchanges: request.exchanges,
                 limit: request.output_limit,
@@ -160,7 +206,14 @@ impl Host {
         let Overlay::Aside(menu) = &mut self.state.overlay else {
             return;
         };
-        if menu.pending != Some(id) {
+        if menu.pending != Some(id)
+            || menu.saved.pending()
+            || menu.lookup_pending()
+            || menu.saved.panel.is_some()
+            || menu
+                .receipt()
+                .is_some_and(|review| review.exploration.is_some())
+        {
             return;
         }
         menu.pending = None;
@@ -171,7 +224,12 @@ impl Host {
             }
             _ => return,
         };
+        self.review_or_send_aside(id, approved);
+    }
+
+    fn review_or_send_aside(&mut self, id: Uuid, approved: Option<Arc<Review>>) {
         let fresh = self.aside_review();
+        let consuming_command = approved.is_some() && self.aside_command_current();
         let Overlay::Aside(menu) = &mut self.state.overlay else {
             return;
         };
@@ -192,6 +250,7 @@ impl Host {
         }
         if menu.slash.take().is_some() {
             self.state.composer.clear();
+            menu.destination = None;
         }
         let config = self.runner.config();
         let store = Arc::clone(&config.store);
@@ -209,14 +268,16 @@ impl Host {
                     &events,
                 );
                 if active.workspace.is_current() {
-                    aside::collect(
+                    explore::collect_reviewed(
                         active.route.0.as_ref(),
                         active.row.id,
                         &active.model,
                         &active.body,
                         &mut meter,
+                        active.exploration.as_ref(),
                     )
                     .await
+                    .map(Response::Provider)
                 } else {
                     Err(STALE)
                 }
@@ -231,6 +292,9 @@ impl Host {
                 guard,
             }),
         ));
+        if consuming_command {
+            self.bind_aside_destination(false);
+        }
     }
 
     /// The original snapshot is required even after the foreground turn
@@ -312,30 +376,26 @@ impl Host {
 
     pub(super) fn finish_aside(&mut self, reply: Reply) {
         let Some(menu) = self.state.displayed_aside() else {
-            if matches!(&self.state.overlay,Overlay::Aside(menu) if matches!(&menu.phase,Phase::Waiting(_,running) if running.id==reply.id))
+            if matches!(&self.state.overlay, Overlay::Aside(menu)
+                if matches!(&menu.phase, Phase::Waiting(_,running) | Phase::Looking(_,running)
+                    if running.id == reply.id))
             {
                 self.state.close_overlay();
             }
             return;
         };
-        let Phase::Waiting(review, running) = &menu.phase else {
+        let (Phase::Waiting(review, running) | Phase::Looking(review, running)) = &menu.phase
+        else {
             return;
         };
         if running.id != reply.id {
             return;
         }
-        let phase = match self.aside_review() {
-            Ok((current, guard)) if current == **review => match reply.result {
-                Ok(answer) => match checked_answer(&answer, &guard, Some(&running.guard)) {
-                    Some(view) => Phase::Answer(Arc::clone(review), answer, view),
-                    None => Phase::Failed(PRIVATE),
-                },
-                Err(reason) => Phase::Failed(reason),
-            },
-            _ => Phase::Failed(STALE),
-        };
+        let phase = self
+            .next_aside_phase(menu, review, running, reply.result)
+            .unwrap_or_else(Phase::Failed);
         if let Overlay::Aside(menu) = &mut self.state.overlay {
-            if !matches!(phase, Phase::Answer(..)) {
+            if matches!(phase, Phase::Failed(_)) {
                 menu.question.clear();
                 menu.cursor = 0;
             }
