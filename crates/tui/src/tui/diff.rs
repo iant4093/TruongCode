@@ -9,7 +9,7 @@ use crate::tui::{
     keymap::{Action as Shortcut, Keymap},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use opencode_storage::review::ReviewSource;
+use opencode_storage::review::{ReviewPath, ReviewSource};
 use uuid::Uuid;
 
 #[path = "diff/bases.rs"]
@@ -120,6 +120,7 @@ impl File {
 pub struct Menu {
     origin: Origin,
     pub(in crate::tui) source: ReviewSource,
+    pub(in crate::tui) path_filter: Option<ReviewPath>,
     pub(in crate::tui) preferred: bool,
     pub(in crate::tui) failed: bool,
     pub(in crate::tui) automatic:
@@ -462,6 +463,22 @@ impl Menu {
     }
 }
 
+fn filtered_git_command(text: &str) -> Option<(ReviewSource, ReviewPath)> {
+    let (_, args) = text.trim_start().split_once(char::is_whitespace)?;
+    let (scope, args) = args.trim_start().split_once(char::is_whitespace)?;
+    let source = if scope.eq_ignore_ascii_case("worktree") {
+        ReviewSource::Uncommitted
+    } else if scope.eq_ignore_ascii_case("branch") {
+        ReviewSource::Branch
+    } else if scope.eq_ignore_ascii_case("committed") {
+        ReviewSource::Committed
+    } else {
+        return None;
+    };
+    let path = args.trim_start().strip_prefix("--path ")?;
+    Some((source, ReviewPath::parse(path.trim_start())?))
+}
+
 impl AppState {
     pub(in crate::tui) fn native_diff(&self, text: &str) -> bool {
         text.split_whitespace()
@@ -501,6 +518,19 @@ impl AppState {
         if !self.native_diff(&text) {
             return None;
         }
+        // Treat the entire tail as one literal name, including spaces.
+        // Never forward it as flags, a pattern or a Git pathspec.
+        if let Some((source, path)) = filtered_git_command(&text) {
+            let effects = self.request_diff_source(true, source);
+            if let ([Effect::Diff(ticket)], Overlay::Diff(menu)) =
+                (effects.as_slice(), &mut self.overlay)
+            {
+                if menu.pending == Some(*ticket) {
+                    menu.path_filter = Some(path);
+                }
+            }
+            return Some(effects);
+        }
         let mut args = text.split_whitespace().skip(1);
         match (args.next(), args.next()) {
             (None, None) => Some(self.request_diff(true)),
@@ -522,7 +552,7 @@ impl AppState {
             _ => {
                 self.push_notice(
                     NoticeKind::Warning,
-                    "Use /diff, /diff session, /diff turn, /diff worktree, /diff branch or /diff committed.",
+                    "Use /diff, /diff session, /diff turn, /diff worktree, /diff branch or /diff committed. Git sources accept --path <file or folder>.",
                 );
                 Some(Vec::new())
             }
@@ -605,6 +635,7 @@ impl AppState {
             preview: None,
             image_press: None,
             source,
+            path_filter: None,
             preferred: false,
             failed: false,
             automatic: None,
@@ -722,6 +753,13 @@ impl AppState {
             return Vec::new();
         };
         let view = (menu.layout, menu.tree, menu.continuous, menu.wrap);
+        // Keep the same restriction across Git sources and base changes.
+        // Explicitly opening the transcript ends a Git comparison.
+        let path_filter = if source == ReviewSource::Session {
+            None
+        } else {
+            menu.path_filter.clone()
+        };
         let chat = menu.chat;
         if !self.tab_idle() || !self.native_diff("/diff") {
             return Vec::new();
@@ -733,6 +771,7 @@ impl AppState {
             menu.chat = chat;
             menu.chat.invalidate();
             menu.base = base;
+            menu.path_filter = path_filter;
         }
         effects
     }

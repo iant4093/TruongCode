@@ -15,7 +15,7 @@ use opencode_integrations::config::{load_config, load_custom_agents, ConfigPaths
 use opencode_storage::{
     git_review::{
         review_branch_changes_guarded, review_committed_changes_guarded,
-        review_worktree_changes_guarded, CommittedRevision, GitReviewOptions, WorktreeRevision,
+        review_worktree_changes_guarded, CommittedRevision, GitReviewPage, WorktreeRevision,
     },
     guarded_file::read_regular_prefix,
     repository::SqliteRepository,
@@ -564,11 +564,11 @@ fn direct_metadata(root: &Path, branch: bool) -> bool {
 
 /// Compare a named or auto-detected base against HEAD. Host policies veto
 /// the read independently of freshly loaded local rules.
-pub fn read(
+pub fn read<'page>(
     paths: &ConfigPaths,
     session_id: Uuid,
     base: Option<&str>,
-    options: GitReviewOptions,
+    options: impl Into<GitReviewPage<'page>>,
     agent: Option<&str>,
     events: EventBus,
     policies: Vec<Arc<dyn PermissionRequester>>,
@@ -585,11 +585,11 @@ pub fn read(
 }
 
 /// A working-tree comparison retains tracked, staged and untracked edits.
-pub fn read_branch(
+pub fn read_branch<'page>(
     paths: &ConfigPaths,
     session_id: Uuid,
     base: Option<&str>,
-    options: GitReviewOptions,
+    options: impl Into<GitReviewPage<'page>>,
     agent: Option<&str>,
     events: EventBus,
     policies: Vec<Arc<dyn PermissionRequester>>,
@@ -620,11 +620,11 @@ enum Comparison<'a> {
     Branch(Option<&'a str>),
 }
 
-fn compare(
+fn compare<'page>(
     paths: &ConfigPaths,
     session_id: Uuid,
     comparison: Comparison<'_>,
-    options: GitReviewOptions,
+    options: impl Into<GitReviewPage<'page>>,
     agent: Option<&str>,
     events: EventBus,
     policies: Vec<Arc<dyn PermissionRequester>>,
@@ -690,7 +690,7 @@ pub(super) fn for_cli(
     source: ReviewSource,
     session: Option<Uuid>,
     base: Option<&str>,
-    options: GitReviewOptions,
+    options: GitReviewPage<'_>,
 ) -> Result<SessionReview, &'static str> {
     let error = unavailable(source);
     let workspace = opencode_core::normalize_path(&paths.workspace_root);
@@ -788,10 +788,10 @@ impl WorkingReceipt {
 
 /// Read the live checkout under the supplied host policies, including
 /// the selected primary agent and the target workspace's current rules.
-pub fn read_worktree(
+pub fn read_worktree<'page>(
     paths: &ConfigPaths,
     session_id: Uuid,
-    options: GitReviewOptions,
+    options: impl Into<GitReviewPage<'page>>,
     agent: Option<&str>,
     events: EventBus,
     policies: Vec<Arc<dyn PermissionRequester>>,
@@ -805,10 +805,10 @@ pub(crate) struct TerminalFilter<'a> {
     pub active: &'a dyn Fn() -> bool,
 }
 
-pub(crate) fn read_worktree_filtered(
+pub(crate) fn read_worktree_filtered<'page>(
     paths: &ConfigPaths,
     session_id: Uuid,
-    options: GitReviewOptions,
+    options: impl Into<GitReviewPage<'page>>,
     agent: Option<&str>,
     events: EventBus,
     policies: Vec<Arc<dyn PermissionRequester>>,

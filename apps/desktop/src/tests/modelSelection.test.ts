@@ -258,3 +258,49 @@ describe('resuming a chat with an unavailable saved model', () => {
     expect(hasModelFallback({ ...live, activeSession: { ...saved, title: 'Same chat renamed' } })).toBe(true);
   });
 });
+
+describe('rendered picker receipts', () => {
+  const picker = { owner: 'a'.repeat(64), catalog: 'b'.repeat(64) };
+  const selected = { ...picker, owner: 'c'.repeat(64) };
+  const receipt = { ...choice, picker };
+  const guarded = stateFromSnapshot({ ...custom, picker });
+  const confirmed = { ...changed, picker: selected, sessions: [changed.session, other] };
+
+  it('sends the sibling receipt without changing the target, fallback or preset shapes', async () => {
+    const preset = { workspace: target.workspace, session_id: parent.id, provider: 'anthropic', effort: 'low' as const };
+    const fallback = { saved_model: 'old', provider: 'anthropic', created_at: 2 };
+    await setAgent('build', target, picker);
+    await setModel('other', preset, target, undefined, picker);
+    await setModel('other', undefined, target, fallback, picker);
+    expect(invoke.mock.calls).toEqual([
+      ['set_agent', { agentId: 'build', target, picker }],
+      ['set_model', { modelId: 'other', preset, target, picker }],
+      ['set_model', { modelId: 'other', fallback, target, picker }],
+    ]);
+  });
+
+  it('compares the owner and route declarations by value across metadata refreshes', () => {
+    const restored = stateFromSnapshot({
+      ...custom, models: custom.models.map((row) => ({ ...row, input_cost_per_mtok: 7 })), picker: { ...picker },
+    }, guarded);
+    expect(sameSelectionOwner(guarded, restored)).toBe(true);
+    expect(ownsSelection(restored, receipt)).toBe(true);
+    expect(ownsSelection(restored, choice)).toBe(false);
+    for (const newer of [selected, { ...picker, catalog: 'd'.repeat(64) }, null, undefined]) {
+      const moved = stateFromSnapshot({ ...custom, picker: newer }, guarded);
+      expect(sameSelectionOwner(guarded, moved)).toBe(false);
+      expect(ownsSelection(moved, receipt)).toBe(false);
+      expect(applySelection(moved, receipt, confirmed)).toBe(moved);
+    }
+    expect(applySelection(restored, receipt, confirmed).picker).toEqual(selected);
+  });
+
+  it('refuses a stale reply, conflicting metadata or a missing owner after a guarded action', () => {
+    for (const bad of [undefined, null, picker, { ...selected, catalog: 'd'.repeat(64) },
+      { ...selected, owner: 'a'.repeat(63) }, { ...selected, owner: 'A'.repeat(64) }]) {
+      expect(applySelection(guarded, receipt, { ...confirmed, picker: bad })).toBe(guarded);
+    }
+    expect(applySelection(guarded, receipt, { ...confirmed, sessions: [parent] })).toBe(guarded);
+    expect(applySelection(guarded, receipt, confirmed).modelId).toBe('override');
+  });
+});

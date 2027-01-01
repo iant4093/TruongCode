@@ -6308,6 +6308,12 @@ body:has(> .dropdown-menu) .toast-stack:not([inert]) {
   z-index: 1599;
 }
 
+/* The in-composer agent menu sits at 1000. A just-completed switch
+   must not cover Build when the user immediately reopens the menu. */
+body:has(.composer-agent-menu) .toast-stack:not([inert]) {
+  z-index: 999;
+}
+
 .toast-stack[data-overflow] {
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -23882,6 +23888,22 @@ html[data-resolved-scheme='light'] .files-row.is-open .files-row-icon {
   color: #d8cfa0;
   font-size: 11px;
 }
+
+.review-pages {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  min-width: 0;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 11px;
+}
+
+.review-pages .icon-button { flex: none; width: 25px; height: 25px; }
+.review-pages .icon-button:disabled { opacity: 0.4; cursor: default; background: transparent; }
+.review-pages .tabular { flex: none; min-width: 8ch; text-align: center; }
+.review-pages .muted { min-width: 0; margin-left: auto; text-align: right; line-height: 1.35; }
 
 .review-path-tools {
   container-type: inline-size;

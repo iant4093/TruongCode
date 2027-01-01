@@ -109,6 +109,7 @@ fn remote_snapshot_replaces_image_bytes_with_short_text_placeholders() {
 
 #[derive(Default)]
 struct MockState {
+    last_picker: Option<PickerReceipt>,
     calls: Vec<(String, Value)>,
     snapshot: Value,
     home: Value,
@@ -125,6 +126,7 @@ struct MockBackend {
 impl MockBackend {
     fn new() -> Arc<Self> {
         let state = MockState {
+            last_picker: None,
             calls: Vec::new(),
             snapshot: json!({
                 "workspace_path": "/work/current",
@@ -333,17 +335,26 @@ impl RemoteBackend for MockBackend {
     }
     fn apply_model_choice<'a>(
         &'a self,
-        target: EffortTarget,
+        target: PickerTarget,
         choice: RemoteModelChoice,
     ) -> BoxFut<'a, ()> {
         Box::pin(async move {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            assert_eq!(model_owner(&state.snapshot).ok(), Some(target));
+            assert_eq!(model_owner(&state.snapshot).ok(), Some(target.owner));
+            state.last_picker = target.picker;
             let effort = match choice {
                 RemoteModelChoice::Model { id, preset } => {
                     state.calls.push(("set_model".into(), json!(id)));
                     state.snapshot["model_id"] = json!(id);
                     preset.map(|input| (input.effort != "default").then_some(input.effort))
+                }
+                RemoteModelChoice::Fallback(fallback) => {
+                    state.calls.push((
+                        "confirm_model_fallback".into(),
+                        json!([fallback.saved_model, fallback.created_at, fallback.provider]),
+                    ));
+                    state.snapshot["session"]["model_id"] = state.snapshot["model_id"].clone();
+                    None
                 }
                 RemoteModelChoice::Effort(value) => Some(value),
             };
@@ -1152,6 +1163,161 @@ async fn project_open_allowlist_only_current_or_home_projects() {
             .filter(|name| *name == "open_workspace")
             .count(),
         3
+    );
+}
+
+#[tokio::test]
+async fn picker_owner_phone_rejects_stale_or_partial_receipts_before_forwarding() {
+    let app = test_app();
+    let (token, _) = login(&app).await;
+    let target =
+        json!({"workspace":"/work/current","agent":"build","model":"m1","session_id":null});
+    let receipt = json!({"owner":"a".repeat(64),"catalog":"b".repeat(64)});
+    app.backend.state.lock().unwrap().snapshot["picker"] = receipt.clone();
+    for invalid in [
+        json!({"modelId":"m2","picker":receipt}),
+        json!({"modelId":"m2","picker":{"owner":"c".repeat(64),"catalog":receipt["catalog"]},"target":target}),
+        json!({"modelId":"m2","picker":{"owner":receipt["owner"],"catalog":"d".repeat(64)},"target":target}),
+    ] {
+        let (status, _) = post(&app.router, "/api/model", &token, invalid).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+    for partial in [
+        json!(null),
+        json!({"catalog":receipt["catalog"]}),
+        json!({"owner":true}),
+    ] {
+        let (status, _) = post(
+            &app.router,
+            "/api/model",
+            &token,
+            json!({"modelId":"m2","picker":partial,"target":target}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    assert!(app.backend.calls().is_empty());
+    let (status, answer) = post(
+        &app.router,
+        "/api/model",
+        &token,
+        json!({"modelId":"m2","picker":receipt,"target":target}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(app.backend.call_names(), vec!["set_model"]);
+    assert_eq!(
+        json!(app.backend.state.lock().unwrap().last_picker),
+        receipt
+    );
+    let (status, _) = post(&app.router, "/api/model", &token, json!({"modelId":"m1"})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(app.backend.state.lock().unwrap().last_picker.is_none());
+}
+
+#[tokio::test]
+async fn paired_fallback_requires_the_reviewed_chat_route_and_receipt_without_effort() {
+    let app = test_app();
+    let (token, _) = login(&app).await;
+    let chat = Uuid::new_v4();
+    let picker = json!({"owner":"a".repeat(64),"catalog":"b".repeat(64)});
+    let target =
+        json!({"workspace":"/work/current","agent":"build","model":"m1","session_id":chat});
+    let fallback = json!({"created_at":42,"saved_model":"private-old-model","provider":"meta"});
+    let request = json!({"modelId":"m1","target":target,"picker":picker,"fallback":fallback});
+    {
+        let mut state = app.backend.state.lock().unwrap();
+        state.snapshot["picker"] = picker.clone();
+        state.snapshot["agent"] = json!("build");
+        state.snapshot["base_model_id"] = json!("m1");
+        state.snapshot["session"] = json!({
+            "id":chat,"model_id":"private-old-model","created_at":42,"parent_id":null,"mode":"build"
+        });
+        state.snapshot["reasoning_effort"] = json!("high");
+    }
+    for (field, value) in [
+        ("target", Value::Null),
+        (
+            "picker",
+            json!({"owner":"a".repeat(64),"catalog":"d".repeat(64)}),
+        ),
+        (
+            "picker",
+            json!({"owner":"c".repeat(64),"catalog":"b".repeat(64)}),
+        ),
+        ("reasoningEffort", Value::Null),
+        ("reasoning_effort", json!("default")),
+        ("modelId", json!("m2")),
+        ("modelId", json!(" m1")),
+    ] {
+        let mut stale = request.clone();
+        stale[field] = value;
+        let (status, error) = post(&app.router, "/api/model", &token, stale).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert!(!error.to_string().contains("private-old-model"));
+    }
+    for field in ["target", "picker"] {
+        let mut missing = request.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        let (status, _) = post(&app.router, "/api/model", &token, missing).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+    for (key, value) in [
+        ("saved_model", json!("other")),
+        ("created_at", json!(41)),
+        ("provider", json!("other")),
+    ] {
+        let mut stale = request.clone();
+        stale["fallback"][key] = value;
+        let (status, _) = post(&app.router, "/api/model", &token, stale).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+    for malformed in [
+        Value::Null,
+        json!({"created_at":42}),
+        json!({"saved_model":"private-old-model","created_at":"42","provider":"meta"}),
+        json!({"saved_model":"private-old-model","created_at":42,"provider":"meta","extra":true}),
+    ] {
+        let mut incorrect = request.clone();
+        incorrect["fallback"] = malformed;
+        let (status, error) = post(&app.router, "/api/model", &token, incorrect).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(!error.to_string().contains("private-old-model"));
+    }
+    let original = app.backend.state.lock().unwrap().snapshot.clone();
+    for (path, value) in [
+        ("/busy", json!(true)),
+        ("/workspace_path", json!("/moved")),
+        ("/session/id", json!(Uuid::new_v4())),
+        ("/session/parent_id", json!(Uuid::new_v4())),
+        ("/session/created_at", json!(43)),
+        ("/session/mode", json!("plan")),
+        ("/base_model_id", json!("m2")),
+        ("/models/0/provider", json!("rerouted")),
+        ("/models/1/id", json!("private-old-model")),
+        ("/models/1/id", json!("m1")),
+    ] {
+        let mut changed = original.clone();
+        *changed.pointer_mut(path).unwrap() = value;
+        app.backend.state.lock().unwrap().snapshot = changed;
+        let (status, _) = post(&app.router, "/api/model", &token, request.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{path}");
+    }
+    app.backend.state.lock().unwrap().snapshot = original;
+    assert!(app.backend.calls().is_empty());
+    let (status, answer) = post(&app.router, "/api/model", &token, request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["snapshot"]["session"]["model_id"], "m1");
+    assert_eq!(answer["snapshot"]["reasoning_effort"], "high");
+    assert_eq!(json!(app.backend.state.lock().unwrap().last_picker), picker);
+    let (status, _) = post(&app.router, "/api/model", &token, request).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        app.backend.calls(),
+        vec![(
+            "confirm_model_fallback".into(),
+            json!(["private-old-model", 42, "meta"])
+        )]
     );
 }
 

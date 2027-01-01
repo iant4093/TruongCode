@@ -844,7 +844,15 @@ export interface ProposedMove {
   destination: string;
 }
 
+/** Opaque native review of the displayed chat and available routing choices. */
+export interface PickerReceipt {
+  owner: string;
+  catalog: string;
+}
+
 export interface WorkspaceSnapshot {
+  /** Omitted by older hosts. Null means the display needs a fresh snapshot. */
+  picker?: PickerReceipt | null;
   /** Exact steerable run in the displayed chat. Absent only on older hosts. */
   steer_turn_id?: string | null;
   /** Present on desktop refresh only for a completed, reviewed proposal. */
@@ -905,6 +913,7 @@ export interface WorkspaceSnapshot {
 
 /** Returned by `new_session` and `load_session`. */
 export interface SessionDetail {
+  picker?: PickerReceipt | null;
   steer_turn_id?: string | null;
   context_policy?: ContextPolicy;
   session: SessionDto;
@@ -1038,6 +1047,8 @@ export interface SessionReview {
   line_ending_patches?: Readonly<Record<string, string>>;
   /** In-memory display approval, never persisted or passed to a model. */
   review_ticket?: string;
+  /** Present only for a paged whole review. The page number is one-based. */
+  page?: { number: number; has_more: boolean };
   session_id: string;
   baseline: ReviewBaseline | null;
   files: ReviewFile[];
@@ -4235,10 +4246,11 @@ export function setModel(
   preset?: { session_id: string | null; workspace: string; provider: string; effort: ReasoningVariantId },
   target?: EffortTarget,
   fallback?: ModelFallbackInput,
+  picker?: PickerReceipt,
 ): Promise<WorkspaceSnapshot> {
   return invoke<WorkspaceSnapshot>('set_model', {
     modelId, ...(preset ? { preset } : {}), ...(target ? { target } : {}),
-    ...(fallback ? { fallback } : {}),
+    ...(fallback ? { fallback } : {}), ...(picker ? { picker } : {}),
   });
 }
 
@@ -4250,8 +4262,10 @@ export function setModel(
  * in the backend and survives reload/restart; the returned snapshot reports
  * the effective model (`model_id`) for a custom agent's `model` override.
  */
-export function setAgent(agentId: string, target?: EffortTarget): Promise<WorkspaceSnapshot> {
-  return invoke<WorkspaceSnapshot>('set_agent', target ? { agentId, target } : { agentId });
+export function setAgent(agentId: string, target?: EffortTarget, picker?: PickerReceipt): Promise<WorkspaceSnapshot> {
+  return invoke<WorkspaceSnapshot>('set_agent', {
+    agentId, ...(target ? { target } : {}), ...(picker ? { picker } : {}),
+  });
 }
 
 /** The displayed chat or a pending new thread, with any primary agent's model override. */
@@ -4281,10 +4295,11 @@ export function restoreNewThreadSelection(
 export function setReasoningEffort(
   effort: ReasoningEffort | 'default' | null,
   target?: EffortTarget,
+  picker?: PickerReceipt,
 ): Promise<WorkspaceSnapshot> {
   return invoke<WorkspaceSnapshot>('set_reasoning_effort', {
     effort: effort === 'default' ? null : effort,
-    ...(target ? { target } : {}),
+    ...(target ? { target } : {}), ...(picker ? { picker } : {}),
   });
 }
 
@@ -4772,7 +4787,8 @@ export function reviewChanges(
     }
     if (review.ignore_whitespace !== ignoreWhitespace || !validNativeTicket(review.review_ticket) ||
         (reviewUsesBase(source) && base !== null && review.base !== base) ||
-        (source === 'committed' && !committedReview(review, base, ignoreWhitespace))) {
+        (source === 'committed' && !committedReview(review, base, ignoreWhitespace)) ||
+        (review.page !== undefined && (!validReviewPage(review) || review.page.number !== 1))) {
       throw new Error(reviewChanged);
     }
     return review;
@@ -4780,6 +4796,66 @@ export function reviewChanges(
 }
 
 const reviewChanged = 'The review changed. Refresh Review and try again.';
+
+type PagedReview = SessionReview & { page: NonNullable<SessionReview['page']>; review_ticket: string };
+
+function validReviewPage(review: SessionReview): review is PagedReview {
+  const count = (n: number) => Number.isSafeInteger(n) && n >= 0;
+  const path = (s: string) => typeof s === 'string' && !!s && !/^[a-z]:|[\\\0]/i.test(s) &&
+    s.split('/').every(part => !!part && part !== '.' && part !== '..' && part.toLowerCase() !== '.git');
+  const page = review?.page;
+  if (!page || !count(page.number) || page.number < 1 || typeof page.has_more !== 'boolean' ||
+      (page.has_more && !count(page.number + 1)) || !validNativeTicket(review.review_ticket)) return false;
+  if (!Array.isArray(review.files) || review.files.length > 200 || review.totals?.truncated !== true ||
+      review.files.length !== review.totals.files || !count(review.totals.additions) || !count(review.totals.deletions)) return false;
+  if (typeof review.session_id !== 'string' || !review.session_id || typeof review.ignore_whitespace !== 'boolean' ||
+      !review.source || !['session', 'uncommitted', 'branch', 'committed'].includes(review.source) ||
+      (reviewUsesBase(review.source) ? typeof review.base !== 'string' || !review.base.trim() : review.base != null) ||
+      (review.is_git !== undefined && typeof review.is_git !== 'boolean') ||
+      (review.label != null && typeof review.label !== 'string') ||
+      (review.current_branch != null && typeof review.current_branch !== 'string') ||
+      (review.bases !== undefined && (!Array.isArray(review.bases) || review.bases.some(s => typeof s !== 'string'))) ||
+      (review.source === 'session' ? review.ignore_whitespace : review.is_git !== true || review.baseline !== null) ||
+      (review.source === 'committed' && !committedReview(review, null, review.ignore_whitespace))) return false;
+  const snapshot = review.baseline;
+  if (snapshot !== null && (!snapshot || typeof snapshot.snapshot_id !== 'string' || !snapshot.snapshot_id ||
+      !count(snapshot.created_at) || !count(snapshot.snapshots))) return false;
+  const seen = new Set<string>();
+  let added = 0, removed = 0;
+  for (const file of review.files) {
+    if (!path(file?.path) || seen.has(file.path) || (file.old_path != null && !path(file.old_path)) ||
+        !['added', 'modified', 'deleted', 'renamed'].includes(file.status) ||
+        !count(file.additions) || !count(file.deletions) || typeof file.diff !== 'string' ||
+        typeof file.binary !== 'boolean' || (file.binary && !!file.diff) || typeof file.truncated !== 'boolean') return false;
+    seen.add(file.path);
+    added += file.additions;
+    removed += file.deletions;
+  }
+  const exact = review.line_ending_patches;
+  if (exact !== undefined && (review.source !== 'session' || !exact || typeof exact !== 'object' ||
+      Array.isArray(exact) || Object.entries(exact).some(([name, patch]) => !seen.has(name) ||
+        typeof patch !== 'string' || (patch && (!patch.startsWith('diff --git ') || !patch.endsWith('\n')))))) return false;
+  return added === review.totals.additions && removed === review.totals.deletions;
+}
+
+/** A native receipt, never a path or offset, identifies the current page. */
+export async function reviewPage(current: SessionReview, direction: 'previous' | 'next'): Promise<SessionReview> {
+  if (!isTauri() || !validReviewPage(current) ||
+      (direction === 'next' ? !current.page.has_more : direction !== 'previous' || current.page.number === 1)) {
+    throw new Error(reviewChanged);
+  }
+  const next = await invoke<SessionReview>('review_page', { reviewTicket: current.review_ticket, direction });
+  if (!isTauri() || !validReviewPage(next) || next.review_ticket === current.review_ticket ||
+      next.page.number !== current.page.number + (direction === 'next' ? 1 : -1) ||
+      next.session_id !== current.session_id || next.source !== current.source ||
+      next.ignore_whitespace !== current.ignore_whitespace || next.is_git !== current.is_git ||
+      next.base !== current.base || next.current_branch !== current.current_branch ||
+      next.baseline?.snapshot_id !== current.baseline?.snapshot_id ||
+      next.baseline?.created_at !== current.baseline?.created_at ||
+      next.baseline?.snapshots !== current.baseline?.snapshots) throw new Error(reviewChanged);
+  return next;
+}
+
 
 /** An explicit, read-only view without an export or context ticket. */
 export async function reviewUntrackedFolder(

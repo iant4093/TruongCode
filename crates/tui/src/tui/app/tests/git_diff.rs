@@ -837,3 +837,139 @@ fn working_tree_rebinds_only_the_configured_project_under_a_workspace_alias() {
     injected.project_config = other.join("opencode.toml");
     assert!(working_paths(&injected, &active).is_none());
 }
+
+#[tokio::test]
+async fn git_diff_path_reaches_late_files_and_keeps_a_pinned_comparison_narrow() {
+    use opencode_storage::review::ReviewSource;
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    init(&f, &f.read_workspace_file("opencode.toml"));
+    git(&f, &["checkout", "-qb", "feature"]);
+    for i in 0..205 {
+        f.write_workspace_file(&format!("a{i:03}.txt"), "earlier\n");
+    }
+    f.write_workspace_file("z dir/file [1].txt", "from commit\n");
+    f.write_workspace_file("z directory/other.txt", "outside\n");
+    git(&f, &["add", "."]);
+    git(&f, &["commit", "-qm", "many files"]);
+    f.write_workspace_file("z dir/file [1].txt", "edited again\n");
+    f.write_workspace_file("z dir/file 1.txt", "new\n");
+    f.write_workspace_file("z directory/later.txt", "local outside\n");
+    let mut host = test_host(&f).await;
+    let before = git(&f, &["status", "--porcelain"]);
+    for (kind, expected) in [
+        ("worktree", "edited again"),
+        ("committed", "from commit"),
+        ("branch", "edited again"),
+    ] {
+        open(
+            &mut host,
+            &format!("/diff {kind} --path ./z dir/file [1].txt"),
+        )
+        .await;
+        let screen = fork_picker::draw(&mut host, 116, 28);
+        assert!(
+            screen.contains("Path filter") && screen.contains(expected),
+            "{screen}"
+        );
+        assert_eq!(panel(&host).files.len(), 1);
+        assert_eq!(panel(&host).files[0].path, "z dir/file [1].txt");
+        assert!(!panel(&host).limited);
+        host_key_plain(&mut host, KeyCode::Char('m')).await;
+        fork_picker::draw(&mut host, 116, 28);
+        assert!(panel(&host).review_file().is_none());
+        host_key_plain(&mut host, KeyCode::Esc).await;
+    }
+    open(&mut host, "/diff worktree --path z dir/").await;
+    let list = browse_bases(&mut host).await;
+    assert!(list.contains("Local · main"), "{list}");
+    host.handle_terminal_event(Event::Paste("local main".into()))
+        .await;
+    assert!(fork_picker::draw(&mut host, 108, 26).contains("› Local · main"));
+    host_key_plain(&mut host, KeyCode::Enter).await;
+    let reply = response(&mut host).await;
+    host.handle_background(reply).await;
+    let screen = fork_picker::draw(&mut host, 116, 28);
+    assert!(
+        screen.contains("Base · Local · main") && screen.contains("Path filter"),
+        "{screen}"
+    );
+    assert_eq!(panel(&host).source, ReviewSource::Branch);
+    assert_eq!(
+        panel(&host)
+            .files
+            .iter()
+            .map(|item| item.path.as_str())
+            .collect::<Vec<_>>(),
+        ["z dir/file 1.txt", "z dir/file [1].txt"]
+    );
+    host_key_plain(&mut host, KeyCode::Esc).await;
+    open(&mut host, "/diff worktree").await;
+    assert_eq!(panel(&host).files.len(), 3);
+    assert!(!fork_picker::draw(&mut host, 116, 28).contains("Path filter"));
+    assert_eq!(before, git(&f, &["status", "--porcelain"]));
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}
+
+#[tokio::test]
+async fn git_diff_path_never_broadens_invalid_input_or_discloses_denied_rename_endpoints() {
+    let provider = MockAnthropic::start().await;
+    let f = TuiFixture::new(&provider.base_url);
+    f.write_global_config(
+        "[permissions]\nread = { '**/private' = 'deny', '**/guarded.txt' = 'deny' }\n",
+    );
+    init(&f, &f.read_workspace_file("opencode.toml"));
+    f.write_workspace_file("private/old-name", "first original\n");
+    f.write_workspace_file("before", "second original\n");
+    f.write_workspace_file("permitted", "public file\n");
+    git(&f, &["add", "private/old-name", "before", "permitted"]);
+    git(&f, &["commit", "-qm", "originals"]);
+    git(&f, &["mv", "private/old-name", "after"]);
+    git(&f, &["mv", "before", "guarded.txt"]);
+    git(&f, &["mv", "permitted", "moved.txt"]);
+    let mut host = test_host(&f).await;
+    for text in [
+        "/diff worktree --path",
+        "/diff committed --path    ",
+        "/diff session --path src",
+        "/diff branch --path ../not-here",
+        "/diff turn --path x",
+        "/diff worktree --path /absolute",
+        "/diff worktree --path ./",
+        "/diff branch --path C:/x",
+    ] {
+        host.state.composer.set_text(text);
+        assert!(host.state.typed_diff().unwrap().is_empty(), "{text}");
+        assert_eq!(host.state.composer.text(), text);
+        assert!(host.state.overlay.is_none());
+    }
+    host.state.composer.set_text("");
+    for path in ["before", "after", "private", "guarded.txt", "missing", "*"] {
+        open(&mut host, &format!("/diff worktree --path {path}")).await;
+        let screen = fork_picker::draw(&mut host, 110, 26);
+        assert!(
+            panel(&host).files.is_empty() && screen.contains("No reviewable changes"),
+            "{screen}"
+        );
+        for hidden in [
+            "guarded.txt",
+            "old-name",
+            "first original",
+            "second original",
+            "permitted →",
+            "moved.txt",
+        ] {
+            assert!(!screen.contains(hidden), "{hidden}: {screen}");
+        }
+        host_key_plain(&mut host, KeyCode::Esc).await;
+    }
+    for path in ["permitted", "moved.txt"] {
+        open(&mut host, &format!("/diff worktree --path {path}")).await;
+        assert_eq!(panel(&host).files.len(), 1);
+        assert_eq!(panel(&host).files[0].path, "permitted → moved.txt");
+        host_key_plain(&mut host, KeyCode::Esc).await;
+    }
+    assert!(provider.turn_requests().is_empty());
+    provider.shutdown();
+}

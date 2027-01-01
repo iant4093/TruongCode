@@ -543,7 +543,7 @@ fn help(frame: &mut Frame, inner: Rect, theme: &Theme, git: bool) {
         "F7                Hide tool details and close",
         "? or Esc          Back to changes",
         if git {
-            "Read-only Git snapshot. Reopen the same comparison to refresh."
+            "Read-only · use /diff worktree --path <file or folder> to narrow."
         } else {
             "Only verified, completed edits from this chat appear here."
         },
@@ -892,7 +892,15 @@ pub(super) fn draw(
         ),
     };
     let git = menu.source != ReviewSource::Session;
-    let block = modal_block(title.to_owned(), theme.accent, theme);
+    let (title, refresh) = if menu.path_filter.is_some() {
+        (
+            format!("Path filter · {title}"),
+            "Read-only · repeat the same --path command to refresh",
+        )
+    } else {
+        (title.to_owned(), refresh)
+    };
+    let block = modal_block(title, theme.accent, theme);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let (split, tree, page) = layout(area, menu);
@@ -979,7 +987,11 @@ pub(super) fn draw(
     let mut content = vec![Line::styled(summary, theme.muted_style())];
     let mut issues = vec![];
     if menu.limited {
-        issues.push("limit reached".to_owned());
+        issues.push(if git {
+            "limit reached · add --path <file or folder> to narrow".to_owned()
+        } else {
+            "limit reached".to_owned()
+        });
     }
     if menu.omitted > 0 {
         if git {

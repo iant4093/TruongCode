@@ -5,6 +5,7 @@ use opencode_storage::{repository::SqliteRepository, review::SessionReview};
 use std::fs;
 
 mod context;
+mod paging;
 
 struct Workbench {
     fixture: WorkspaceFixture,
@@ -144,6 +145,7 @@ async fn display_bound_review_requires_the_exact_owner_and_main_window() {
             .expect("child");
         for command in [
             "review_changes",
+            "review_page",
             "review_session",
             "read_review_context",
             "prepare_review_export",

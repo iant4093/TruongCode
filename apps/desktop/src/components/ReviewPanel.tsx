@@ -111,6 +111,7 @@ import {
   pickReviewPatchPath,
   prepareReviewExport,
   reviewChanges,
+  reviewPage,
   validNativeTicket,
   type ReviewFile,
   type ReviewFileStatus,
@@ -543,6 +544,28 @@ export function ReviewPanel({
   onCountChangeRef.current = onCountChange;
   const [capture, setSelectionQuote] = useState<{ scope: symbol; quote: ReviewSelectionQuote } | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
+  // Only a deliberate step can consume a page ticket. A refresh, another
+  // comparison or a return to this tab always starts a new review.
+  const pageRoute = useMemo(() => Symbol(),
+    [open, view, displayRefresh, change, fileRequest, native, waitingForExport, fileMemory]);
+  const [step, setStep] = useState<{
+    route: symbol; key: number; direction: 'previous' | 'next'; number: number;
+  } | null>(null);
+  const pageRead = step?.route === pageRoute && step.key === reloadKey ? step : null;
+  const pendingPage = useRef<typeof step>(null);
+  const pager = useRef<HTMLDivElement>(null);
+  const retry = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (pageRead && phase === 'loading') return;
+    const restore = pageRead && pendingPage.current === pageRead;
+    pendingPage.current = null;
+    if (!restore || document.activeElement !== panelRef.current || getContextMenuRequest() ||
+        document.querySelector('[aria-modal="true"], dialog[open]')) return;
+    const target = phase === 'error' ? retry.current :
+      pager.current?.querySelector<HTMLButtonElement>('[data-direction="' + pageRead.direction + '"]:enabled') ??
+      pager.current?.querySelector<HTMLButtonElement>('button:enabled');
+    target?.focus({ preventScroll: true });
+  }, [pageRead, phase]);
   const errorDetails = useRef<HTMLDetailsElement>(null);
   // A retry or source change can settle within a single paint. Never carry
   // permission to display diagnostics from the preceding failure.
@@ -772,16 +795,20 @@ export function ReviewPanel({
     }
     // A display read and a path-scoped Files read use distinct host guards.
     const requestBase = view.base;
-    const pending = fileRequest
-      ? reviewChanges('uncommitted', null, sessionId, false, fileRequest.target)
-      : native
-        ? reviewChanges(source, requestBase, sessionId, whitespaceActive, undefined, workspace)
-        : whitespaceActive
-          ? reviewChanges(source, requestBase, sessionId, true)
-          : reviewChanges(source, requestBase, sessionId);
+    const pending = pageRead
+      ? (review && pendingPage.current === pageRead && native && !fileRequest && !requested
+        ? reviewPage(review, pageRead.direction)
+        : Promise.reject(new Error('Refresh Review and try again.')))
+      : fileRequest
+        ? reviewChanges('uncommitted', null, sessionId, false, fileRequest.target)
+        : native
+          ? reviewChanges(source, requestBase, sessionId, whitespaceActive, undefined, workspace)
+          : whitespaceActive
+            ? reviewChanges(source, requestBase, sessionId, true)
+            : reviewChanges(source, requestBase, sessionId);
     pending
       .then((next) => {
-        if (cancelled || requestRef.current !== sequence) return;
+        if (cancelled || requestRef.current !== sequence || (pageRead && pendingPage.current !== pageRead)) return;
         if (historical ? !committedReview(next, requestBase, whitespaceActive) : next.source === 'committed') {
           throw new Error('The requested comparison changed. Refresh Review and try again.');
         }
@@ -793,7 +820,7 @@ export function ReviewPanel({
           setError('This result belongs to a different review.');
           return;
         }
-        if (fileRequest && !exactFileReview(next, fileRequest)) {
+        if (fileRequest && (next.page !== undefined || !exactFileReview(next, fileRequest))) {
           observed();
           setPayload(null);
           setError(unavailableFileReview);
@@ -818,8 +845,16 @@ export function ReviewPanel({
           if (key) setFileCollapsed(requested.target.path, false);
           return;
         }
-        const remembered = fileMemory && recallReviewFile(fileMemory, view, next);
         const flat = flattenReviewFiles(next.files);
+        if (pageRead) {
+          const ordered = folders ? folderOrder(flat) ?? flat : flat;
+          const matching = reviewPaths(ordered, null, pathQuery);
+          setSelectedPath(matching.files[0]?.path ?? null);
+          setCollapsedPaths(new Set());
+          setExpandedResolved(new Set());
+          return;
+        }
+        const remembered = fileMemory && recallReviewFile(fileMemory, view, next);
         setSelectedPath((previous) => {
           if (differentView && remembered) return remembered;
           return previous !== null && flat.some((file) => file.path === previous)
@@ -828,21 +863,21 @@ export function ReviewPanel({
         });
       })
       .catch((reason: unknown) => {
-        if (cancelled || requestRef.current !== sequence) return;
+        if (cancelled || requestRef.current !== sequence || (pageRead && pendingPage.current !== pageRead)) return;
         observed();
         if (requested) consumedChange.current = requested;
         setPhase('error');
-        if (fileRequest) {
+        if (fileRequest || pageRead) {
           setPayload(null);
           setSelectedPath(null);
         }
-        setError(fileRequest ? unavailableFileReview : historical ? unavailableCommits : describeReviewError(reason));
+        setError(pageRead ? '' : fileRequest ? unavailableFileReview : historical ? unavailableCommits : describeReviewError(reason));
       });
     return () => {
       cancelled = true;
       observed();
     };
-  }, [open, view, displayRefresh, reloadKey, change, fileRequest, native, waitingForExport, fileMemory]);
+  }, [open, view, displayRefresh, reloadKey, change, fileRequest, native, waitingForExport, fileMemory, pageRead]);
 
   useLayoutEffect(() => {
     if (!open || !fileRequest || fileRequest.anchor !== document.activeElement) return;
@@ -857,7 +892,7 @@ export function ReviewPanel({
   // T72: surface the changed-file count for the dock's Review tab badge. The
   // last known count stays while a refetch is in flight; zero hides the badge.
   const changedFileCount = turnOpen ? savedTurn?.files.length ?? null :
-    !fileRequest && review !== null ? review.files.length : null;
+    !fileRequest && review !== null && !review.page ? review.files.length : null;
   useEffect(() => {
     onCountChangeRef.current?.(changedFileCount);
   }, [changedFileCount]);
@@ -1114,6 +1149,7 @@ export function ReviewPanel({
     [selected, exactPatches],
   );
   const patchAvailable = canOpenFile && patchBuild.text.length > 0;
+  const page = native && canOpenFile && !fileRequest ? review?.page : undefined;
   const partialPatch = patchAvailable && !fileRequest && incomplete;
   const patchDescription = [partialPatch && 'review-truncation', exactPatches && 'review-line-endings']
     .filter(Boolean).join(' ') || undefined;
@@ -1775,6 +1811,27 @@ export function ReviewPanel({
     keymap,
     context.view,
   );
+  const pageReady = !!page && loadedFor.current?.refreshKey === refreshKey &&
+    loadedFor.current.reloadKey === reloadKey && !pinnedComment && !savingComment && !patchBusy &&
+    !context.pending && !find.open && pathComposition === null;
+  const pageActivation = useReviewActivation(useMemo(() => Symbol(), [pageRoute, review, pageReady, reloadKey]));
+  function turnPage(direction: 'previous' | 'next', button: HTMLButtonElement) {
+    if (!pageReady || !page || !review?.review_ticket || !isTauri() || pendingPage.current ||
+        patchBusyRef.current || composingPath.current || !button.isConnected || !pager.current?.contains(button) ||
+        button.closest('[hidden], [inert]') || getContextMenuRequest() ||
+        document.querySelector('[aria-modal="true"], dialog[open]') ||
+        (direction === 'previous' ? page.number <= 1 : !page.has_more)) return;
+    const target = { route: pageRoute, key: reloadKey + 1, direction,
+      number: page.number + (direction === 'next' ? 1 : -1) };
+    // Keep focus in Review while the old controls unmount. If the user
+    // leaves during the read, the result must not take it back.
+    if (document.activeElement === button) panelRef.current?.focus({ preventScroll: true });
+    pendingPage.current = target;
+    setStep(target);
+    setPhase('loading');
+    setReloadKey(target.key);
+  }
+
   // A watched edit, another approval or even a previously hidden comparison
   // invalidates this shortcut. File/context/export actions keep their own
   // native checks; this predicate only moves within an already visible patch.
@@ -2029,7 +2086,7 @@ export function ReviewPanel({
         if (!current()) return;
       }
       const chosen = await pickReviewPatchPath(
-        defaultReviewPatchPath(workspacePath ?? '', source, filePath),
+        defaultReviewPatchPath(workspacePath ?? '', source, filePath, page?.number),
       );
       if (chosen === null || !current()) return;
       let saved;
@@ -2164,7 +2221,7 @@ export function ReviewPanel({
     }
     // A failed refresh can leave an earlier file list in memory. Native
     // disclosure and text navigation must not select a hidden diff row.
-    if (target?.closest('.review-state-error')) return;
+    if (target?.closest('.review-state-error, .review-pages')) return;
     // T77: arrow/Home/End/Enter inside the comment thread/composer are ordinary
     // control navigation, never changed-file selection.
     if (target?.closest('[data-review-comment-button], [data-review-comment-ui], [data-review-overview], [data-review-folders], [data-review-hunks]')) return;
@@ -2201,6 +2258,9 @@ export function ReviewPanel({
 
   const summaryVisible = phase === 'ready' && review !== null && review.files.length > 0;
   const loading = phase === 'loading';
+  // Hold the same disabled controls during a step. The summary and other
+  // toolbar rows below them may grow or shrink with the returned files.
+  const shownPage = page ?? (loading && pageRead ? review?.page : undefined);
   const exportHint = fileRequest ? 'Show all uncommitted changes before exporting a patch' : undefined;
   // T68 source metadata comes from the latest response; an old response (or a
   // pre-T68 mock without `is_git`) leaves every source selectable.
@@ -2209,7 +2269,8 @@ export function ReviewPanel({
   const baseValue = selectedReviewBase(result, base);
   const missingChange = destination && destination.request === change && !destination.key
     ? 'Couldn’t identify this change in the current session diff.' : null;
-  const emptyMessage = missingChange ?? reviewEmptyMessage(source, review?.base ?? baseValue, whitespaceActive);
+  const emptyMessage = missingChange ?? (page ? 'No changes to show on this page.' :
+    reviewEmptyMessage(source, review?.base ?? baseValue, whitespaceActive));
   const sourceDisabled = (option: ReviewSource): boolean => {
     if (turnOpen && sameTurnOwner) return turnScope.blocked.includes(option);
     if (option === 'uncommitted') return !availability.uncommitted;
@@ -2842,6 +2903,24 @@ export function ReviewPanel({
       data-review-inline-changes={inlineChanges ? 'true' : 'false'}
       onKeyDown={onPanelKeyDown}
     >
+        {shownPage && (
+          <div className="review-pages" ref={pager} role="group" aria-label="Changed file pages" aria-busy={loading}>
+            <button {...pageActivation} type="button" className="icon-button" data-direction="previous"
+              aria-label="Previous page" title="Previous page of changed files"
+              disabled={!pageReady || shownPage.number <= 1}
+              onClick={event => turnPage('previous', event.currentTarget)}>
+              <ChevronLeft size={15} aria-hidden="true" />
+            </button>
+            <span className="tabular" role="status" aria-atomic="true">Page {shownPage.number}</span>
+            <button {...pageActivation} type="button" className="icon-button" data-direction="next"
+              aria-label="Next page" title="Next page of changed files"
+              disabled={!pageReady || !shownPage.has_more}
+              onClick={event => turnPage('next', event.currentTarget)}>
+              <ChevronRight size={15} aria-hidden="true" />
+            </button>
+            <span id="review-truncation" className="muted">Filter, Find and patches use only this page.</span>
+          </div>
+        )}
         <div
           className="review-toolbar review-sources"
           data-review-sources
@@ -3054,9 +3133,11 @@ export function ReviewPanel({
                 aria-label={partialPatch ? 'Copy partial patch' : 'Copy patch'}
                 title={!patchAvailable ? 'No patch content to copy'
                   : fileRequest ? 'Copy this file’s unified patch'
+                  : page ? 'Copy a partial patch from page ' + page.number
                   : partialPatch ? 'Copy a partial patch from the loaded changes'
                   : 'Copy the unified patch for all changed files'}
                 data-testid="review-copy-patch"
+                {...pageActivation}
                 aria-describedby={patchDescription}
                 disabled={!patchAvailable}
                 onClick={event => copyPatchText(event.currentTarget, patchBuild, partialPatch)}
@@ -3068,9 +3149,11 @@ export function ReviewPanel({
                 className="icon-button review-action review-export-patch-action"
                 aria-label={partialPatch ? 'Export partial patch' : 'Export patch'}
                 title={exportHint ?? (!patchAvailable ? 'No patch content to export'
+                  : page ? 'Save a partial patch from page ' + page.number + '…'
                   : partialPatch ? 'Save a partial patch from the loaded changes…'
                   : 'Save the unified patch for all changed files…')}
                 data-testid="review-export-patch"
+                {...pageActivation}
                 aria-describedby={patchDescription}
                 aria-busy={patchBusy}
                 disabled={!exportReady || !patchAvailable || patchBusy}
@@ -3258,21 +3341,22 @@ export function ReviewPanel({
         {loading ? (
           <div className="review-state" role="status">
             <Spinner size={16} />
-            <span>Loading changes…</span>
+            <span>{pageRead ? 'Loading page ' + pageRead.number + '…' : 'Loading changes…'}</span>
           </div>
         ) : phase === 'error' ? (
           <div className="review-state review-state-error">
             <AlertTriangle size={16} aria-hidden="true" />
             <div className="review-state-title" role="alert">
-              {historical ? unavailableCommits : 'Couldn’t load changes.'}
+              {pageRead ? 'This page is unavailable. Refresh to start from the first page.' :
+                historical ? unavailableCommits : 'Couldn’t load changes.'}
             </div>
-            <button type="button" className="button" onClick={event => {
+            <button {...pageActivation} ref={retry} type="button" className="button" onClick={event => {
               if (event.currentTarget === document.activeElement) panelRef.current?.focus({ preventScroll: true });
               refresh();
             }}>
-              Retry
+              {pageRead ? 'Refresh review' : 'Retry'}
             </button>
-            {!historical && (
+            {!historical && !pageRead && (
               <details className="review-state-detail" ref={errorDetails}>
                 <summary>Technical details</summary>
                 <pre tabIndex={0} role="region" aria-label="Review error details">{error}</pre>
@@ -3308,7 +3392,7 @@ export function ReviewPanel({
                 Review hides line ending changes. Copy and export keep them in complete patches.
               </div>
             )}
-            {incomplete && (
+            {incomplete && !page && (
               <div className="review-truncated" role="status" id="review-truncation">
                 <AlertTriangle size={13} aria-hidden="true" />
                 <span>Some changes aren’t shown.{partialPatch && ' The patch covers only loaded changes.'}
@@ -3326,8 +3410,9 @@ export function ReviewPanel({
                       role="searchbox"
                       aria-label="Filter changed files"
                       aria-controls="review-changed-files"
-                      aria-describedby={paths.active ? 'review-path-total review-path-scope' : 'review-path-total'}
-                      placeholder="Filter files"
+                      aria-describedby={'review-path-total' + (page ? ' review-truncation' : '') +
+                        (paths.active ? ' review-path-scope' : '')}
+                      placeholder={page ? 'Filter this page' : 'Filter files'}
                       autoComplete="off"
                       autoCorrect="off"
                       autoCapitalize="off"
@@ -3388,7 +3473,7 @@ export function ReviewPanel({
                 {paths.active && (
                   <div className="review-path-scope muted" id="review-path-scope">
                     {paths.outside && <span>Current file outside filter. </span>}
-                    {incomplete
+                    {page ? 'The filter only changes the file list.' : incomplete
                       ? 'File filters apply only to the ' + flat.length + ' loaded files.'
                       : 'Find, Copy patch and Export patch include all ' + flat.length + ' files.'}
                   </div>

@@ -187,10 +187,12 @@ function sanitizePatchStem(raw: string): string {
  * `review-<source>.patch` for the whole review, or
  * `review-<file basename>.patch` for a single file (sanitized, capped).
  */
-export function reviewPatchFilename(source: ReviewSource, file?: string | null): string {
+export function reviewPatchFilename(source: ReviewSource, file?: string | null, page?: number): string {
   if (typeof file === 'string' && file.trim().length > 0) {
     return `review-${sanitizePatchStem(exportPathBasename(file.trim()))}.patch`;
   }
+  // Distinct suggestions keep consecutive page exports from targeting the same file.
+  if (page !== undefined && Number.isSafeInteger(page) && page > 0) return `review-${source}-page-${page}.patch`;
   return `review-${source}.patch`;
 }
 
@@ -199,8 +201,9 @@ export function defaultReviewPatchPath(
   workspacePath: string,
   source: ReviewSource,
   file?: string | null,
+  page?: number,
 ): string {
-  const filename = reviewPatchFilename(source, file);
+  const filename = reviewPatchFilename(source, file, page);
   const workspace = workspacePath.trim();
   if (workspace.length === 0) return filename;
   const base = workspace.replace(/[\\/]+$/, '');

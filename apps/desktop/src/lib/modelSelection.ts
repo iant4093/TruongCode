@@ -1,4 +1,4 @@
-import type { AgentMode, EffortTarget, ModelFallbackInput, NewThreadSelection, SessionDetail, SessionDto, WorkspaceSnapshot } from '../contract';
+import type { AgentMode, EffortTarget, ModelFallbackInput, NewThreadSelection, PickerReceipt, SessionDetail, SessionDto, WorkspaceSnapshot } from '../contract';
 import { agentAvailable } from './agents';
 import { offersEffort, selectableVariants, type ModelEffort, type ModelPreset } from './modelPresets';
 import { sessionDescendants } from './sessionTree';
@@ -38,7 +38,36 @@ export function selectionDisabledReason(board: WorkbenchState): string | undefin
   )) return 'Finish the running turn first';
 }
 
-export function matchesReply(snapshot: WorkspaceSnapshot, target: EffortTarget, mode: AgentMode): boolean {
+const digest = /^[0-9a-f]{64}$/;
+
+/** Keep absence distinct from a failed or malformed native review. A
+ * session detail adopts a new owner but cannot replace the model catalog. */
+export function readPicker(
+  raw: WorkspaceSnapshot['picker'], previous?: WorkspaceSnapshot['picker'], detail = false,
+): WorkspaceSnapshot['picker'] {
+  if (raw === undefined && previous === undefined) return;
+  if (!raw || typeof raw !== 'object' || Object.keys(raw).length !== 2 ||
+      typeof raw.owner !== 'string' || !digest.test(raw.owner) ||
+      typeof raw.catalog !== 'string' || !digest.test(raw.catalog) ||
+      (detail && raw.catalog !== previous?.catalog)) return null;
+  return { owner: raw.owner, catalog: raw.catalog };
+}
+
+export function samePicker(a: WorkbenchState['picker'], b: WorkbenchState['picker']): boolean {
+  return a === b || (!!a && !!b && a.owner === b.owner && a.catalog === b.catalog);
+}
+
+export function pickerDisabledReason(board: WorkbenchState): string | undefined {
+  if (board.picker === null) return 'Refresh this chat before choosing a model';
+  return selectionDisabledReason(board);
+}
+
+export function matchesReply(
+  snapshot: WorkspaceSnapshot, target: EffortTarget, mode: AgentMode, picker?: PickerReceipt, restoring = false,
+): boolean {
+  const next = readPicker(snapshot.picker, picker);
+  if (next === null || next?.catalog !== picker?.catalog ||
+      (picker && !restoring && next?.owner === picker.owner)) return false;
   const busy = snapshot.busy && !(target.session_id === null && snapshot.running_session_id);
   return !busy && snapshot.mode === mode && snapshot.workspace_path === target.workspace &&
     primary(target.session_id, snapshot.session, mode) &&
@@ -53,6 +82,7 @@ export type SelectionRequest =
 export interface ModelSelection {
   request: SelectionRequest;
   fallback?: ModelFallbackInput;
+  picker?: PickerReceipt;
   target: EffortTarget;
   sessionCreatedAt: number | null;
   mode: AgentMode;
@@ -67,7 +97,8 @@ export function baseModel(board: WorkbenchState): string {
 }
 
 export function sameSelectionOwner(before: WorkbenchState, after: WorkbenchState): boolean {
-  return before.workspacePath === after.workspacePath && before.activeSessionId === after.activeSessionId &&
+  return samePicker(before.picker, after.picker) && before.workspacePath === after.workspacePath &&
+    before.activeSessionId === after.activeSessionId &&
     before.activeSession?.id === after.activeSession?.id &&
     before.activeSession?.created_at === after.activeSession?.created_at &&
     before.activeSession?.parent_id === after.activeSession?.parent_id &&
@@ -89,7 +120,7 @@ export function draftSelection(board: WorkbenchState, choice: DraftChoice | unde
     selection.effort = effort;
   }
   const pending: ModelSelection = {
-    request: { kind: 'restore', selection },
+    request: { kind: 'restore', selection }, picker: board.picker ?? undefined,
     target: { session_id: null, workspace: board.workspacePath, agent: board.agent, model: board.modelId },
     sessionCreatedAt: null, mode: board.mode, baseModel: baseModel(board), restoring: true,
   };
@@ -145,7 +176,7 @@ export function hasModelFallback(board: WorkbenchState): boolean {
   if (!fallback || board.workspacePath !== fallback.workspace || board.activeSessionId !== fallback.session ||
       board.activeSession?.created_at !== fallback.createdAt || board.activeSession.model_id !== fallback.saved ||
       board.agent !== 'build' || board.modelId !== fallback.displayed || board.streamingTurnId ||
-      selectionDisabledReason(board)) return false;
+      pickerDisabledReason(board)) return false;
   return !board.models.some((row) => row.id === fallback.saved) &&
     uniqueModel(board.models, fallback.displayed)?.provider === fallback.provider;
 }
@@ -167,7 +198,7 @@ export function ownsSelection(board: WorkbenchState, pending: ModelSelection): b
       (target.session_id !== null && !Number.isSafeInteger(sessionCreatedAt))) return false;
   if (board.activeSessionId !== target.session_id || board.workspacePath !== target.workspace ||
       board.modelId !== target.model || board.agent !== target.agent || board.mode !== mode ||
-      baseModel(board) !== pending.baseModel || selectionDisabledReason(board)) return false;
+      baseModel(board) !== pending.baseModel || !samePicker(board.picker, pending.picker) || pickerDisabledReason(board)) return false;
   if (pending.fallback) {
     const current = fallbackSelection(board, request);
     if (!current || pending.restoring || pending.fallback.created_at !== current.created_at ||
@@ -202,7 +233,8 @@ export function applySelection(
   snapshot: WorkspaceSnapshot,
 ): WorkbenchState {
   const { request, target, mode } = pending;
-  if (!ownsSelection(board, pending) || !matchesReply(snapshot, target, mode) ||
+  if (!ownsSelection(board, pending) || !matchesReply(snapshot, target, mode, pending.picker, pending.restoring) ||
+      (pending.picker && !consistentSessionRow(snapshot)) ||
       (snapshot.session?.created_at ?? null) !== pending.sessionCreatedAt) return board;
   const restored = request.kind === 'restore' ? request.selection : undefined;
   if (restored?.effective_model_id && snapshot.model_id !== restored.effective_model_id) return board;
@@ -234,6 +266,7 @@ export function applySelection(
   return {
     ...board,
     modelId: snapshot.model_id,
+    picker: snapshot.picker,
     modelFallback: undefined,
     draftModelId: changed ? undefined : base,
     agent,

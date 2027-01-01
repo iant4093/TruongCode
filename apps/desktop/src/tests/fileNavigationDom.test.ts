@@ -6553,3 +6553,349 @@ it('returns the same backward draft to its editor after Quick Open sequence or r
     expect(bridge.invoke.mock.calls.some(([name]) => name === 'send_prompt')).toBe(false);
   } finally { focus.mockRestore(); }
 });
+
+it.each(['escape', 'add', 'close'])('retains a backward source range through pure viewer moves before %s', async action => {
+  const saved = await mountFileHistory();
+  await pickerKey('Tab');
+  await activate('[data-path="src/first.rs"]');
+  const code = container.querySelector<HTMLElement>('.file-viewer-code')!;
+  const endpoint = (n: number) => document.createTreeWalker(
+    code.querySelector('[data-line="' + n + '"] .file-viewer-text')!, NodeFilter.SHOW_TEXT,
+  ).nextNode()!;
+  const first = endpoint(1), last = endpoint(3);
+  const selection = document.getSelection()!;
+  const second = container.querySelector<HTMLButtonElement>('.file-tab-label[aria-label="2"]')!;
+  const strip = second.closest<HTMLElement>('.file-tabs')!;
+  const previous = Object.getOwnPropertyDescriptor(document, 'elementFromPoint');
+  Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: () => strip });
+  onTestFinished(() => {
+    if (previous) Object.defineProperty(document, 'elementFromPoint', previous);
+    else Reflect.deleteProperty(document, 'elementFromPoint');
+  });
+  strip.getBoundingClientRect = () => new DOMRect(0, 0, 700, 36);
+  for (const cell of strip.querySelectorAll<HTMLElement>('.file-tab')) {
+    cell.getBoundingClientRect = () => new DOMRect([...strip.children].indexOf(cell) * 100, 0, 100, 36);
+  }
+  async function pointer(type: string, x: number) {
+    const event = new MouseEvent(type, {
+      clientX: x, clientY: 16, buttons: type === 'pointerup' ? 0 : 1, cancelable: true, bubbles: true,
+    });
+    Object.assign(event, { pointerId: 1, pointerType: 'mouse', isPrimary: true });
+    await act(async () => { second.dispatchEvent(event); });
+    return event;
+  }
+  await act(async () => {
+    code.focus();
+    selection.setBaseAndExtent(last, 2, first, 1);
+    document.dispatchEvent(new Event('selectionchange'));
+  });
+  const text = selection.toString();
+  expect(text).toContain('two');
+  expect(gutterSelection()).toEqual([1, 2, 3]);
+  for (const [x, to, index] of [[150, 283, 2], [250, 118, 1]]) {
+    await pointer('pointerdown', x);
+    expect((await pointer('mousedown', x)).defaultPrevented).toBe(true);
+    await pointer('pointermove', to);
+    await pointer('pointerup', to);
+    const files = loadFileTabs().find(x => x.workspace === saved.workspace && x.root === saved.root)!;
+    expect(files.paths[index]).toBe('2');
+    expect(files.active).toBe(saved.active);
+    expect(files.closed).toEqual(saved.closed);
+    expect(document.activeElement).toBe(code);
+    expect(container.querySelector('.file-viewer-code')).toBe(code);
+    expect(gutterSelection()).toEqual([1, 2, 3]);
+    expect(selection.anchorNode).toBe(last);
+    expect(selection.focusNode).toBe(first);
+    expect([selection.anchorOffset, selection.focusOffset, selection.toString()]).toEqual([2, 1, text]);
+  }
+  const add = '.file-context-bar > button';
+  if (action === 'add') {
+    await activate(add);
+    expect(container.querySelector('.composer-quote-text')?.getAttribute('title')).toBe('one\ntwo\nthree');
+    expect(container.querySelector<HTMLElement>('.composer-quote')?.dataset.quoteDetail).toBe('src/first.rs:1-3');
+  } else {
+    if (action === 'escape') {
+      await act(async () => code.focus());
+      expect(await localKey(code, 'Escape')).toBe(true);
+    } else {
+      await act(async () => second.focus());
+      expect(await localKey(second, 'Delete')).toBe(true);
+      expect(loadFileTabs().find(x => x.root === saved.root && x.workspace === saved.workspace)?.closed[0]).toBe('2');
+    }
+    expect(selection.isCollapsed).toBe(true);
+    expect(gutterSelection()).toEqual([]);
+    expect(container.querySelector('.file-viewer-code')).toBe(code);
+    expect(container.querySelector<HTMLButtonElement>(add)?.disabled).toBe(true);
+    expect(container.querySelector('.composer-quote')).toBeNull();
+  }
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith(saved.active);
+  expect(bridge.invoke.mock.calls.some(([name]) => name === 'send_prompt')).toBe(false);
+});
+
+it('keeps the focused label and a logical source range on successive keyboard moves', async () => {
+  const saved = await mountFileHistory();
+  await pickerKey('Tab');
+  await activate('[data-path="src/first.rs"]');
+  const second = container.querySelector<HTMLButtonElement>('.file-tab-label[aria-label="2"]')!;
+  await activate('[aria-label="Select line 2"]');
+  await activate('[aria-label="Select line 3"]', 'click', { shiftKey: true });
+  await act(async () => second.focus());
+  for (const [direction, index] of [['ArrowRight', 2], ['ArrowLeft', 1]] as const) {
+    expect(await localKey(second, direction, { altKey: true })).toBe(true);
+    const files = loadFileTabs().find(x => x.workspace === saved.workspace && x.root === saved.root)!;
+    expect(files.paths[index]).toBe('2');
+    expect(files.active).toBe(saved.active);
+    expect(files.closed).toEqual(saved.closed);
+    expect(document.activeElement).toBe(second);
+    expect(gutterSelection()).toEqual([2, 3]);
+  }
+  await activate('.file-context-bar > button');
+  expect(container.querySelector('.composer-quote-text')?.getAttribute('title')).toBe('two\nthree');
+  expect(container.querySelector<HTMLElement>('.composer-quote')?.dataset.quoteDetail).toBe('src/first.rs:2-3');
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith(saved.active);
+  expect(bridge.invoke.mock.calls.some(([name]) => name === 'send_prompt')).toBe(false);
+});
+
+it('returns to the visible active file when Delete removes a distant label after its menu closes', async () => {
+  const saved = await mountFileHistory();
+  await pickerKey('Tab');
+  await activate('[data-path="src/first.rs"]');
+  const selector = '.file-tab-label[aria-label="6"]';
+  const closing = container.querySelector<HTMLButtonElement>(selector)!;
+  const active = container.querySelector<HTMLButtonElement>('.file-tab-label[aria-selected=true]')!;
+  const code = container.querySelector('.file-viewer-code')!;
+  const list = closing.closest<HTMLElement>('.file-tabs')!;
+  Object.defineProperty(list, 'clientWidth', { value: 200 });
+  list.getBoundingClientRect = () => new DOMRect(0, 0, 200, 28);
+  for (const cell of list.querySelectorAll<HTMLElement>('.file-tab')) {
+    cell.getBoundingClientRect = () => new DOMRect([...list.children].indexOf(cell) * 100 - list.scrollLeft, 0, 100, 28);
+  }
+  list.scrollLeft = 500;
+  list.dispatchEvent(new Event('scroll'));
+  await activate(selector, 'contextmenu');
+  expect(getContextMenuRequest()?.anchor).toBe(closing);
+  await act(async () => {
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  });
+  expect(document.activeElement).toBe(closing);
+  expect(list.scrollLeft).toBe(500);
+  expect(await localKey(closing, 'Delete')).toBe(true);
+  expect(closing.isConnected).toBe(false);
+  expect(document.activeElement).toBe(active);
+  expect(active.parentElement!.getBoundingClientRect().left).toBeGreaterThanOrEqual(-1);
+  expect(await localKey(active, 'Delete', { repeat: true })).toBe(true);
+  expect(loadFileTabs()[0]).toEqual({
+    ...saved, paths: saved.paths.filter(p => p !== '6'), closed: ['6', ...saved.closed],
+  });
+  expect(container.querySelector('.file-viewer-code')).toBe(code);
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith(saved.active);
+});
+
+function fileTabCursor() {
+  const tab = container.querySelector<HTMLButtonElement>('.file-tab-label[aria-selected=true]')!;
+  const strip = tab.closest<HTMLElement>('.file-tabs')!;
+  const frame = container.querySelector<HTMLElement>('.file-viewer-code-wrap')!;
+  strip.getBoundingClientRect = () => new DOMRect(0, 0, 360, 28);
+  tab.parentElement!.getBoundingClientRect = () => new DOMRect(4 - strip.scrollLeft, 0, 110, 28);
+  frame.getBoundingClientRect = () => new DOMRect(0, 80, 360, 240);
+  const row = (n: number) => frame.querySelector<HTMLButtonElement>('[data-line="' + n + '"] button')!;
+  expect(tab.getAttribute('aria-keyshortcuts')).toContain('ArrowDown');
+  expect(tab.getAttribute('aria-description')).toContain('current source line');
+  return { tab, strip, frame, row };
+}
+
+it('moves from the selected file tab to the roving line without selecting it or replacing a range', async () => {
+  const saved = await mountFileHistory();
+  await pickerKey('Tab');
+  await activate('[data-path="src/first.rs"]');
+  const { tab, row } = fileTabCursor();
+  expect(document.activeElement).toBe(tab);
+  expect(await localKey(tab, 'ArrowDown')).toBe(true);
+  expect(document.activeElement).toBe(row(1));
+  expect(gutterSelection()).toEqual([]);
+  expect(await localKey(row(1), 'ArrowDown', { shiftKey: true })).toBe(true);
+  expect(gutterSelection()).toEqual([1, 2]);
+  act(() => tab.focus());
+  expect(await localKey(tab, 'ArrowDown')).toBe(true);
+  expect(document.activeElement).toBe(row(2));
+  expect(gutterSelection()).toEqual([1, 2]);
+  expect(await localKey(row(2), 'ArrowDown', { shiftKey: true })).toBe(true);
+  expect(gutterSelection()).toEqual([1, 2, 3]);
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith(saved.active);
+  expect(container.querySelector('.composer-quote, [data-source-editor]')).toBeNull();
+});
+
+it('keeps the explicit line and only takes a fresh unmodified key from the visible owning tab', async () => {
+  await linkedSourceTabs();
+  const { tab, strip, frame, row } = fileTabCursor();
+  const other = container.querySelector<HTMLButtonElement>(sourceTabB)!;
+  expect(other.getAttribute('aria-keyshortcuts')).not.toContain('ArrowDown');
+  act(() => other.focus());
+  expect(await localKey(other, 'ArrowDown')).toBe(false);
+  expect(await localKey(tab, 'ArrowDown')).toBe(false);
+  expect(document.activeElement).toBe(other);
+  act(() => tab.focus());
+  for (const init of [{ isComposing: true }, { keyCode: 229 }, { shiftKey: true },
+    { altKey: true }, { ctrlKey: true }, { metaKey: true }]) {
+    expect(await localKey(tab, 'ArrowDown', init)).toBe(false);
+    expect(document.activeElement).toBe(tab);
+  }
+  const cell = tab.parentElement!;
+  cell.scrollIntoView = vi.fn();
+  strip.scrollLeft = 140;
+  expect(await localKey(tab, 'ArrowDown')).toBe(true);
+  expect(cell.scrollIntoView).toHaveBeenCalledExactlyOnceWith({ block: 'nearest', inline: 'nearest' });
+  expect(document.activeElement).toBe(tab);
+  strip.scrollLeft = 0;
+  expect(await localKey(tab, 'ArrowDown', { repeat: true })).toBe(true);
+  expect(document.activeElement).toBe(tab);
+  const cellBounds = cell.getBoundingClientRect;
+  cell.getBoundingClientRect = () => new DOMRect(0, -70, 110, 28);
+  await localKey(tab, 'ArrowDown');
+  expect(document.activeElement).toBe(tab);
+  cell.getBoundingClientRect = cellBounds;
+  frame.hidden = true;
+  await localKey(tab, 'ArrowDown');
+  expect(document.activeElement).toBe(tab);
+  frame.hidden = false;
+  const bounds = frame.getBoundingClientRect;
+  frame.getBoundingClientRect = () => new DOMRect(0, -410, 300, 150);
+  await localKey(tab, 'ArrowDown');
+  expect(document.activeElement).toBe(tab);
+  frame.getBoundingClientRect = bounds;
+  expect(await localKey(tab, 'ArrowDown')).toBe(true);
+  expect(document.activeElement).toBe(row(2));
+  expect(linkedRows()).toEqual(['2', '3']);
+  expect(gutterSelection()).toEqual([]);
+  expect(bridge.read).toHaveBeenCalledTimes(2);
+});
+
+it('enters a verified passive link once and follows later deliberate cursor moves on repeated transfers', async () => {
+  await linkedSourceTabs();
+  await activate(sourceTabB);
+  await settleCommentFingerprint(() => activate(sourceTabA));
+  const { tab, row, frame } = fileTabCursor();
+  expect(document.activeElement).toBe(tab);
+  expect(linkedRows()).toEqual(['2', '3']);
+  expect(row(1).tabIndex).toBe(0);
+  const moveFromTab = async (line: number) => {
+    act(() => tab.focus());
+    expect(await localKey(tab, 'ArrowDown')).toBe(true);
+    expect(document.activeElement).toBe(row(line));
+    expect(row(line).tabIndex).toBe(0);
+    expect(frame.querySelectorAll('button[tabindex="0"]')).toHaveLength(1);
+    expect(frame.querySelector('.file-viewer-code')?.getAttribute('data-source-cursor')).toBe(String(line));
+    expect(gutterSelection()).toEqual([]);
+    expect(linkedRows()).toEqual(['2', '3']);
+  };
+  await moveFromTab(2);
+  expect(await localKey(row(2), 'ArrowDown')).toBe(true);
+  await moveFromTab(3);
+  expect(await localKey(row(3), 'Home')).toBe(true);
+  await moveFromTab(1);
+  await moveFromTab(1);
+  expect(bridge.read).toHaveBeenCalledTimes(4);
+});
+
+it.each(['edit', 'replace', 'refresh', 'move first'] as const)(
+  'never replays a passive file marker over a changed target or intentional navigation (%s)', async reason => {
+    await linkedSourceTabs();
+    await activate(sourceTabB);
+    const next = source('src/sample.rs');
+    if (reason === 'edit') bridge.read.mockResolvedValueOnce({ ...next,
+      content: 'one\nsix\nthree\n', copy_ticket: snapshotTicket });
+    if (reason === 'replace') bridge.read.mockResolvedValueOnce(next);
+    await settleCommentFingerprint(() => activate(sourceTabA));
+    if (reason === 'refresh' || reason === 'move first') expect(linkedRows()).toEqual(['2', '3']);
+    if (reason === 'refresh') {
+      let finish!: (value: WorkspaceFileContent) => void;
+      bridge.read.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+      await activate('[data-refresh-file]');
+      const label = container.querySelector<HTMLButtonElement>(sourceTabA)!;
+      expect(label.getAttribute('aria-keyshortcuts')).not.toContain('ArrowDown');
+      act(() => label.focus());
+      await localKey(label, 'ArrowDown');
+      expect(document.activeElement).toBe(label);
+      await act(async () => finish({ ...next, copy_ticket: snapshotTicket }));
+    }
+    const { tab, row } = fileTabCursor();
+    if (reason === 'move first') {
+      act(() => row(1).focus());
+      expect(await localKey(row(1), 'End')).toBe(true);
+      expect(document.activeElement).toBe(row(3));
+    } else expect(linkedRows()).toEqual([]);
+    act(() => tab.focus());
+    expect(await localKey(tab, 'ArrowDown')).toBe(true);
+    expect(document.activeElement).toBe(row(reason === 'move first' ? 3 : 1));
+    expect(gutterSelection()).toEqual([]);
+    expect(bridge.read).toHaveBeenCalledTimes(reason === 'refresh' ? 5 : 4);
+  },
+);
+
+it.each(['collapse', 'replace'])('preserves native source selection unless a new one wins focus (%s)', async reason => {
+  const saved = await mountFileHistory();
+  await pickerKey('Tab');
+  await activate('[data-path="src/first.rs"]');
+  const { tab, row } = fileTabCursor();
+  const selection = document.getSelection()!;
+  const endpoint = (n: number) => document.createTreeWalker(
+    row(n).nextElementSibling!, NodeFilter.SHOW_TEXT,
+  ).nextNode()!;
+  const first = endpoint(1), last = endpoint(3);
+  await act(async () => {
+    selection.setBaseAndExtent(last, 2, first, 1);
+    document.dispatchEvent(new Event('selectionchange'));
+  });
+  expect(gutterSelection()).toEqual([1, 2, 3]);
+  const text = selection.toString();
+  row(3).addEventListener('focus', () => {
+    if (reason === 'collapse') selection.removeAllRanges();
+    else selection.setBaseAndExtent(first, 0, first, 3);
+  }, { once: true });
+  expect(await localKey(tab, 'ArrowDown')).toBe(true);
+  expect(document.activeElement).toBe(row(3));
+  expect(selection.anchorNode).toBe(reason === 'collapse' ? last : first);
+  expect(selection.focusNode).toBe(first);
+  expect([selection.anchorOffset, selection.focusOffset, selection.toString()])
+    .toEqual(reason === 'collapse' ? [2, 1, text] : [0, 3, 'one']);
+  expect(bridge.read).toHaveBeenCalledExactlyOnceWith(saved.active);
+});
+
+it('retires the tab to source shortcut while a new read, Find or a nested file picker owns the viewer', async () => {
+  const saved = await mountFileHistory();
+  await pickerKey('Tab');
+  await activate('[data-path="src/first.rs"]');
+  const { tab } = fileTabCursor();
+  await pickerKey('p');
+  const field = container.querySelector<HTMLInputElement>('.quick-open-input')!;
+  expect(document.activeElement).toBe(field);
+  expect(tab.getAttribute('aria-keyshortcuts')).not.toContain('ArrowDown');
+  await localKey(tab, 'ArrowDown');
+  expect(document.activeElement).toBe(field);
+  await localKey(field, 'Escape');
+  await act(async () => { await new Promise<void>(resolve => requestAnimationFrame(() => resolve())); });
+  act(() => tab.focus());
+  await pickerKey('f');
+  expect(tab.getAttribute('aria-keyshortcuts')).not.toContain('ArrowDown');
+  const find = document.activeElement as HTMLInputElement;
+  expect(find.tagName).toBe('INPUT');
+  await localKey(tab, 'ArrowDown');
+  expect(document.activeElement).toBe(find);
+  await localKey(find, 'Escape');
+  let finish!: (value: WorkspaceFileContent) => void;
+  bridge.read.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  await activate('.file-tab-label[aria-label="2"]');
+  const next = container.querySelector<HTMLButtonElement>('.file-tab-label[aria-selected=true]')!;
+  expect(next.getAttribute('aria-label')).toBe('2');
+  expect(next.getAttribute('aria-keyshortcuts')).not.toContain('ArrowDown');
+  act(() => next.focus());
+  await localKey(tab, 'ArrowDown');
+  await localKey(next, 'ArrowDown');
+  expect(document.activeElement).toBe(next);
+  await act(async () => finish(source('2')));
+  expect(document.activeElement).toBe(next);
+  expect(fileTabCursor().tab).toBe(next);
+  expect(await localKey(next, 'ArrowDown')).toBe(true);
+  expect(document.activeElement).toBe(fileTabCursor().row(1));
+  expect(bridge.read.mock.calls).toEqual([[saved.active], ['2']]);
+});

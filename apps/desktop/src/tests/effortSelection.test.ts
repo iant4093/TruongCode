@@ -631,3 +631,27 @@ describe('desktop reasoning controls', () => {
     expect(draftAt(loadWorkspaceDrafts(), target.workspace)?.choice).toEqual(meta);
   });
 });
+
+describe('rendered reasoning receipts', () => {
+  it('binds each choice to the latest applied reply while preserving the original effort target', async () => {
+    const picker = { owner: 'a'.repeat(64), catalog: 'b'.repeat(64) };
+    const selected = { ...picker, owner: 'c'.repeat(64) };
+    const board = stateFromSnapshot({ ...custom, picker });
+    const request = { ...effortOwner(board), effort: 'low' as const };
+    bridge.invoke.mockReset().mockResolvedValue({ ...reply, picker: selected });
+    const result = await setReasoningEffort(request.effort, request.target, request.picker);
+    expect(bridge.invoke.mock.calls).toEqual([['set_reasoning_effort', { effort: 'low', target, picker }]]);
+    expect(ownsEffortSelection(board, request)).toBe(true);
+    expect(ownsEffortSelection(board, selection)).toBe(false);
+    for (const bad of [null, undefined, picker, { ...selected, catalog: 'd'.repeat(64) }]) {
+      expect(applyEffortSelection(board, request, { ...reply, picker: bad })).toBe(board);
+    }
+    const moved = stateFromSnapshot({ ...custom, picker: { ...picker, catalog: 'd'.repeat(64) } }, board);
+    expect(ownsEffortSelection(moved, request)).toBe(false);
+    expect(applyEffortSelection(moved, request, result)).toBe(moved);
+    const updated = applyEffortSelection(board, request, result);
+    expect(updated.reasoningEffort).toBe('low');
+    expect(effortOwner(updated).picker).toEqual(selected);
+    expect(ownsEffortSelection(updated, request)).toBe(false);
+  });
+});

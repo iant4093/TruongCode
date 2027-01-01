@@ -2,6 +2,7 @@
 import { act, createElement, type ComponentProps } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { FileSource, type FileSelectionCommand } from '../components/FileSource';
 import { FileViewer } from '../components/FileViewer';
 import type { FileTabControls } from '../components/FileTabsBar';
 import type { WorkspaceFileContent } from '../contract';
@@ -685,3 +686,69 @@ it('measures matches across soft breaks in long table cells without splitting a 
     ranges.mockRestore();
   }
 });
+
+it('keeps gutter selection through a tab reorder without renewing delayed selection commands', () => {
+  const issued: FileSelectionCommand[] = [];
+  const commands = { shortcut: 'F2', matches: (e: KeyboardEvent) => e.key === 'F2', current: () => true };
+  let live = 0;
+  const show = (order: number) => act(() => root.render(createElement('div', { className: 'file-viewer-panel' },
+    createElement(FileSource, {
+      file, context: { ...context, commands }, currentSource: () => live === order,
+      sameReadAfterMove: () => live > order, onSelectionCommands: (command) => { if (command) issued.push(command); },
+    }))));
+  show(live);
+  click('[aria-label="Select line 2"]');
+  expect(key('F2').defaultPrevented).toBe(true);
+  expect(issued[0].current()).toBe(true);
+  show(++live);
+  expect(get('.file-viewer-line[data-selected]').dataset.line).toBe('2');
+  expect(issued[0].current()).toBe(false);
+  issued[0].add();
+  expect(onAdd).not.toHaveBeenCalled();
+  expect(key('F2').defaultPrevented).toBe(true);
+  expect(issued).toHaveLength(2);
+  expect(issued[1].current()).toBe(true);
+  issued[1].add();
+  expect(onAdd).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ detail: 'src/notes.txt:2', text: 'other' }));
+});
+
+it.each(['file', 'ticket', 'suspension', 'root', 'workspace', 'replacement'])(
+  'rejects same-byte source range transfer across %s changes', reason => {
+    const other = 'other.txt';
+    const order = [file.path, other];
+    let live = 0;
+    const original = { ...file, copy_ticket: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' };
+    const next = reason === 'file' ? { ...original } : reason === 'ticket'
+      ? { ...original, copy_ticket: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' } : original;
+    const before = {
+      file: original, fileContext: context, tabs: { ...tabs, tabs: { ...tabs.tabs, paths: order } },
+      currentFile: () => live === 0, sameReadAfterMove: () => ['file', 'ticket', 'suspension'].includes(reason),
+    };
+    render(before);
+    const code = get('.file-viewer-code');
+    const line = get('.file-viewer-text').firstChild!;
+    const native = document.getSelection()!;
+    act(() => {
+      code.focus();
+      native.setBaseAndExtent(line, 3, line, 1);
+      document.dispatchEvent(new Event('selectionchange'));
+    });
+    expect(native.toString()).toBe('or');
+    expect(get('.file-viewer-line[data-selected]').dataset.line).toBe('1');
+    if (reason === 'suspension') render({ ...before, suspended: true });
+    live = 1;
+    render({
+      ...before, file: next, currentFile: () => live === 1,
+      tabs: { ...tabs, tabs: { ...tabs.tabs,
+        root: reason === 'root' ? 'another' : tabs.tabs.root,
+        workspace: reason === 'workspace' ? '/other' : tabs.tabs.workspace,
+        paths: [...order].reverse(),
+      } },
+    });
+    expect(native.isCollapsed).toBe(true);
+    expect(get('.file-viewer-line[data-selected]')).toBeNull();
+    expect((get('.file-context-bar > button') as HTMLButtonElement).disabled).toBe(true);
+    key('L', { ctrlKey: true, shiftKey: true, code: 'KeyL' });
+    expect(onAdd).not.toHaveBeenCalled();
+  },
+);

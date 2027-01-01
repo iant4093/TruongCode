@@ -49,7 +49,7 @@ beforeEach(() => {
   native.invoke.mockReset().mockImplementation(async (command, args) => {
     switch (command) {
       case 'bootstrap': return start;
-      case 'set_model': return native.change(args);
+      case 'set_model': case 'set_agent': return native.change(args);
       case 'load_session': return { ...initial, session: other };
       case 'get_session_archives': return {};
       case 'get_composer_menu': return { files: [], commands: [], skills: [], mcp_prompts: [] };
@@ -173,4 +173,115 @@ it('explains a known fallback by the picker and clears it only after a confirmed
   expect(get(trigger).hasAttribute('aria-describedby')).toBe(false);
   expect(loadRecentModels()).toEqual([route]);
   expect(native.invoke.mock.calls.some(([name]) => name === 'send_prompt')).toBe(false);
+});
+
+it('keeps the native owner and fallback separate, replacing the owner only after confirmation', async () => {
+  const picker = { owner: 'a'.repeat(64), catalog: 'b'.repeat(64) };
+  const saved = { ...owner, model_id: 'private/removed' };
+  start = { ...initial, picker, base_model_id: active.id, session: saved, sessions: [saved, other] };
+  const fresh = { ...picker, owner: 'c'.repeat(64) };
+  native.change.mockResolvedValueOnce({ ...initial, picker, base_model_id: active.id })
+    .mockResolvedValueOnce({ ...initial, picker: fresh, base_model_id: active.id })
+    .mockResolvedValueOnce({ ...accepted, picker: { ...picker, owner: 'd'.repeat(64) } });
+  await mount();
+  const row = '[data-model-id="' + active.id + '"]';
+  for (let i = 0; i < 2; i++) {
+    await click(trigger);
+    await click(row);
+    expect(native.change).toHaveBeenNthCalledWith(i + 1, {
+      modelId: active.id, picker,
+      target: { workspace: start.workspace_path, session_id: saved.id, agent: 'build', model: active.id },
+      fallback: { created_at: saved.created_at, saved_model: saved.model_id, provider: active.provider },
+    });
+    expect(!!get('[id$="-model-fallback"]')).toBe(i === 0);
+  }
+  await click(trigger);
+  await click(entry);
+  expect(native.change).toHaveBeenNthCalledWith(3, {
+    modelId: route.id, picker: fresh,
+    target: { workspace: start.workspace_path, session_id: owner.id, agent: 'build', model: active.id },
+  });
+  expect(get(trigger).title).toContain('Updated model');
+});
+
+it('refreshes the mode receipt after Enable editing before allowing a fresh choice', async () => {
+  const picker = { owner: 'a'.repeat(64), catalog: 'b'.repeat(64) };
+  const plan = { ...owner, mode: 'plan' as const };
+  start = { ...initial, picker, mode: 'plan', session: plan, sessions: [plan, other] };
+  await mount();
+  const fresh = { ...picker, owner: 'c'.repeat(64) };
+  start = { ...initial, picker: fresh };
+  let finish!: (snapshot: WorkspaceSnapshot) => void;
+  native.invoke.mockResolvedValueOnce('build').mockReturnValueOnce(new Promise<WorkspaceSnapshot>(resolve => { finish = resolve; }));
+  await click('.composer-enable-editing');
+  expect(native.invoke).toHaveBeenCalledWith('switch_mode', { mode: 'build', expectedSessionId: owner.id });
+  expect(get(trigger).disabled).toBe(true);
+  await act(async () => finish(start));
+  native.change.mockResolvedValueOnce({ ...accepted, picker: { ...picker, owner: 'd'.repeat(64) } });
+  await click(trigger);
+  await click(entry);
+  expect(native.change).toHaveBeenCalledWith({
+    modelId: route.id, picker: fresh,
+    target: { workspace: start.workspace_path, session_id: owner.id, agent: 'build', model: active.id },
+  });
+  expect(get(trigger).title).toContain('Updated model');
+});
+
+it('fetches the inventory for a new chat detail before exposing choices from another catalog', async () => {
+  const picker = { owner: 'a'.repeat(64), catalog: 'b'.repeat(64) };
+  const fresh = { owner: 'c'.repeat(64), catalog: 'd'.repeat(64) };
+  start = { ...initial, picker };
+  await mount();
+  const before = native.invoke.mock.calls.filter(([name]) => name === 'bootstrap').length;
+  start = { ...initial, picker: fresh, session: other };
+  native.invoke.mockResolvedValueOnce(start);
+  await click('.session-row[data-session-id="' + other.id + '"]');
+  expect(native.invoke.mock.calls.filter(([name]) => name === 'bootstrap')).toHaveLength(before + 1);
+  const moved = { ...other, model_id: route.id };
+  native.change.mockResolvedValueOnce({
+    ...accepted, session: moved, sessions: [owner, moved], picker: { ...fresh, owner: 'e'.repeat(64) },
+  });
+  await click(trigger);
+  await click(entry);
+  expect(native.change).toHaveBeenCalledWith({
+    modelId: route.id, picker: fresh,
+    target: { workspace: start.workspace_path, session_id: other.id, agent: 'build', model: active.id },
+  });
+  expect(get(trigger).title).toContain('Updated model');
+});
+
+it('shows a stale primary reply only while the same selection still owns this chat', async () => {
+  const picker = { owner: '1'.repeat(64), catalog: '2'.repeat(64) };
+  start = { ...initial, picker, base_model_id: active.id, agents: [{
+    name: 'writer', description: 'Writer', scope: 'global', mode: 'primary', model: null, tools: 'all',
+  }] };
+  const reply = { ...start, agent: 'writer' };
+  let finish!: (value: WorkspaceSnapshot) => void;
+  native.change.mockResolvedValueOnce(reply)
+    .mockResolvedValueOnce({ ...reply, picker: { ...picker, owner: '3'.repeat(64) } })
+    .mockReturnValueOnce(new Promise<WorkspaceSnapshot>(resolve => { finish = resolve; }));
+  await mount();
+  const choose = async (id: string) => {
+    await click('.composer-agent-trigger');
+    await click('[data-agent-option="' + id + '"]');
+  };
+  await choose('writer');
+  expect(native.change).toHaveBeenCalledWith({
+    agentId: 'writer', picker,
+    target: { workspace: start.workspace_path, session_id: owner.id, agent: 'build', model: active.id },
+  });
+  expect(get('.composer-agent-trigger').dataset.agent).toBe('build');
+  expect(notices()).toContain('The chat or agent changed. Choose the agent again.');
+  await choose('writer');
+  expect(get('.composer-agent-trigger').dataset.agent).toBe('writer');
+  await choose('build');
+  expect(native.change).toHaveBeenLastCalledWith({
+    agentId: 'build', picker: { ...picker, owner: '3'.repeat(64) },
+    target: { workspace: start.workspace_path, session_id: owner.id, agent: 'writer', model: active.id },
+  });
+  await click('.session-row[data-session-id="' + other.id + '"]');
+  expect(native.invoke).toHaveBeenCalledWith('load_session', expect.objectContaining({ sessionId: other.id }));
+  const prior = notices();
+  await act(async () => finish(reply));
+  expect(notices()).toBe(prior);
 });

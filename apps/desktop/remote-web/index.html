@@ -241,6 +241,7 @@
               <button type="button" id="modelChip" class="chip chip-model" aria-haspopup="dialog" aria-expanded="false" aria-label="Choose model">
                 <svg class="icon chip-lead" aria-hidden="true"><use href="#i-cpu" /></svg>
                 <span id="modelChipLabel" class="chip-label">Model</span>
+                <span id="modelFallbackChip" class="model-fallback-chip" hidden>Review</span>
                 <svg class="icon chip-chevron" aria-hidden="true"><use href="#i-chevron-down" /></svg>
               </button>
               <button type="button" id="variantChip" class="chip chip-variant" aria-haspopup="dialog" aria-expanded="false" aria-label="Reasoning effort" hidden>
@@ -273,6 +274,19 @@
             <div class="composer-dock" id="composerDock">
               <div class="composer-wrap">
               <form id="composer" class="composer" novalidate>
+                <div id="draftNotice" class="draft-notice" hidden>
+                  <div class="draft-row">
+                    <span role="status" id="draftStatus"></span>
+                    <button type="button" class="button" id="draftReview" aria-controls="draftCopies" aria-expanded="false">Review</button>
+                  </div>
+                  <div id="draftCopies" hidden>
+                    <pre id="draftStored" dir="auto" tabindex="0" aria-label="Saved draft"></pre>
+                    <div class="draft-row">
+                      <span id="draftOrder">Saved text goes first.</span>
+                      <button type="button" class="button" id="draftCombine">Combine drafts</button>
+                    </div>
+                  </div>
+                </div>
                 <label class="sr-only" for="promptInput">Message TruongCode</label>
                 <textarea
                   id="promptInput"
@@ -377,7 +391,8 @@
             <p id="modelEmpty" class="sheet-empty" hidden>No models match that search.</p>
           </div>
           <div id="modelError" class="form-error sheet-error" role="alert" hidden></div>
-          <p class="sheet-foot">Models come from your local TruongCode catalog. Switching models resets the reasoning effort.</p>
+          <p id="modelFallbackNotice" class="sheet-foot model-fallback-notice" hidden>The saved model is unavailable. “Use for this chat” keeps your reasoning effort.</p>
+          <p id="modelFoot" class="sheet-foot">Models come from your local TruongCode catalog. Switching models resets the reasoning effort.</p>
         </div>
       </div>
 

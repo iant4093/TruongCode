@@ -38724,6 +38724,7 @@ mod opencode_export;
 mod opencode_settings;
 mod permission_feedback;
 mod permission_settings;
+mod picker_owner;
 mod project_approvals;
 mod project_models;
 mod provider_models;

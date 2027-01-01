@@ -566,7 +566,7 @@ export function selectedSourceRange(root: HTMLElement): SourceRange | null {
 export function FileSource({
   file, context, initialLine, initialColumn, initialEndLine, suspended, find, wrapLines = false, commentsReady,
   onSelectionCommands, symbolJump, onCommentOpen, passiveJump, tabReference, currentSource, sourceEscape,
-  readRevision, refreshing, tabPosition,
+  readRevision, refreshing, tabPosition, sameReadAfterMove, focusCursor,
 }: {
   file: WorkspaceFileContent;
   context?: FileContextActions;
@@ -577,7 +577,9 @@ export function FileSource({
   tabReference?: SourceFind['reference'];
   tabPosition?: { left: number; top: number };
   currentSource?: () => boolean;
+  sameReadAfterMove?: () => boolean;
   sourceEscape?: Ref<SourceEscape>;
+  focusCursor?: Ref<() => boolean>;
   readRevision?: number;
   refreshing?: boolean;
   onSelectionCommands?: (command: FileSelectionCommand | null) => void;
@@ -773,16 +775,37 @@ export function FileSource({
     (button ?? row).focus({ preventScroll: true });
   }, [symbolJump]);
   const activeSelection = useRef<SourceRange | null>(null);
-  const selectionOwner = useRef<{ selection: SourceRange; read: symbol; current?: () => boolean } | null>(null);
+  const selectionOwner = useRef<{
+    selection: SourceRange; read: symbol; current?: () => boolean; afterMove?: () => boolean;
+  } | null>(null);
   useLayoutEffect(() => {
     // A replacement snapshot can have the same path, text and line numbers.
-    selectionOwner.current = selection ? { selection, read, current: currentSource } : null;
+    selectionOwner.current = selection ? { selection, read, current: currentSource, afterMove: sameReadAfterMove } : null;
   }, [selection]);
   const previousRead = useRef(read);
   useLayoutEffect(() => {
     const replaced = previousRead.current !== read;
     previousRead.current = read;
-    if (!replaced && !(selection && currentRead() && selectionOwner.current?.current?.() === false)) return;
+    if (!replaced) {
+      const owner = selectionOwner.current;
+      if (!selection || !owner) return;
+      if (suspended) owner.afterMove = undefined;
+      if (!currentRead()) return;
+      if (owner.current?.() !== false) {
+        owner.afterMove = sameReadAfterMove;
+        return;
+      }
+      // A tab move changes the command owner but neither the read nor
+      // the DOM. Keep only an uninterrupted range still in this source.
+      if (owner.selection === selection && owner.read === read && owner.afterMove?.() &&
+          root.current && sourceReady()) {
+        const native = selectedSourceRange(root.current);
+        if (selection.gutterFile === file || (native?.anchor === start && native.focus === end)) {
+          selectionOwner.current = { selection, read, current: currentSource, afterMove: sameReadAfterMove };
+          return;
+        }
+      }
+    }
     // Keep the source and any comment editor mounted. Only retire ranges
     // from this code surface, never a field selection or another pane.
     if (root.current && selectedSourceRange(root.current)) document.getSelection()?.removeAllRanges();
@@ -905,6 +928,31 @@ export function FileSource({
   function sameGutterOwner() {
     return gutterReady() && context?.comments?.project?.current() !== false;
   }
+
+  // A verified passive link remains a marker on load. The first explicit
+  // transfer may choose it, then this read's own navigation takes priority.
+  const [navigatedRead, setNavigatedRead] = useState<symbol>();
+  const entryLine = navigatedRead !== read && linked && jump ? jump : cursor;
+
+  // The selected tab can return to the roving gutter without replaying a
+  // link, selecting a line or searching the DOM for a virtualized row.
+  useImperativeHandle(focusCursor, () => () => {
+    const frame = root.current?.parentElement;
+    if (!frame || !currentRead() || !gutterReady() || !document.hasFocus()) return false;
+    const bounds = frame.getBoundingClientRect();
+    if (!bounds.width || !bounds.height || bounds.bottom <= 0 || bounds.right <= 0 ||
+        bounds.top >= window.innerHeight || bounds.left >= window.innerWidth) return false;
+    const target = sourceRow(root.current, entryLine)?.querySelector('button');
+    if (!target || gutterLine(target) !== entryLine || getComputedStyle(target).visibility !== 'visible' ||
+        (entryLine === cursor ? target.tabIndex !== 0 : !target.parentElement?.hasAttribute('data-jump'))) return false;
+    target.focus({ preventScroll: true });
+    if (document.activeElement !== target || !currentRead()) return false;
+    setNavigatedRead(read);
+    setCursor(entryLine);
+    target.scrollIntoView?.({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+    revealGutterText(target);
+    return true;
+  });
 
   // Let the viewer handle an unselected file and all its other controls.
   // A focused range belongs to this mounted source alone, including a
@@ -1044,6 +1092,7 @@ export function FileSource({
     if (event.shiftKey && next !== line) {
       setSelection({ anchor: selection?.anchor ?? line, focus: next, gutterFile: file });
     }
+    setNavigatedRead(read);
     setCursor(next);
     target.focus({ preventScroll: true });
     // A second Home/End can have the same focus after a wheel scroll.
@@ -1167,7 +1216,10 @@ export function FileSource({
 
   function ownsSelection() {
     const owner = selectionOwner.current;
-    return !!owner && owner.selection === selection && currentRead() && owner.read === read && owner.current?.() !== false;
+    // Also check the initiating render. A retained range does not renew
+    // a command captured before an order change.
+    return !!owner && owner.selection === selection && currentRead() && owner.read === read &&
+      currentSource?.() !== false && owner.current?.() !== false;
   }
   function currentSelection() {
     return activeSelection.current === selection && ownsSelection();
@@ -1251,7 +1303,7 @@ export function FileSource({
       )}
       <div className="file-viewer-code-wrap">
         <div ref={root} className={wrapLines ? 'file-viewer-code is-wrapped' : 'file-viewer-code'}
-          data-source-cursor={selection?.focus ?? (find && activeHit) ?? linked?.line ?? cursor}
+          data-source-cursor={selection?.focus ?? (find && activeHit) ?? entryLine}
           data-gutter-window={windowGutter || undefined}
           role="region" aria-label={'Contents of ' + file.path} aria-description={reference}
           data-source-column={column}

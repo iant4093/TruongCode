@@ -1,9 +1,10 @@
-import type { AgentMode, EffortTarget, ReasoningEffort, WorkspaceSnapshot } from '../contract';
+import type { AgentMode, EffortTarget, PickerReceipt, ReasoningEffort, WorkspaceSnapshot } from '../contract';
 import { selectableVariants } from './modelPresets';
-import { baseModel, consistentSessionRow, matchesReply, selectionDisabledReason, uniqueModel } from './modelSelection';
+import { baseModel, consistentSessionRow, matchesReply, pickerDisabledReason, samePicker, uniqueModel } from './modelSelection';
 import type { WorkbenchState } from './workbench';
 
 export interface EffortSelection {
+  picker?: PickerReceipt;
   target: EffortTarget;
   sessionCreatedAt: number | null;
   baseModel: string;
@@ -17,6 +18,7 @@ export interface EffortSelection {
  * already switched to another chat before React updates the screen. */
 export function effortOwner(board: WorkbenchState): Omit<EffortSelection, 'effort'> {
   return {
+    picker: board.picker ?? undefined,
     target: {
       session_id: board.activeSessionId,
       workspace: board.workspacePath,
@@ -45,7 +47,7 @@ function effortProvider(
 }
 
 export function effortDisabledReason(board: WorkbenchState): string | undefined {
-  const disabled = selectionDisabledReason(board);
+  const disabled = pickerDisabledReason(board);
   if (disabled) return disabled;
   if (board.reasoningVariants.length <= 1) return 'This model has no reasoning variants';
   if (!effortProvider(board.models, board.modelId, board.reasoningVariants) ||
@@ -57,7 +59,8 @@ export function effortDisabledReason(board: WorkbenchState): string | undefined 
 
 export function ownsEffortSelection(board: WorkbenchState, selection: EffortSelection): boolean {
   const { target, mode, previous, effort } = selection;
-  return target.workspace === board.workspacePath && target.session_id === board.activeSessionId &&
+  return samePicker(board.picker, selection.picker) &&
+    target.workspace === board.workspacePath && target.session_id === board.activeSessionId &&
     target.agent === board.agent && target.model === board.modelId && mode === board.mode &&
     previous === board.reasoningEffort && previous !== effort &&
     selection.sessionCreatedAt === (board.activeSession?.created_at ?? null) && selection.baseModel === baseModel(board) &&
@@ -76,7 +79,7 @@ export function applyEffortSelection(
   // Build can display a fallback while the chat still names an unavailable
   // model. An effort change must not silently overwrite that saved id.
   const base = target.agent === 'build' ? target.model : selection.baseModel;
-  if (!ownsEffortSelection(board, selection) || !matchesReply(snapshot, target, mode) ||
+  if (!ownsEffortSelection(board, selection) || !matchesReply(snapshot, target, mode, selection.picker) ||
       (snapshot.session?.created_at ?? null) !== selection.sessionCreatedAt || !consistentSessionRow(snapshot) ||
       (snapshot.session && snapshot.session.model_id !== selection.baseModel) ||
       (snapshot.base_model_id !== undefined && snapshot.base_model_id !== base) ||
@@ -91,6 +94,7 @@ export function applyEffortSelection(
     variants.some((variant, index) => variant.id !== board.reasoningVariants[index].id);
   return {
     ...board,
+    picker: snapshot.picker,
     reasoningEffort: snapshot.reasoning_effort,
     reasoningVariants: variants,
     models: changed ? board.models.map((row) => row.id === target.model

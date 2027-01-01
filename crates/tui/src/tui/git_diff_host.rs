@@ -470,8 +470,9 @@ impl Host {
         let Overlay::Diff(menu) = &mut self.state.overlay else {
             return;
         };
+        let path_filter = menu.path_filter.clone();
         let image = if menu.preview.is_some() {
-            if source != ReviewSource::Uncommitted {
+            if source != ReviewSource::Uncommitted || path_filter.is_some() {
                 return self.git_unavailable();
             }
             let Some((path, raster)) = menu.requested_image(&session, &self.active_agent) else {
@@ -520,13 +521,14 @@ impl Host {
             let allow_command =
                 |cmd: &str| active() && access.permitted(PermissionAction::Shell, cmd);
             let workspace = &access.ctx.workspace_root;
+            let options = GitReviewOptions::default().within(path_filter.as_ref());
             let working = || {
                 let verified = working_paths(&paths, workspace)
                     .ok_or(crate::cli::committed::WORKTREE_UNAVAILABLE)?;
                 read_worktree_filtered(
                     &verified,
                     session.id,
-                    GitReviewOptions::default(),
+                    options,
                     agent.as_deref(),
                     events.clone(),
                     access.policies(),
@@ -572,10 +574,10 @@ impl Host {
                 let review = match (source, selected) {
                     (_, Some(base)) => base
                         .value
-                        .comparison_guarded(
+                        .comparison_page_guarded(
                             workspace,
                             session.id,
-                            source,
+                            (source, options),
                             allow_ref,
                             allow_file,
                             allow_command,
@@ -592,7 +594,7 @@ impl Host {
                             workspace,
                             session.id,
                             None,
-                            GitReviewOptions::default(),
+                            options,
                             allow_file,
                             allow_ref,
                             allow_command,
@@ -619,8 +621,9 @@ impl Host {
                         } else {
                             None
                         };
-                        let images =
-                            source == ReviewSource::Uncommitted && image::complete(&review);
+                        let images = source == ReviewSource::Uncommitted
+                            && path_filter.is_none()
+                            && image::complete(&review);
                         let changes =
                             GitChanges::read(review, &access.protected, &access.redactor, |file| {
                                 if images && active() && pin.is_current() {

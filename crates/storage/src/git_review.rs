@@ -129,6 +129,43 @@ pub struct GitReviewOptions {
     pub ignore_whitespace: bool,
 }
 
+/// A bounded slice of a sorted review. A continuation can only come
+/// from another native review and never reaches the Git command line.
+#[derive(Debug, Clone, Copy)]
+pub struct GitReviewPage<'a> {
+    options: GitReviewOptions,
+    selection: Option<crate::review::ReviewSlice<'a>>,
+}
+
+impl GitReviewOptions {
+    /// Request the first page or continue after an earlier page's last
+    /// candidate. Every read applies current policy to both rename endpoints.
+    pub fn page(self, after: Option<&crate::review::ReviewCursor>) -> GitReviewPage<'_> {
+        GitReviewPage {
+            options: self,
+            selection: after.map(crate::review::ReviewSlice::After),
+        }
+    }
+
+    /// Restrict candidates before the output cap. On a rename either
+    /// name can match, but both names must still pass the active policy.
+    pub fn within(self, path: Option<&crate::review::ReviewPath>) -> GitReviewPage<'_> {
+        GitReviewPage {
+            options: self,
+            selection: path.map(crate::review::ReviewSlice::Within),
+        }
+    }
+}
+
+impl From<GitReviewOptions> for GitReviewPage<'_> {
+    fn from(options: GitReviewOptions) -> Self {
+        Self {
+            options,
+            selection: None,
+        }
+    }
+}
+
 /// Resolved Git checkout a workspace belongs to.
 struct RepoContext<'a> {
     /// Canonical workspace root for all filesystem reads.
@@ -537,15 +574,15 @@ fn run_review(
 }
 
 // Reuse the exact checkout and deadline for a pinned base comparison.
-fn review_in_repo(
+fn review_in_repo<'a>(
     repo: &RepoContext,
     session_id: Uuid,
     source: ReviewSource,
     base: Option<&str>,
-    options: GitReviewOptions,
+    options: impl Into<GitReviewPage<'a>>,
     policy: guarded::Policy<'_>,
 ) -> Result<SessionReview, SnapshotError> {
-    review_at_head(repo, session_id, source, base, options, policy, None)
+    review_at_head(repo, session_id, source, base, options.into(), policy, None)
 }
 
 fn review_at_head(
@@ -553,10 +590,11 @@ fn review_at_head(
     session_id: Uuid,
     source: ReviewSource,
     base: Option<&str>,
-    options: GitReviewOptions,
+    page: GitReviewPage<'_>,
     policy: guarded::Policy<'_>,
     worktree: Option<&guarded::WorktreeState>,
 ) -> Result<SessionReview, SnapshotError> {
+    let GitReviewPage { options, selection } = page;
     let runner = &repo.runner;
     // Guarded worktree and explicit-base reviews need no discovery of
     // remotes or other branch names.
@@ -584,16 +622,17 @@ fn review_at_head(
             };
             match baseline {
                 Some(reference) => {
-                    let tracked = collect_tracked(runner, &reference, ignore_whitespace, policy)?;
+                    let tracked =
+                        collect_tracked(runner, &reference, ignore_whitespace, policy, selection)?;
                     let (untracked, untracked_truncated) =
-                        collect_worktree_paths(runner, repo, true, policy)?;
+                        collect_worktree_paths(runner, repo, true, policy, selection)?;
                     let pending = merge_pending(tracked.entries, &tracked.stats, untracked);
                     let truncated = tracked.truncated || untracked_truncated;
                     (pending, truncated, Some(reference))
                 }
                 None => {
                     let (paths, mut truncated) =
-                        collect_worktree_paths(runner, repo, false, policy)?;
+                        collect_worktree_paths(runner, repo, false, policy, selection)?;
                     // There is no baseline commit: a file exists "since the
                     // empty tree" only while it is still on disk. A path that
                     // was staged and then removed again has no net change.
@@ -645,12 +684,12 @@ fn review_at_head(
             let tracked = if empty_range {
                 TrackedChanges::default()
             } else {
-                collect_tracked(runner, &reference, ignore_whitespace, policy)?
+                collect_tracked(runner, &reference, ignore_whitespace, policy, selection)?
             };
             let (untracked, untracked_truncated) = if source == ReviewSource::Committed {
                 (Vec::new(), false)
             } else {
-                collect_worktree_paths(runner, repo, true, policy)?
+                collect_worktree_paths(runner, repo, true, policy, selection)?
             };
             let pending = merge_pending(tracked.entries, &tracked.stats, untracked);
             let truncated = tracked.truncated || untracked_truncated;
@@ -663,12 +702,20 @@ fn review_at_head(
         }
     };
 
+    // Both sources contribute up to one extra eligible entry. Mark
+    // the merged boundary before rendering or omitting individual patches.
+    if pending.len() > MAX_REVIEW_FILES {
+        review.next_page = pending
+            .keys()
+            .nth(MAX_REVIEW_FILES - 1)
+            .map(|path| crate::review::ReviewCursor::new(path));
+    }
     let (files, any_truncated) = assemble_files(
         runner,
         repo,
         diff_ref.as_deref(),
         pending,
-        truncated,
+        truncated || matches!(selection, Some(crate::review::ReviewSlice::After(_))),
         ignore_whitespace,
         policy,
     )?;
@@ -1178,6 +1225,7 @@ fn collect_tracked(
     diff_ref: &str,
     ignore_whitespace: bool,
     policy: guarded::Policy<'_>,
+    selection: Option<crate::review::ReviewSlice<'_>>,
 ) -> Result<TrackedChanges, SnapshotError> {
     guarded::root(policy)?;
     let mut name_args: Vec<&str> = vec![
@@ -1205,8 +1253,14 @@ fn collect_tracked(
         parse_name_status(&name_output.stdout, name_output.truncated)?;
     // Defense in depth: only workspace-relative paths that pass the shared
     // path validator are ever joined to the workspace or passed to Git.
+    // Git may reorder a diff. Always page by the destination path in
+    // the same order used by merge_pending. Old paths remain policy inputs.
+    entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     let mut visible = 0;
     entries.retain(|entry| {
+        if selection.is_some_and(|scope| !scope.includes(&entry.path, entry.old_path.as_deref())) {
+            return false;
+        }
         // A guarded client may perform filesystem checks on each endpoint.
         // Stop calling it after the first visible overflow or deadline.
         if policy.is_some() && (visible > MAX_REVIEW_FILES || Instant::now() >= runner.deadline) {
@@ -1248,8 +1302,10 @@ fn collect_tracked(
     numstat_args.extend(["--numstat", "-z", diff_ref, "--"]);
     if policy.is_some() {
         truncated |= entries.len() > MAX_REVIEW_FILES;
-        entries.truncate(MAX_REVIEW_FILES);
-        let stats = guarded::stats(runner, &numstat_args, &entries, policy, &mut truncated)?;
+        // The extra name establishes continuation only. Do not request
+        // numstats or a patch for it until the user opens the next page.
+        let selected = &entries[..entries.len().min(MAX_REVIEW_FILES)];
+        let stats = guarded::stats(runner, &numstat_args, selected, policy, &mut truncated)?;
         return Ok(TrackedChanges {
             entries,
             stats,
@@ -1323,6 +1379,7 @@ fn collect_worktree_paths(
     repo: &RepoContext,
     untracked_only: bool,
     policy: guarded::Policy<'_>,
+    selection: Option<crate::review::ReviewSlice<'_>>,
 ) -> Result<(Vec<String>, bool), SnapshotError> {
     guarded::root(policy)?;
     let args = WORKTREE_STATUS;
@@ -1333,8 +1390,7 @@ fn collect_worktree_paths(
     let mut records = GitRecords::new(&output.stdout, output.truncated);
     let mut paths: Vec<String> = Vec::new();
     while let Some(chunk) = records.next_token()? {
-        if policy.is_some() && (paths.len() > MAX_REVIEW_FILES || Instant::now() >= runner.deadline)
-        {
+        if policy.is_some() && Instant::now() >= runner.deadline {
             records.omitted = true;
             break;
         }
@@ -1352,26 +1408,40 @@ fn collect_worktree_paths(
         let Some(relative) = strip_workspace_prefix(repo, raw) else {
             continue;
         };
-        match validate_relative_path(&relative) {
-            Ok(_) => {
-                if !guarded::allowed(policy, &relative, None) {
-                    continue;
-                }
-                // `git status` lists a nested repository as `dir/`; the review
-                // never descends into it and flags the omission as truncated.
-                let is_dir = std::fs::symlink_metadata(repo.workspace.join(&relative))
-                    .is_ok_and(|metadata| metadata.is_dir());
-                if is_dir {
-                    records.omitted = true;
-                } else {
-                    paths.push(relative);
-                }
-            }
-            Err(_) => records.omitted = true,
+        if selection.is_some_and(|scope| !scope.includes(&relative, None)) {
+            continue;
         }
+        if validate_relative_path(&relative).is_err() {
+            records.omitted = true;
+            continue;
+        }
+        paths.push(relative);
     }
-    paths.sort();
+    // Status groups tracked and untracked entries separately on an unborn
+    // branch. Merge those groups before counting visible entries. The input
+    // is still bounded by the same status listing byte and time budgets.
+    paths.sort_unstable();
     paths.dedup();
+    let mut visible = 0;
+    paths.retain(|path| {
+        if policy.is_some() && (visible > MAX_REVIEW_FILES || Instant::now() >= runner.deadline) {
+            records.omitted = true;
+            return false;
+        }
+        if !guarded::allowed(policy, path, None) {
+            return false;
+        }
+        match std::fs::symlink_metadata(repo.workspace.join(path)) {
+            Ok(metadata) if metadata.is_dir() => {
+                records.omitted = true;
+                return false;
+            }
+            Err(_) if !untracked_only => return false,
+            _ => {}
+        }
+        visible += 1;
+        true
+    });
     Ok((paths, records.omitted))
 }
 
@@ -1625,6 +1695,7 @@ mod tests {
     mod commands;
     mod committed;
     mod isolation_tests;
+    mod paging;
     use super::*;
     use tempfile::TempDir;
 

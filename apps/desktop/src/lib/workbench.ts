@@ -72,7 +72,7 @@ import {
   upsertSession,
 } from './sessions';
 import { activeSteer, hydrateSteer, type Steering } from './steering';
-import { captureModelFallback, type ModelFallback } from './modelSelection';
+import { captureModelFallback, readPicker, type ModelFallback } from './modelSelection';
 
 /** Everything the workbench renders for the active workspace. */
 export interface WorkbenchState extends TodoView {
@@ -82,6 +82,7 @@ export interface WorkbenchState extends TodoView {
   workspacePath: string;
   modelId: string;
   modelFallback?: ModelFallback;
+  picker?: WorkspaceSnapshot['picker'];
   /** Pending chat selection before the active primary agent's override. */
   draftModelId?: string;
   mode: AgentMode;
@@ -620,7 +621,8 @@ export function setMode(state: WorkbenchState, mode: AgentMode): WorkbenchState 
   const sessions = state.sessions.map((session) =>
     session.id === state.activeSessionId ? { ...session, mode } : session,
   );
-  return { ...state, mode, activeSession, sessions, announcement: `Mode set to ${mode}.` };
+  const picker = state.picker && mode !== state.mode ? null : state.picker;
+  return { ...state, mode, activeSession, sessions, picker, announcement: `Mode set to ${mode}.` };
 }
 
 /**
@@ -832,6 +834,7 @@ export function adoptSentSession(
       : legacyRunningId(runningSessionIds, sessionId, false),
     activeSessionId: sessionId,
     activeSession,
+    picker: state.picker === undefined ? undefined : null,
     sessions: upsertSession(state.sessions, activeSession),
   };
 }
@@ -1188,6 +1191,7 @@ export function stateFromSnapshot(
       snapshot.messages,
     ),
     modelId: snapshot.model_id,
+    picker: readPicker(snapshot.picker, previous?.picker),
     modelFallback: captureModelFallback(snapshot.workspace_path, snapshot, snapshot.models),
     contextHistory: restoreContext(snapshot.session?.id ?? null, snapshot.messages, snapshot.models, snapshot.context_policy,
       sameSession && previous.activeSession?.id === snapshot.session?.id &&
@@ -1309,6 +1313,7 @@ export function stateFromSessionDetail(
     sessions: upsertSession(state.sessions, session),
     mode: detail.mode,
     modelId: detail.model_id,
+    picker: readPicker(detail.picker, state.picker, true),
     modelFallback: captureModelFallback(state.workspacePath, detail, state.models),
     contextHistory: restoreContext(session.id, detail.messages, state.models, detail.context_policy),
     pendingEstimate: undefined,
@@ -1382,6 +1387,9 @@ function applySessionCreated(
     draftModelId: undefined,
     mode: event.mode,
     modelId: event.model_id,
+    picker: state.picker && (state.activeSessionId !== event.session_id ||
+      state.activeSession?.created_at !== session.created_at || state.mode !== event.mode ||
+      state.modelId !== event.model_id) ? null : state.picker,
   };
 }
 

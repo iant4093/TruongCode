@@ -86,8 +86,8 @@ fn review_rechecks_configuration_between_discovery_and_diff() {
         .unwrap()
         .unwrap();
     fixture.git(&["config", "filter.probe.clean", "echo unsafe > filter-ran"]);
-    assert!(collect_tracked(&repo.runner, "HEAD", false, None).is_err());
-    assert!(collect_worktree_paths(&repo.runner, &repo, true, None).is_err());
+    assert!(collect_tracked(&repo.runner, "HEAD", false, None, None).is_err());
+    assert!(collect_worktree_paths(&repo.runner, &repo, true, None, None).is_err());
     assert!(!fixture.workspace.join("filter-ran").exists());
 }
 

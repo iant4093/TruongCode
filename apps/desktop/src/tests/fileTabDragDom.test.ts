@@ -363,3 +363,131 @@ it('retires an edge frame before a changed strip or a fresh drag can receive it'
   pointer('pointerup', 23);
   expect(action).toHaveBeenCalledExactlyOnceWith({ type: 'move', path: 'tests/main.rs', to: 0 });
 });
+
+function deleteLabel(init: KeyboardEventInit = {}) {
+  const event = new KeyboardEvent('keydown', {
+    key: 'Delete', code: 'Delete', bubbles: true, cancelable: true, ...init,
+  });
+  act(() => { origin.dispatchEvent(event); });
+  return event.defaultPrevented;
+}
+
+function clipActive() {
+  Object.defineProperty(strip, 'clientWidth', { value: 200 });
+  strip.getBoundingClientRect = () => new DOMRect(0, 0, 200, 32);
+  strip.scrollLeft = 100;
+  strip.dispatchEvent(new Event('scroll'));
+  const active = strip.querySelector<HTMLButtonElement>('[aria-selected=true]')!;
+  const cell = active.parentElement!;
+  cell.scrollIntoView = vi.fn();
+  expect(cell.getBoundingClientRect().right).toBe(0);
+  return { active, cell };
+}
+
+it.each(['middle', 'Delete'])('reveals only the retained label when %s removes the focused tab', route => {
+  origin.focus();
+  const { active, cell } = clipActive();
+  if (route === 'middle') {
+    hold();
+    expect(document.activeElement).toBe(origin);
+    release();
+  } else {
+    expect(deleteLabel({ repeat: true })).toBe(true);
+    expect(action).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(origin);
+    expect(strip.scrollLeft).toBe(100);
+    expect(deleteLabel()).toBe(true);
+  }
+  expect(action).toHaveBeenCalledExactlyOnceWith({ type: 'close', path: 'tests/main.rs' });
+  expect(document.activeElement).toBe(active);
+  expect(cell.getBoundingClientRect().left).toBeGreaterThanOrEqual(-1);
+  expect(cell.getBoundingClientRect().right).toBeLessThanOrEqual(201);
+  expect(cell.scrollIntoView).not.toHaveBeenCalled();
+});
+
+it.each(['middle', 'Delete', 'unowned'])('keeps a newer Find focus and manual position on %s close', route => {
+  const field = document.createElement('input');
+  strip.after(field);
+  field.value = 'sought';
+  origin.focus();
+  const { cell } = clipActive();
+  const edit = () => {
+    field.focus();
+    field.setSelectionRange(1, 4, 'backward');
+  };
+  if (route === 'unowned') {
+    edit();
+    expect(deleteLabel()).toBe(true);
+    expect(action).not.toHaveBeenCalled();
+    hold();
+    release();
+  } else {
+    action.mockImplementationOnce(edit);
+    if (route === 'middle') { hold(); release(); }
+    else expect(deleteLabel()).toBe(true);
+  }
+  expect(action).toHaveBeenCalledExactlyOnceWith({ type: 'close', path: 'tests/main.rs' });
+  expect(document.activeElement).toBe(field);
+  expect([field.value, field.selectionStart, field.selectionEnd, field.selectionDirection])
+    .toEqual(['sought', 1, 4, 'backward']);
+  expect(strip.scrollLeft).toBe(100);
+  expect(cell.scrollIntoView).not.toHaveBeenCalled();
+});
+
+it('rejects a stale, covered or composing Delete without closing or scrolling the active path', () => {
+  origin.focus();
+  const { cell } = clipActive();
+  deleteLabel({ isComposing: true });
+  deleteLabel({ keyCode: 229 });
+  current.mockReturnValue(false);
+  deleteLabel();
+  current.mockReturnValue(true);
+  const dialog = document.createElement('div');
+  dialog.setAttribute('aria-modal', 'true');
+  strip.after(dialog);
+  deleteLabel();
+  dialog.remove();
+  render(tabs, true);
+  deleteLabel();
+  expect(action).not.toHaveBeenCalled();
+  expect(document.activeElement).toBe(origin);
+  expect(strip.scrollLeft).toBe(100);
+  expect(cell.scrollIntoView).not.toHaveBeenCalled();
+});
+
+it.each(['field', 'tab', 'visible'])('preserves manual scrolling on earlier middle close with %s', source => {
+  const field = document.createElement('input');
+  strip.after(field);
+  const previous = { ...tabs, active: 'notes.md' };
+  Object.defineProperty(strip, 'clientWidth', { value: 150 });
+  strip.getBoundingClientRect = () => new DOMRect(0, 0, 150, 32);
+  for (const cell of strip.querySelectorAll<HTMLElement>('.file-tab')) {
+    cell.getBoundingClientRect = () => new DOMRect(100 * [...strip.children].indexOf(cell) - strip.scrollLeft, 0, 100, 32);
+  }
+  render(previous);
+  expect(strip.scrollLeft).toBeGreaterThan(140);
+  const active = strip.querySelector<HTMLButtonElement>('[aria-selected=true]')!;
+  if (source === 'tab') origin.focus();
+  else {
+    field.focus();
+    field.value = 'needle';
+    field.setSelectionRange(1, 4, 'backward');
+  }
+  strip.scrollLeft = source === 'visible' ? 150 : 0;
+  strip.dispatchEvent(new Event('scroll'));
+  expect(strip.scrollLeft).toBe(source === 'visible' ? 150 : 0);
+  hold();
+  release();
+  expect(action).toHaveBeenCalledExactlyOnceWith({ type: 'close', path: 'tests/main.rs' });
+  render({ ...previous, paths: [tabs.paths[0], tabs.paths[2]], closed: [tabs.paths[1]] });
+  expect(document.activeElement).toBe(source === 'tab' ? active : field);
+  if (source === 'field') {
+    expect(strip.scrollLeft).toBe(0);
+    expect(active.parentElement!.getBoundingClientRect().right).toBeGreaterThan(150);
+    expect([field.selectionStart, field.selectionEnd, field.selectionDirection]).toEqual([1, 4, 'backward']);
+  } else {
+    const tab = active.parentElement!.getBoundingClientRect();
+    expect(tab.left).toBeGreaterThanOrEqual(-1);
+    expect(tab.right).toBeLessThanOrEqual(151);
+  }
+});

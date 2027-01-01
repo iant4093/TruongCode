@@ -3,7 +3,7 @@
 use super::{run_blocking, GitSnapshotManager};
 use crate::{
     repository::{select_session, session_key, SqliteRepository},
-    review::{review_session, SessionReview},
+    review::{review_session, ReviewCursor, ReviewPath, ReviewSlice, SessionReview},
 };
 use opencode_core::{normalize_path, SnapshotError};
 use rusqlite::{Connection, OptionalExtension};
@@ -39,7 +39,7 @@ impl GitSnapshotManager {
         let manager = self.clone();
         run_blocking(move || {
             manager
-                .inspect_session(Selection::Native(session_id))?
+                .inspect_session(Selection::Native(session_id), None)?
                 .ok_or_else(unavailable)
         })
         .await
@@ -52,8 +52,24 @@ impl GitSnapshotManager {
         &self,
         requested: Option<Uuid>,
     ) -> Result<Option<SessionReview>, SnapshotError> {
+        self.review_local_session_path(requested, None).await
+    }
+
+    /// As for review_local_session, restricted to a literal file or subtree
+    /// before the file and patch limits are applied.
+    pub async fn review_local_session_path(
+        &self,
+        requested: Option<Uuid>,
+        path: Option<ReviewPath>,
+    ) -> Result<Option<SessionReview>, SnapshotError> {
         let manager = self.clone();
-        run_blocking(move || manager.inspect_session(Selection::Local(requested))).await
+        run_blocking(move || {
+            manager.inspect_session(
+                Selection::Local(requested),
+                path.as_ref().map(ReviewSlice::Within),
+            )
+        })
+        .await
     }
 
     /// Inspect the exact saved chat selected by the caller. A missing or
@@ -63,10 +79,25 @@ impl GitSnapshotManager {
         id: Uuid,
         created_at: i64,
     ) -> Result<SessionReview, SnapshotError> {
+        self.review_displayed_session_page(id, created_at, None)
+            .await
+    }
+
+    /// Reopen a bounded page against the same live chat identity. Previous
+    /// pages contain no permissions and do not bypass any current checks.
+    pub async fn review_displayed_session_page(
+        &self,
+        id: Uuid,
+        created_at: i64,
+        after: Option<ReviewCursor>,
+    ) -> Result<SessionReview, SnapshotError> {
         let manager = self.clone();
         run_blocking(move || {
             manager
-                .inspect_session(Selection::Displayed(id, created_at))?
+                .inspect_session(
+                    Selection::Displayed(id, created_at),
+                    after.as_ref().map(ReviewSlice::After),
+                )?
                 .ok_or_else(unavailable)
         })
         .await
@@ -75,6 +106,7 @@ impl GitSnapshotManager {
     fn inspect_session(
         &self,
         selection: Selection,
+        scope: Option<ReviewSlice<'_>>,
     ) -> Result<Option<SessionReview>, SnapshotError> {
         let inner = &self.inner;
         let _guard = inner.acquire_lock()?;
@@ -130,6 +162,7 @@ impl GitSnapshotManager {
             &inner.canonical_workspace_root,
             &db,
             row.id,
+            scope,
         );
         snapshot.verify(&db).map_err(|_| unavailable())?;
         if !self.history_attached(&db) {

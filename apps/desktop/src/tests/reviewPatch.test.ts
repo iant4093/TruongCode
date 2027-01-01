@@ -296,6 +296,13 @@ describe('single-file patch, truncation counters and per-file toasts', () => {
 });
 
 describe('default export filename and path', () => {
+  it('suggests distinct names for bounded pages while leaving per-file names unchanged', () => {
+    expect(defaultReviewPatchPath('/work', 'session', null, 1)).toBe('/work/review-session-page-1.patch');
+    expect(defaultReviewPatchPath('C:/work', 'uncommitted', null, 2)).toBe('C:/work/review-uncommitted-page-2.patch');
+    expect(reviewPatchFilename('branch', 'src/app.ts', 2)).toBe('review-app.ts.patch');
+    expect(reviewPatchFilename('committed', null, NaN)).toBe('review-committed.patch');
+  });
+
   it('uses review-<source>.patch for the whole review', () => {
     expect(reviewPatchFilename('session')).toBe('review-session.patch');
     expect(reviewPatchFilename('uncommitted')).toBe('review-uncommitted.patch');

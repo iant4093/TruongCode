@@ -48,6 +48,7 @@ function fileTabAvailable(cell: Element) {
 export function useFileTabReveal(
   strip: RefObject<HTMLDivElement | null>, { root, workspace }: FileTabs,
   index: number, path: string | undefined, suspended = false,
+  keepHidden?: RefObject<HTMLElement | null>,
 ) {
   const paused = useRef(false);
   const fit = useRef<((focus?: HTMLElement) => void) | null>(null);
@@ -61,7 +62,9 @@ export function useFileTabReveal(
     const list = strip.current;
     const cell = list?.children[index];
     if (!list || !path || !(cell instanceof HTMLElement)) return;
-    let following = true;
+    // Only a caller retaining this exact cell across an index change
+    // may opt out of the initial reveal. Explicit focus still wins.
+    let following = keepHidden?.current !== cell;
     let offset = list.scrollLeft;
 
     const adjust = (focus?: HTMLElement) => {
@@ -100,7 +103,7 @@ export function useFileTabReveal(
       observer?.disconnect();
       list.removeEventListener('scroll', refresh);
     };
-  }, [strip, root, workspace, index, path]);
+  }, [strip, root, workspace, index, path, keepHidden]);
 
   return (button: HTMLElement) => fit.current?.(button);
 }

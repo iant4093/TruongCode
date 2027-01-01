@@ -1869,3 +1869,30 @@ describe('streaming response identity on hydration', () => {
     expect(turns[1].id).toBe('turn-second-prompt');
   });
 });
+
+describe('picker ownership while hydrating the workbench', () => {
+  const picker = { owner: '1'.repeat(64), catalog: 'a'.repeat(64) };
+  const next = { ...picker, owner: '2'.repeat(64) };
+  const active = stateFromSnapshot(snapshot({ picker }));
+  const detail = { ...snapshot(), session: session({ id: SESSION_ID_2 }), picker: next };
+
+  it('accepts new chat owners only with the matching inventory and never downgrades a guarded host', () => {
+    expect(stateFromSessionDetail(active, detail).picker).toEqual(next);
+    const mismatch = { ...next, catalog: 'b'.repeat(64) };
+    for (const receipt of [undefined, null, mismatch, { ...next, catalog: 'g'.repeat(64) }, { ...next, raw: 'unknown' }]) {
+      expect(stateFromSessionDetail(active, { ...detail, picker: receipt }).picker).toBeNull();
+    }
+    expect(stateFromSnapshot(snapshot(), active).picker).toBeNull();
+    expect(stateFromSnapshot(snapshot({ picker: mismatch }), active).picker).toEqual(mismatch);
+    expect(stateFromSessionDetail(baseState(), { ...detail, picker: undefined }).picker).toBeUndefined();
+    expect(stateFromSessionDetail(baseState(), detail).picker).toBeNull();
+  });
+
+  it('expires a pending draft receipt on admission and a mode receipt on enable editing', () => {
+    const draft = stateFromSnapshot(snapshot({ session: null, sessions: [], picker }));
+    expect(adoptSentSession(draft, SESSION_ID).picker).toBeNull();
+    expect(setMode(active, 'plan').picker).toBeNull();
+    expect(setMode(active, 'build').picker).toEqual(picker);
+    expect(setMode(baseState(), 'plan').picker).toBeUndefined();
+  });
+});

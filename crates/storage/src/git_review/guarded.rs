@@ -428,10 +428,10 @@ fn visible_bases(repo: &RepoContext, allow: &dyn Fn(&str) -> bool) -> Vec<String
 /// empty tree on an unborn branch. The callbacks have the same meanings as
 /// in [review_branch_changes_guarded]. Omit display metadata for clients
 /// that do not need to enumerate any other branches or remotes.
-pub fn review_worktree_changes_guarded(
+pub fn review_worktree_changes_guarded<'a>(
     root_path: &Path,
     session_id: Uuid,
-    options: GitReviewOptions,
+    options: impl Into<GitReviewPage<'a>>,
     display_metadata: bool,
     allow_path: impl Fn(&str) -> bool,
     allow_ref: impl Fn(&str) -> bool,
@@ -455,7 +455,7 @@ pub fn review_worktree_changes_guarded(
         session_id,
         ReviewSource::Uncommitted,
         None,
-        options,
+        options.into(),
         policy,
         Some(&state),
     )

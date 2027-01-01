@@ -112,6 +112,8 @@ pub(crate) mod markdown_export;
 pub(crate) mod opencode_export;
 pub(crate) mod opencode_settings;
 mod permission_feedback;
+mod picker_owner;
+pub use picker_owner::PickerTarget;
 mod submission;
 pub(crate) use permission_feedback::ReviewedDecline;
 pub(crate) mod permission_settings;
@@ -1807,6 +1809,7 @@ fn apply_display(
     install_display(state, runtime, &session, agent);
     let (model, effort, variants) = effective_model_view(runtime, agent, Some(&session));
     SessionDetail {
+        picker: picker_owner::capture(runtime, Some(&session), session.mode, agent, &model, effort),
         context_policy: context_policy(state),
         session: local_session_row(runtime, &session),
         messages,
@@ -8810,6 +8813,14 @@ impl AppRuntime {
         effort: Option<&str>,
         target: Option<EffortTarget>,
     ) -> Result<WorkspaceSnapshot, String> {
+        self.select_effort(effort, target.map(Into::into)).await
+    }
+
+    pub(crate) async fn select_effort(
+        &self,
+        effort: Option<&str>,
+        target: Option<PickerTarget>,
+    ) -> Result<WorkspaceSnapshot, String> {
         let requested = parse_reasoning_effort_arg(effort)?;
         let (expected, review) = {
             let state = self.inner.lock().await;
@@ -8831,7 +8842,7 @@ impl AppRuntime {
                 || state.display_switching
                 || target
                     .as_ref()
-                    .is_some_and(|owner| owner.check_picker(&state, &runtime).is_err())
+                    .is_some_and(|owner| owner.check(&state, &runtime).is_err())
             {
                 return Err(EFFORT_CHANGED.to_owned());
             }
@@ -8885,7 +8896,7 @@ impl AppRuntime {
                 let state = self.inner.lock().await;
                 let model = runtime.effective_model_for_agent(&state.agent);
                 if EffortTarget::current(&state, &runtime, model.id) != expected
-                    || review.is_some() && expected.check_picker(&state, &runtime).is_err()
+                    || target.as_ref().is_some_and(|owner| owner.check(&state, &runtime).is_err())
                 {
                     return Err(EFFORT_CHANGED.to_owned());
                 }
@@ -8929,7 +8940,7 @@ impl AppRuntime {
                 if let Some(review) = &review {
                     // The rebuild rereads both the catalog and agent definitions.
                     // A matching model ID alone does not identify the same route.
-                    if expected.check_picker(&state, &runtime).is_err()
+                    if target.as_ref().is_none_or(|owner| owner.check_rebuild(&state, &runtime, &new_runtime).is_err())
                         || !review.confirm(
                             &new_runtime, state.session.as_ref(), Some(&agent), None, false,
                         ).is_ok_and(|selected| selected == agent)
@@ -9006,6 +9017,14 @@ impl AppRuntime {
         agent_id: &str,
         target: Option<EffortTarget>,
     ) -> Result<WorkspaceSnapshot, String> {
+        self.select_agent(agent_id, target.map(Into::into)).await
+    }
+
+    pub(crate) async fn select_agent(
+        &self,
+        agent_id: &str,
+        target: Option<PickerTarget>,
+    ) -> Result<WorkspaceSnapshot, String> {
         let agent_id = agent_id.trim();
         if agent_id.is_empty() {
             return Err("agent id cannot be empty".to_owned());
@@ -9029,8 +9048,9 @@ impl AppRuntime {
                 None => return Err(state.unavailable_error()),
             };
             if let Some(expected) = &target {
-                expected.check_picker(&state, &runtime)?;
+                expected.check(&state, &runtime)?;
                 expected
+                    .owner
                     .ensure_idle(&state)
                     .map_err(|_| AGENT_BUSY_ERROR.to_owned())?;
             }
@@ -9142,6 +9162,16 @@ impl AppRuntime {
         preset: Option<ModelPresetInput>,
         target: Option<EffortTarget>,
     ) -> Result<WorkspaceSnapshot, String> {
+        self.select_model(model_id, preset, target.map(Into::into))
+            .await
+    }
+
+    pub(crate) async fn select_model(
+        &self,
+        model_id: &str,
+        preset: Option<ModelPresetInput>,
+        target: Option<PickerTarget>,
+    ) -> Result<WorkspaceSnapshot, String> {
         self.switch_model(model_id, preset, target, None).await
     }
 
@@ -9150,7 +9180,7 @@ impl AppRuntime {
     pub(crate) async fn confirm_model_fallback(
         &self,
         model_id: &str,
-        target: &EffortTarget,
+        target: &PickerTarget,
         fallback: &ModelFallback,
     ) -> Result<WorkspaceSnapshot, String> {
         const STALE: &str = "The chat or model changed. Reopen Models and choose again.";
@@ -9172,6 +9202,7 @@ impl AppRuntime {
                 .ok_or_else(|| state.unavailable_error())?;
             target.check(&state, &runtime)?;
             target
+                .owner
                 .ensure_idle(&state)
                 .map_err(|_| "Finish the running turn before switching models.".to_owned())?;
             let session = state
@@ -9226,7 +9257,7 @@ impl AppRuntime {
         &self,
         model_id: &str,
         preset: Option<ModelPresetInput>,
-        target: Option<EffortTarget>,
+        target: Option<PickerTarget>,
         approval: Option<&model_setup::Approval<'_>>,
     ) -> Result<WorkspaceSnapshot, String> {
         let model_id = model_id.trim();
@@ -9244,8 +9275,9 @@ impl AppRuntime {
                     .runtime
                     .as_ref()
                     .ok_or_else(|| state.unavailable_error())?;
-                expected.check_picker(&state, runtime)?;
+                expected.check(&state, runtime)?;
                 expected
+                    .owner
                     .ensure_idle(&state)
                     .map_err(|_| "Finish the running turn before switching models.".to_owned())?;
             }
@@ -9296,8 +9328,8 @@ impl AppRuntime {
                 require_primary(state.session.as_ref())?;
                 state.check_display_owner(&runtime)?;
                 if let Some(expected) = &target {
-                    expected.check_picker(&state, &runtime)?;
-                    expected.ensure_idle(&state)
+                    expected.check(&state, &runtime)?;
+                    expected.owner.ensure_idle(&state)
                         .map_err(|_| "Finish the running turn before switching models.".to_owned())?;
                 }
                 let reviewed = switch_route(&runtime, model_id)?;
@@ -9379,7 +9411,7 @@ impl AppRuntime {
             }
             let active_session = {
                 let state = self.inner.lock().await;
-                if target.as_ref().is_some_and(|owner| owner.check_picker(&state, &runtime).is_err()) {
+                if target.as_ref().is_some_and(|owner| owner.check_rebuild(&state, &runtime, &new_runtime).is_err()) {
                     drop(state);
                     new_runtime.shutdown().await;
                     return Err(DISPLAY_CHANGED.to_owned());
@@ -9396,7 +9428,7 @@ impl AppRuntime {
             let updated_session = if let Some(session) = &active_session {
                 match new_runtime.repository.select_session_model_for(
                     session, model_id, new_runtime.reasoning_effort,
-                    target.as_ref().map(|owner| owner.agent.as_str()),
+                    target.as_ref().map(|target| target.owner.agent.as_str()),
                 ) {
                     Ok(updated) => Some(updated),
                     Err(error) => {
@@ -11107,6 +11139,18 @@ impl AppRuntime {
                     .map(|row| row.name.clone())
             });
         let snapshot = WorkspaceSnapshot {
+            picker: if stale {
+                None
+            } else {
+                picker_owner::capture(
+                    &runtime,
+                    session.as_ref(),
+                    mode,
+                    &agent,
+                    &model,
+                    reasoning_effort,
+                )
+            },
             default_agent,
             proposed_move: None,
             context_policy: policy,

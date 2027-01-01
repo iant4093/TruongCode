@@ -144,6 +144,77 @@ pub struct ReviewTotals {
     pub truncated: bool,
 }
 
+/// A literal workspace-relative path, matched only against discovered
+/// review candidates. It is never used to open a file or construct a command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewPath(String);
+
+impl ReviewPath {
+    /// Accept a file or folder with an optional leading "./" and trailing
+    /// slash. Reject ambiguous separators and empty or broadening paths.
+    pub fn parse(raw: &str) -> Option<Self> {
+        #[cfg(windows)]
+        let native = raw.replace('\\', "/");
+        #[cfg(windows)]
+        let raw = native.as_str();
+        let path = raw.strip_prefix("./").unwrap_or(raw);
+        let path = path.strip_suffix('/').unwrap_or(path);
+        if path.chars().any(char::is_control)
+            || matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
+            || path
+                .split('/')
+                .any(|segment| matches!(segment, "" | "." | ".."))
+            || validate_relative_path(path).is_err()
+        {
+            return None;
+        }
+        Some(Self(path.to_owned()))
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        name.strip_prefix(self.0.as_str())
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ReviewSlice<'a> {
+    After(&'a ReviewCursor),
+    Within(&'a ReviewPath),
+}
+
+impl ReviewSlice<'_> {
+    pub(crate) fn includes(self, path: &str, old: Option<&str>) -> bool {
+        match self {
+            Self::After(cursor) => cursor.precedes(path),
+            Self::Within(area) => {
+                area.contains(path) || old.is_some_and(|name| area.contains(name))
+            }
+        }
+    }
+}
+
+/// Position in the sorted candidate set. Only a bounded review can mint
+/// one. The position never enters a pathspec or crosses the WebView boundary.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReviewCursor(String);
+
+impl ReviewCursor {
+    pub(crate) fn new(last: &str) -> Self {
+        Self(last.to_owned())
+    }
+
+    pub(crate) fn precedes(&self, path: &str) -> bool {
+        self.0.as_str() < path
+    }
+}
+
+impl std::fmt::Debug for ReviewCursor {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("ReviewCursor")
+    }
+}
+
 /// Result of `review_session`: baseline metadata, changed files and totals.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionReview {
@@ -153,6 +224,10 @@ pub struct SessionReview {
     pub baseline: Option<ReviewBaseline>,
     /// Changed files (empty when clean or when the session has no snapshots).
     pub files: Vec<ReviewFile>,
+    /// Native continuation for the next bounded set, even when no diff
+    /// survived on this page. Truncation by line or byte count has no cursor.
+    #[serde(skip)]
+    pub next_page: Option<ReviewCursor>,
     /// Exact session patches for rows whose preview hides CRLF/LF changes.
     /// An empty value means the exact patch did not fit and must be omitted.
     /// Keep order stable for approval digests and charge the same byte budget.
@@ -226,6 +301,7 @@ impl SessionReview {
             bases: Vec::new(),
             is_git: false,
             ignore_whitespace: false,
+            next_page: None,
         }
     }
 }
@@ -264,8 +340,18 @@ pub(crate) fn review_session(
     workspace_root: &Path,
     connection: &Connection,
     session_id: Uuid,
+    selection: Option<ReviewSlice<'_>>,
 ) -> Result<SessionReview, SnapshotError> {
-    let review = review_session_inner(git_dir, work_tree, workspace_root, connection, session_id)?;
+    let mut review = review_session_inner(
+        git_dir,
+        work_tree,
+        workspace_root,
+        connection,
+        session_id,
+        selection,
+    )?;
+    // A last or newly empty page is still a partial view of the review.
+    review.totals.truncated |= matches!(selection, Some(ReviewSlice::After(_)));
     Ok(with_metadata(review, workspace_root))
 }
 
@@ -287,6 +373,7 @@ fn review_session_inner(
     workspace_root: &Path,
     connection: &Connection,
     session_id: Uuid,
+    selection: Option<ReviewSlice<'_>>,
 ) -> Result<SessionReview, SnapshotError> {
     let rows = session_snapshot_rows(connection, session_id)?;
     let Some((baseline_id_raw, baseline_tree, _, first_created_at)) = rows.first() else {
@@ -314,9 +401,20 @@ fn review_session_inner(
             union.insert(path);
         }
     }
-    let mut paths: Vec<String> = union.into_iter().collect();
-    let capped_by_count = paths.len() > MAX_REVIEW_FILES;
-    paths.truncate(MAX_REVIEW_FILES);
+    // Page candidate paths, not just displayed diffs. Unchanged entries,
+    // including a whole unchanged page, must advance the position too.
+    let mut candidates = union
+        .into_iter()
+        .filter(|path| selection.is_none_or(|scope| scope.includes(path, None)));
+    let paths = candidates
+        .by_ref()
+        .take(MAX_REVIEW_FILES)
+        .collect::<Vec<_>>();
+    let capped_by_count = candidates.next().is_some();
+    let next_page = paths
+        .last()
+        .filter(|_| capped_by_count)
+        .map(|path| ReviewCursor::new(path));
 
     if paths.is_empty() {
         return Ok(SessionReview::empty(session_id, Some(baseline)));
@@ -341,6 +439,7 @@ fn review_session_inner(
     let (stageable, tracked_omitted) = select_stageable(workspace_root, &paths, &engine)?;
     if stageable.is_empty() {
         let mut empty = SessionReview::empty(session_id, Some(baseline));
+        empty.next_page = next_page;
         empty.totals.truncated = capped_by_count || tracked_omitted;
         return Ok(empty);
     }
@@ -392,6 +491,7 @@ fn review_session_inner(
 
     if statuses.is_empty() {
         let mut empty = SessionReview::empty(session_id, Some(baseline));
+        empty.next_page = next_page;
         empty.totals.truncated = any_truncated;
         return Ok(empty);
     }
@@ -534,6 +634,7 @@ fn review_session_inner(
         session_id,
         baseline: Some(baseline),
         files,
+        next_page,
         line_ending_patches,
         totals,
         ..SessionReview::empty(session_id, None)
@@ -1048,6 +1149,19 @@ mod tests {
         }
     }
 
+    // Native callers can use a local alias. The desktop records the
+    // normalized canonical workspace and deliberately rejects other spellings.
+    fn register_displayed_owner(fixture: &Fixture) {
+        let path = opencode_core::normalize_path(fixture.manager.canonical_workspace_root());
+        let path = path.strip_prefix("//?/").unwrap_or(&path);
+        let db = rusqlite::Connection::open(&fixture.db_path).unwrap();
+        db.execute(
+            "UPDATE sessions SET workspace_path=?1 WHERE id=?2",
+            [path, &fixture.session_id.to_string()],
+        )
+        .unwrap();
+    }
+
     fn insert_session_row(db_path: &Path, session_id: Uuid, workspace: &Path) {
         let connection = rusqlite::Connection::open(db_path).expect("open database");
         connection
@@ -1539,6 +1653,71 @@ mod tests {
             .files
             .iter()
             .any(|file| file.path == names[MAX_REVIEW_FILES]));
+        register_displayed_owner(&fixture);
+        let next = review.next_page.clone().unwrap();
+        assert!(!serde_json::to_value(&review)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("next_page"));
+        assert!(fixture
+            .manager
+            .review_displayed_session_page(fixture.session_id, 2, Some(next.clone()))
+            .await
+            .is_err());
+        let last = fixture
+            .manager
+            .review_displayed_session_page(fixture.session_id, 1, Some(next))
+            .await
+            .unwrap();
+        assert_eq!(last.baseline, review.baseline);
+        assert_eq!(last.files.len(), 1);
+        assert_eq!(last.files[0].path, names[MAX_REVIEW_FILES]);
+        assert!(last.files[0].diff.contains("+after"));
+        assert_eq!(last.totals.files, 1);
+        assert!(last.totals.truncated);
+        assert!(last.next_page.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unchanged_snapshot_page_has_a_private_continuation_and_rechecks_the_last_page() {
+        let fixture = Fixture::new().await;
+        let paths: Vec<_> = (0..=MAX_REVIEW_FILES)
+            .map(|n| format!("many/file{n:04}.txt"))
+            .collect();
+        let names: Vec<_> = paths.iter().map(String::as_str).collect();
+        let last = names[MAX_REVIEW_FILES];
+        fixture.write(last, "original\n");
+        fixture.snapshot(fixture.session_id, &names).await;
+        fixture.write(last, "changed\n");
+        let id = fixture.session_id;
+        register_displayed_owner(&fixture);
+        let first = fixture
+            .manager
+            .review_displayed_session(id, 1)
+            .await
+            .unwrap();
+        assert!(first.files.is_empty());
+        assert!(first.totals.truncated);
+        let next = first.next_page.unwrap();
+        assert_eq!(format!("{next:?}"), "ReviewCursor");
+        let second = fixture
+            .manager
+            .review_displayed_session_page(id, 1, Some(next.clone()))
+            .await
+            .unwrap();
+        assert_eq!(second.files.len(), 1);
+        assert_eq!(second.files[0].path, last);
+        assert!(second.next_page.is_none());
+        fixture.write(last, "original\n");
+        let fresh = fixture
+            .manager
+            .review_displayed_session_page(id, 1, Some(next))
+            .await
+            .unwrap();
+        assert!(fresh.files.is_empty());
+        assert!(fresh.totals.truncated);
+        assert!(fresh.next_page.is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

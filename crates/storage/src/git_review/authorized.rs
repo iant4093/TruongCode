@@ -242,11 +242,11 @@ fn select(
 /// the complete hardened invocation, including approved file pathspecs.
 /// The returned metadata names only permitted refs. Re-run this operation
 /// and compare its revision as well as its review before exporting.
-pub fn review_committed_changes_guarded(
+pub fn review_committed_changes_guarded<'a>(
     root_path: &Path,
     session_id: Uuid,
     base: Option<&str>,
-    options: GitReviewOptions,
+    options: impl Into<GitReviewPage<'a>>,
     allow_path: impl Fn(&str) -> bool,
     allow_ref: impl Fn(&str) -> bool,
     allow_command: impl Fn(&str) -> bool,
@@ -255,7 +255,7 @@ pub fn review_committed_changes_guarded(
         root_path,
         session_id,
         Comparison::Committed(base),
-        options,
+        options.into(),
         allow_path,
         allow_ref,
         allow_command,
@@ -266,11 +266,11 @@ pub fn review_committed_changes_guarded(
 /// edits and untracked files. The same ref, command and path requirements
 /// as [`review_committed_changes_guarded`] apply. A missing or ambiguous
 /// branch is unavailable, with no substitution of another ref or scope.
-pub fn review_branch_changes_guarded(
+pub fn review_branch_changes_guarded<'a>(
     root_path: &Path,
     session_id: Uuid,
     base: Option<&str>,
-    options: GitReviewOptions,
+    options: impl Into<GitReviewPage<'a>>,
     allow_path: impl Fn(&str) -> bool,
     allow_ref: impl Fn(&str) -> bool,
     allow_command: impl Fn(&str) -> bool,
@@ -279,7 +279,7 @@ pub fn review_branch_changes_guarded(
         root_path,
         session_id,
         Comparison::Branch(base),
-        options,
+        options.into(),
         allow_path,
         allow_ref,
         allow_command,
@@ -298,11 +298,32 @@ impl GitReviewBase {
         allow_path: impl Fn(&str) -> bool,
         allow_command: impl Fn(&str) -> bool,
     ) -> Result<(SessionReview, CommittedRevision), SnapshotError> {
+        self.comparison_page_guarded(
+            workspace_root,
+            session_id,
+            (source, GitReviewOptions::default().into()),
+            allow_ref,
+            allow_path,
+            allow_command,
+        )
+    }
+
+    /// Filter the authorized candidates of a pinned comparison. The
+    /// selection does not alter the ref, command or rename policy.
+    pub fn comparison_page_guarded(
+        &self,
+        workspace_root: &Path,
+        session_id: Uuid,
+        (source, page): (ReviewSource, GitReviewPage<'_>),
+        allow_ref: impl Fn(&str) -> bool,
+        allow_path: impl Fn(&str) -> bool,
+        allow_command: impl Fn(&str) -> bool,
+    ) -> Result<(SessionReview, CommittedRevision), SnapshotError> {
         compare(
             workspace_root,
             session_id,
             Comparison::Pinned(self, source),
-            GitReviewOptions::default(),
+            page,
             allow_path,
             allow_ref,
             allow_command,
@@ -320,7 +341,7 @@ fn compare(
     root_path: &Path,
     session_id: Uuid,
     comparison: Comparison<'_>,
-    options: GitReviewOptions,
+    options: GitReviewPage<'_>,
     allow_path: impl Fn(&str) -> bool,
     allow_ref: impl Fn(&str) -> bool,
     allow_command: impl Fn(&str) -> bool,

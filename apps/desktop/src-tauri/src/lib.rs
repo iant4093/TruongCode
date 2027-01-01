@@ -637,6 +637,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             redo_snapshot,
             review_session,
             review_changes,
+            commands::review_page,
             commands::review_untracked_folder,
             export_review_patch,
             commands::read_review_context,

@@ -365,6 +365,7 @@ import {
   fallbackSelection,
   hasModelFallback,
   ownsSelection,
+  pickerDisabledReason,
   sameSelectionOwner,
   selectionBusy,
   selectionDisabledReason,
@@ -1593,7 +1594,8 @@ interface AppState {
   workspaceDock: WorkspaceDockState;
   /** Full panel is temporary and belongs only to this visible chat. */
   panelReturn?: 'chat' | 'split' | 'review';
-  panelOverlay?: boolean;
+  /** Each explicit opening owns a distinct visit, even on the same tab. */
+  panelOverlay?: symbol;
   diffJump?: InspectorDiffJump;
   planJump?: {
     owner: number;
@@ -2247,7 +2249,7 @@ function pickerBlocked(cur: AppState): string | undefined {
   if (selectionTransition(cur) || cur.questions.pending.length ||
       cur.secretRequests.pending.length || cur.deleteTarget || cur.rewindTarget || cur.moveTarget ||
       cur.renameOpen) return 'Another action is in progress';
-  return selectionDisabledReason(cur.board);
+  return pickerDisabledReason(cur.board);
 }
 
 function effortBlocked(cur: AppState): string | undefined {
@@ -4003,7 +4005,7 @@ export function App() {
       const dock = next.findOpen || next.workspaceDock !== previous.workspaceDock ? next.workspaceDock : restingDock(next);
       next = { ...next, workspaceDock: dock, panelReturn: undefined };
     }
-    if (next.panelOverlay && (!next.panelReturn || !next.board.turns.length)) next = { ...next, panelOverlay: false };
+    if (next.panelOverlay && (!next.panelReturn || !next.board.turns.length)) next = { ...next, panelOverlay: undefined };
     next = reconcileChatDock(previous, next);
     // A transient blocker or edit can disappear before the native reply.
     // Once interrupted, the queued keyboard switch must stay cancelled.
@@ -5170,6 +5172,9 @@ export function App() {
   const reviewWasBusyRef = useRef(false);
   const fileViewerRequestRef = useRef(0);
   const reopeningFile = useRef<FileTabs | null>(null);
+  // Only an explicit reorder inherits its original tab set. A close,
+  // reopen or replacement must never regain a selection by matching paths.
+  const fileOrderOrigin = useRef(new WeakMap<FileTabs, FileTabs>());
   const pendingViewerJump = useRef<AbortController | null>(null);
   const changedSources = useRef(new WeakSet<WorkspaceFileContent>());
   const launchingProject = useRef(false);
@@ -11929,6 +11934,7 @@ export function App() {
     // optimistic update) so a double-click or repeated Enter cannot start two
     // sends — and therefore cannot upload the same image twice.
     if (sendInFlightRef.current) return;
+    const returnToPanel = source === 'queue-fallback' ? undefined : panelSubmitReturn(cur);
     sendInFlightRef.current = true;
     if (cur.board.activeSessionId && draftWrites.pending && !await waitForDraft(cur)) {
       sendInFlightRef.current = false;
@@ -12110,9 +12116,10 @@ export function App() {
       );
       if (!queueClient.current.mounted || (recovering && !result.confirmed)) return;
       const owner = displayedQueueTarget(cur.board);
-      if (result.confirmed && owner && (owner.kind === 'draft' || acceptedDelivery(owner, result)) &&
-          cur.authoredDraft && !expanded && !attachments.length && rawPrompt === rawDraft) rememberPrompt(rawDraft);
+      const accepted = result.confirmed && owner && (owner.kind === 'draft' || acceptedDelivery(owner, result));
+      if (accepted && cur.authoredDraft && !expanded && !attachments.length && rawPrompt === rawDraft) rememberPrompt(rawDraft);
       if (!result.stopped) {
+        if (accepted && owner.kind === 'chat') returnToPanel?.(turnId);
         // Adoption already moved the old new-thread hold. The currently
         // displayed new thread may now belong to a different project.
         if (startingSessionId) heldQueuesRef.current.delete(queueStorageKey(startingSessionId));
@@ -12378,9 +12385,9 @@ export function App() {
         (setup && (request.kind !== 'model' || providerSetupBusy(cur) || !samePickerDraft(state, cur))) ||
         sendInFlightRef.current || mcpPromptBusyRef.current ||
         drainingRef.current === queueStorageKey(cur.board.activeSessionId)) return false;
-    const { target, mode } = effortOwner(cur.board);
+    const { target, mode, picker } = effortOwner(cur.board);
     const selection: ModelSelection = {
-      request, target, mode, restoring: false, baseModel: baseModel(cur.board),
+      request, target, mode, picker, restoring: false, baseModel: baseModel(cur.board),
       fallback: setup ? undefined : fallbackSelection(cur.board, request),
       sessionCreatedAt: cur.board.activeSession?.created_at ?? null,
     };
@@ -12402,7 +12409,7 @@ export function App() {
           snapshot = await restoreNewThreadSelection(target, request.selection);
           break;
         case 'agent':
-          snapshot = await setAgent(request.agent, target);
+          snapshot = await setAgent(request.agent, target, selection.picker);
           break;
         case 'model':
           snapshot = setup ? await setup : await setModel(request.model, request.preset && {
@@ -12410,7 +12417,7 @@ export function App() {
             session_id: target.session_id,
             provider: request.preset.provider,
             effort: request.preset.effort ?? 'default',
-          }, target, selection.fallback);
+          }, target, selection.fallback, selection.picker);
           break;
       }
       const current = ref.current;
@@ -12429,6 +12436,9 @@ export function App() {
       }
       if (request.kind === 'model' && board === current.board) {
         throw new Error('The chat or model changed. Reopen Models and check your selection.');
+      }
+      if (request.kind === 'agent' && board === current.board) {
+        throw new Error('The chat or agent changed. Choose the agent again.');
       }
       const draftEffort = board === current.board ? current.draftEffort
         : request.kind === 'restore' ? request.selection.effort
@@ -12520,6 +12530,10 @@ export function App() {
           : s.board,
         enablingEditing: false,
       }));
+      // This command returns only the new mode. Keep picker actions locked
+      // until the same display has received its new native review.
+      if (cur.board.picker && ref.current.board.picker === null &&
+          sameComposerOrigin(target, ref.current.board)) void resync(true);
     } catch (reason) {
       update((s) => ({ ...s, enablingEditing: false }));
       pushToast('error', describeError(reason));
@@ -12565,7 +12579,7 @@ export function App() {
   const displayedEffort = useMemo(() => effortOwner(state.board), [
     state.board.activeSessionId, state.board.workspacePath, state.board.agent, state.board.modelId,
     state.board.activeSession?.created_at, state.board.activeSession?.model_id, state.board.draftModelId,
-    state.board.models, state.board.mode, state.board.reasoningEffort,
+    state.board.models, state.board.mode, state.board.reasoningEffort, state.board.picker,
   ]);
 
   async function handleSelectReasoningEffort(effort: ReasoningEffort | null) {
@@ -12582,7 +12596,7 @@ export function App() {
     }
     update((s) => ({ ...s, switchingEffort: selection }));
     try {
-      const snapshot = await setReasoningEffort(effort, selection.target);
+      const snapshot = await setReasoningEffort(effort, selection.target, selection.picker);
       const current = ref.current;
       if (current.switchingEffort !== selection) return;
       const board = applyEffortSelection(current.board, selection, snapshot);
@@ -12977,6 +12991,11 @@ export function App() {
       clearSessionUnread(sessionId);
       clearSessionUnread(detail.session.id);
       reconcileWorkbenchTab(sessionId);
+      // A detail from a rebuilt runtime may have a different catalog. Fetch
+      // it before allowing a choice from the previous chat's model list.
+      if (nextBoard.picker === null && !nextBoard.busy && sameComposerOrigin(nextBoard, ref.current.board)) {
+        void resync(true);
+      }
     } catch (reason) {
       if (releaseStaleLink()) return;
       const message = describeError(reason);
@@ -19511,6 +19530,7 @@ export function App() {
       void loadFileViewer(after.active, undefined, after);
       return;
     }
+    if (action.type === 'move') fileOrderOrigin.current.set(after, fileOrderOrigin.current.get(before) ?? before);
     update((s) => ({ ...s, fileTabs: putFileTabs(s.fileTabs, after) }));
     if (after.active === null) closeFileViewer();
   }
@@ -22131,22 +22151,51 @@ export function App() {
       !!scrollerRef.current && selection.getRangeAt(0).intersectsNode(scrollerRef.current);
   }
 
+  // Collapse only the transcript that was open when the prompt was submitted.
+  // The optimistic clear accounts for one edit. A new draft, including an
+  // edit later undone, or a newer reading gesture keeps the transcript open.
+  function panelSubmitReturn(start: AppState) {
+    const log = scrollerRef.current;
+    if (!log || !start.panelOverlay || !panelChatAvailable(start) || panelTextSelected()) return;
+    const ticket = focusReturnTicket.current;
+    const top = log.scrollTop;
+    return (turnId: string | null) => {
+      const cur = ref.current;
+      const focus = document.activeElement;
+      if (!turnId || cur.sendingTurnId !== turnId || cur.board.streamingTurnId !== turnId ||
+          cur.board.cancelling || !cur.board.busy || !sameFileOwner(start, cur) || workerParentId(cur.board) !== null ||
+          cur.workspaceDock !== start.workspaceDock || cur.panelOverlay !== start.panelOverlay ||
+          cur.composerRevision !== start.composerRevision + 1 || cur.draft || cur.shellMode ||
+          ticket !== focusReturnTicket.current || !windowVisible() || !document.hasFocus() ||
+          !panelChatAvailable(cur) || cur.paletteOpen || getContextMenuRequest() ||
+          (focus && focus !== document.body && !focus.matches('textarea.composer-input:not([data-composing]), .composer-send')) ||
+          log !== scrollerRef.current || panelTextSelected() || transcriptPlaces.jumping(log) ||
+          (!cur.followLatest && (start.followLatest || top !== log.scrollTop))) return;
+      rememberPanelReadingPlace(cur);
+      update(s => ({ ...s, panelOverlay: undefined }));
+    };
+  }
+
+  function rememberPanelReadingPlace(cur: AppState) {
+    const log = scrollerRef.current;
+    if (log?.clientHeight && !cur.followLatest && !transcriptPlaces.jumping(log)) {
+      panelReadingPlace.current = {
+        log, owner: workspacePanelOwner(cur), width: log.clientWidth, top: log.scrollTop, restore: captureDockAnchor(log),
+      };
+    }
+  }
+
   function togglePanelChat(fromPalette = false) {
     const cur = ref.current;
     if (!panelChatAvailable(cur) || cur.paletteOpen !== fromPalette || !windowVisible() ||
         getContextMenuRequest() || !sameFileOwner(state, cur) || state.panelReturn !== cur.panelReturn ||
         state.panelOverlay !== cur.panelOverlay || state.workspaceDock !== cur.workspaceDock) return;
-    const show = !cur.panelOverlay;
+    const show = cur.panelOverlay ? undefined : Symbol();
     const anchor = fromPalette ? paletteReturnFocusRef.current :
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const reading = !anchor || anchor === document.body || anchor.matches('.dock-chat-toggle') ||
       anchor.closest(show ? '.workspace-dock-tabs' : '.workbench-scroll-wrap');
-    const log = scrollerRef.current;
-    if (!show && log?.clientHeight && !cur.followLatest && !transcriptPlaces.jumping(log)) {
-      panelReadingPlace.current = {
-        log, owner: workspacePanelOwner(cur), width: log.clientWidth, top: log.scrollTop, restore: captureDockAnchor(log),
-      };
-    }
+    if (!show) rememberPanelReadingPlace(cur);
     if (fromPalette) closePalette(!reading);
     update(s => ({ ...s, panelOverlay: show }));
     // A direct reading gesture moves to the conversation or its visible
@@ -25606,13 +25655,26 @@ export function App() {
   const chatComments = useMemo(() => commentsForChat(state.sourceComments, board.workspacePath, board.activeSessionId),
     [state.sourceComments, board.workspacePath, board.activeSessionId]);
 
-  function currentFileLink() {
-    const cur = ref.current;
+  function sameViewerRead(cur: AppState) {
     return fileLinkAvailable(cur) && !cur.fileViewerLoading && !!cur.fileViewerFile &&
       cur.fileViewerHeading === state.fileViewerHeading &&
       cur.fileViewerFile === state.fileViewerFile && cur.fileViewerPath === state.fileViewerPath &&
       cur.fileViewerWatch.seq === state.fileViewerWatch.seq && sameFileOwner(cur, state) &&
-      filesForBoard(cur.fileTabs, cur.board) === openFiles && openFiles.active === cur.fileViewerPath;
+      openFiles.active === cur.fileViewerPath;
+  }
+
+  function currentFileLink() {
+    const cur = ref.current;
+    return sameViewerRead(cur) && filesForBoard(cur.fileTabs, cur.board) === openFiles;
+  }
+
+  // Reconcile a displayed range only. Commands and delayed callbacks
+  // still require currentFileLink and its exact tab object.
+  function sameReadAfterMove() {
+    const cur = ref.current;
+    const tabs = filesForBoard(cur.fileTabs, cur.board);
+    return tabs !== openFiles && sameViewerRead(cur) &&
+      fileOrderOrigin.current.get(tabs) === (fileOrderOrigin.current.get(openFiles) ?? openFiles);
   }
 
   const viewerWrap = fileWrapPreference(state.fileViewerPath);
@@ -31073,6 +31135,7 @@ export function App() {
               initialEndLine={state.fileViewerEndLine}
               initialHeading={state.fileViewerHeading?.file ? state.fileViewerHeading.heading : undefined}
               currentFile={currentFileLink}
+              sameReadAfterMove={sameReadAfterMove}
               onKeepSource={snapshotAllowed(state) && !state.fileViewerDiagnosticWorkspace ? keepSource : undefined}
               onKeepBelowReview={reviewSourceOrigin(state) ? (source) => keepSource(source, true) : undefined}
               findLocations={workspaceFileLocations}

@@ -565,6 +565,7 @@ fn help_and_parse_cover_every_new_subcommand() {
             session: Some(session_id),
             source: CliReviewSource::Branch,
             base: Some("main".to_owned()),
+            path: None,
             ignore_whitespace: false,
             json: true,
         }))
@@ -576,6 +577,7 @@ fn help_and_parse_cover_every_new_subcommand() {
             session: None,
             source: CliReviewSource::Session,
             base: None,
+            path: None,
             ignore_whitespace: false,
             json: false,
         }))
@@ -5918,6 +5920,41 @@ mod committed_review {
     }
 
     #[tokio::test]
+    async fn review_path_matches_both_rename_endpoints_without_revealing_a_denied_name() {
+        let env = feature();
+        let root = &env.workspace;
+        let status = git(root, &["status", "--porcelain"]);
+        fn select<'a>(source: &'a str, path: &'a str) -> [&'a str; 8] {
+            [
+                "review", "--source", source, "--base", "main", "--path", path, "--json",
+            ]
+        }
+        for source in ["committed", "branch"] {
+            for path in ["old/name.txt", "./old/", "moved.txt"] {
+                let names = select(source, path);
+                let review = env.run_json(&names, &[]).await;
+                assert_eq!(review["totals"]["files"], 1);
+                assert_eq!(review["totals"]["truncated"], false);
+                assert_eq!(find_file(&review, "moved.txt")["old_path"], "old/name.txt");
+            }
+        }
+        assert_eq!(git(root, &["status", "--porcelain"]), status);
+        for (deny, query) in [("old", "moved.txt"), ("moved.txt", "old")] {
+            env.write_workspace_file(
+                "opencode.toml",
+                &format!("[permissions]\nread = {{ '{deny}' = 'deny' }}\n"),
+            );
+            for source in ["committed", "branch"] {
+                let names = select(source, query);
+                let review = env.run_json(&names, &[]).await;
+                assert_eq!(review["files"], json!([]));
+                assert!(!review.to_string().contains("old/name.txt"));
+                assert!(!review.to_string().contains("moved.txt"));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn review_committed_obeys_denied_rename_endpoints_refs_and_commands() {
         let env = feature();
         git(&env.workspace, &["branch", "private-base", "main"]);
@@ -6379,5 +6416,111 @@ async fn lost_archive_restore_and_delete_receipts_identify_the_committed_action_
         assert_clean_failure(&retry, "already deleted", "Cannot delete session");
         assert!(!stderr_of(&retry).contains("printing failed"));
         assert_eq!(repo.list_sessions().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn review_path_limits_literal_worktree_and_snapshot_candidates_before_the_cap() {
+    let env = CliEnv::new();
+    git(&env.workspace, &["init", "-q", "-b", "main"]);
+    env.write_workspace_file("base.txt", "first\n");
+    git(&env.workspace, &["add", "base.txt"]);
+    git(&env.workspace, &["commit", "-qm", "baseline"]);
+    let session = env.seed_session("Review path", TEST_MODEL);
+    let mut files: Vec<_> = (0..=opencode_storage::review::MAX_REVIEW_FILES)
+        .map(|n| format!("a-{n:04}"))
+        .collect();
+    let late = "z folder/note[1].txt";
+    files.extend([
+        late.to_owned(),
+        "z folder/note1.txt".into(),
+        "z folder-extra/note[1].txt".into(),
+    ]);
+    env.seed_snapshot(
+        session.id,
+        &files.iter().map(String::as_str).collect::<Vec<_>>(),
+    )
+    .await;
+    for path in &files {
+        env.write_workspace_file(path, "new text\n");
+    }
+    let before = git(&env.workspace, &["status", "--porcelain"]);
+    let id = session.id.to_string();
+    for source in ["session", "uncommitted"] {
+        let one = env
+            .run_json(
+                &["review", &id, "--source", source, "--path", late, "--json"],
+                &[],
+            )
+            .await;
+        assert_eq!(one["totals"]["files"], 1);
+        assert_eq!(one["totals"]["truncated"], false);
+        assert!(find_file(&one, late)["diff"]
+            .as_str()
+            .unwrap()
+            .contains("+new text"));
+        let sub = env
+            .run_json(
+                &[
+                    "review",
+                    &id,
+                    "--source",
+                    source,
+                    "--path",
+                    "./z folder/",
+                    "--json",
+                ],
+                &[],
+            )
+            .await;
+        assert_eq!(sub["totals"]["files"], 2);
+        assert_eq!(sub["totals"]["truncated"], false);
+        assert!(!sub.to_string().contains("z folder-extra"));
+        let missing = env
+            .run(
+                &["review", &id, "--source", source, "--path", "unknown"],
+                &[],
+            )
+            .await;
+        assert!(missing.status.success());
+        assert!(stdout_of(&missing).contains("No visible changes match this path."));
+    }
+    assert_eq!(git(&env.workspace, &["status", "--porcelain"]), before);
+    let narrow = env
+        .run(
+            &["review", &id, "--source", "session", "--path", "z folder"],
+            &[],
+        )
+        .await;
+    assert!(narrow.status.success());
+    assert!(stdout_of(&narrow).contains("Limited to the requested file or folder."));
+    assert!(!stdout_of(&narrow).contains("z folder-extra"));
+}
+
+#[tokio::test]
+async fn review_path_rejects_rooted_or_broadening_inputs_before_opening_a_project() {
+    let env = CliEnv::new();
+    for path in [
+        ".",
+        "./",
+        "/",
+        "../PRIVATE_PATH",
+        "foo/../bar",
+        "a//b",
+        "a/./b",
+        "dir/.git/config",
+        "C:/outside",
+        "\\\\server\\share",
+        "a\nb",
+    ] {
+        let out = env.run(&["review", "--path", path, "--json"], &[]).await;
+        assert!(!out.status.success(), "{path:?}");
+        assert!(out.stdout.is_empty());
+        let message = stderr_of(&out);
+        assert!(
+            message.contains("workspace-relative file or folder"),
+            "{path:?}: {message}"
+        );
+        assert!(!message.contains("PRIVATE_PATH"));
     }
 }

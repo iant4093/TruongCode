@@ -50,6 +50,17 @@ pub(crate) struct Lease {
     _parents: Vec<File>,
 }
 
+// flock is tied to the open file description. A concurrent child can
+// briefly hold a duplicate between fork and exec, even for a close-on-exec
+// descriptor. End our own lease on drop rather than waiting for the last
+// duplicate to close. Each publisher opens its own description.
+#[cfg(unix)]
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let _ = self._handle.unlock();
+    }
+}
+
 pub(super) fn publish(path: &Path) -> Result<Option<Lease>, StorageError> {
     let Some(data) = data_root(path)? else {
         return Ok(None);
@@ -85,10 +96,11 @@ fn acquire(data: &Path, id: Id, publish: bool) -> Result<Lease, StorageError> {
         dir.try_lock()
     }
     .map_err(|_| invalid_history())?;
+    let lease = Lease { _handle: dir };
     if parent_id(data)? != Some(id) {
         return Err(invalid_history());
     }
-    Ok(Lease { _handle: dir })
+    Ok(lease)
 }
 
 #[cfg(windows)]
@@ -292,6 +304,34 @@ pub(crate) fn writer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_descriptors_do_not_extend_a_completed_worktree_lease() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().canonicalize().unwrap().join("opencode-rs");
+        let default = data.join(DEFAULT);
+        let first = publish(&default).unwrap().unwrap();
+        let second = publish(&data.join("history/second.db")).unwrap().unwrap();
+        let id = parent_id(&data).unwrap().unwrap();
+        // Deterministically hold the same open description as a child
+        // would during process creation, with no race or sleep.
+        let inherited_first = first._handle.try_clone().unwrap();
+        let inherited_second = second._handle.try_clone().unwrap();
+        drop(first);
+        assert!(acquire(&data, id, false).is_err());
+        drop(second);
+        let removal = acquire(&data, id, false).unwrap();
+        let inherited_removal = removal._handle.try_clone().unwrap();
+        assert!(publish(&default).is_err());
+        drop(removal);
+        let next = publish(&default).unwrap().unwrap();
+        drop((inherited_first, inherited_second, inherited_removal));
+        assert!(acquire(&data, id, false).is_err());
+        drop(next);
+        assert!(acquire(&data, id, false).is_ok());
+        assert_eq!(fs::read_dir(data).unwrap().count(), 0);
+    }
 
     #[test]
     fn worktree_leases_distinguish_publishers_from_removal() {

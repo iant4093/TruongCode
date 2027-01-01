@@ -80,6 +80,12 @@
 
   var composerForm = $('composer');
   var promptInput = $('promptInput');
+  var draftNotice = $('draftNotice');
+  var draftStatus = $('draftStatus');
+  var draftReview = $('draftReview');
+  var draftCopies = $('draftCopies');
+  var draftStored = $('draftStored');
+  var draftCombine = $('draftCombine');
   var composerWorking = $('composerWorking');
   var composerWorkingText = $('composerWorkingText');
   var composerHint = $('composerHint');
@@ -149,7 +155,13 @@
     draftKey: null,
     drafts: {},
     draftRevision: 0,
+    draftReview: null,
+    draftPress: null,
+    suggestionPress: null,
+    promptComposing: false,
+    homePromptSelection: null,
     sending: null,
+    sendPress: null,
     openDetails: {},
     pinnedToBottom: true,
     scrollAdjusting: false,
@@ -157,17 +169,18 @@
     transcriptSig: null,
     navSig: null,
     homeSig: null,
-    homeTap: null,
     bannerSig: null,
     modelQuery: '',
     modelPendingId: null,
     modelReturnFocus: null,
     modelListSig: null,
+    dismissalTap: null,
     variantPendingId: null,
     variantReturnFocus: null,
     variantListSig: null,
     renameReturnFocus: null,
     renameTarget: null,
+    renameComposing: false,
     drawerOpen: false,
     drawerReturnFocus: null,
     permission: {
@@ -348,15 +361,6 @@
     return '$' + n.toFixed(4);
   }
 
-  function trimPrice(value) {
-    var n = finiteNumber(value, NaN);
-    if (!isFinite(n)) return '';
-    if (n === 0) return '$0';
-    var fixed = n >= 1 ? n.toFixed(2) : n.toFixed(3);
-    fixed = fixed.replace(/0+$/, '').replace(/\.$/, '');
-    return '$' + fixed;
-  }
-
   function safeHref(rawUrl) {
     var s = str(rawUrl).trim();
     if (!s) return null;
@@ -515,7 +519,7 @@
   function providerLabel(id) {
     var key = str(id).toLowerCase();
     if (!key) return 'Other';
-    if (PROVIDER_LABELS[key]) return PROVIDER_LABELS[key];
+    if (typeof PROVIDER_LABELS[key] === 'string') return PROVIDER_LABELS[key];
     return key.charAt(0).toUpperCase() + key.slice(1);
   }
 
@@ -559,6 +563,27 @@
     var p = str(provider).toLowerCase();
     if (p && s.toLowerCase().indexOf(p + '/') === 0) s = s.slice(p.length + 1);
     return humanizeModelId(s);
+  }
+
+  // Match desktop catalog validation. A display label never becomes a
+  // route, and incomplete releases fall back to the model id.
+  function modelRelease(model) {
+    var release = model && model.release;
+    function valid(label) {
+      return typeof label === 'string' && label.length > 0 && label.length <= 128 &&
+        label.trim() === label && /^[\p{Alphabetic}\p{Number} _.+()-]+$/u.test(label) &&
+        new TextEncoder().encode(label).length <= 128;
+    }
+    if (!release || !valid(release.name) || (release.family !== undefined &&
+        (!valid(release.family) || release.family.indexOf(' ') >= 0)) ||
+        typeof release.released !== 'string' || !/^(?!0000)\d{4}-\d{2}-\d{2}$/.test(release.released)) return null;
+    var day = new Date(release.released + 'T00:00:00Z');
+    return Number.isFinite(day.getTime()) && day.toISOString().slice(0, 10) === release.released ? release : null;
+  }
+
+  function pickerName(model) {
+    var release = modelRelease(model);
+    return release ? release.name : modelLabelFromId(model.id, model.provider);
   }
 
   function modeLabel(mode) {
@@ -976,10 +1001,16 @@
     snapshot.busy = !!snapRaw.busy;
     snapshot.activeTurnId = pickField(snapRaw, 'activeTurnId', 'active_turn_id');
     snapshot.mode = str(snapRaw.mode, 'build');
+    // Preserve the exact host stamp. Display-only normalization coerces
+    // missing or malformed dates to zero, which cannot identify a chat.
+    snapshot.picker = pickerReceipt(snapRaw.picker);
+    snapshot.pickerCreatedAt = pickField(snapRaw.session, 'createdAt', 'created_at');
+    if (snapshot.session && snapRaw.session.mode == null) snapshot.session.mode = snapshot.mode;
     snapshot.modelId = str(pickField(snapRaw, 'modelId', 'model_id'));
     snapshot.workspacePath = str(pickField(snapRaw, 'workspacePath', 'workspace_path'));
     var rawEffort = pickField(snapRaw, 'reasoningEffort', 'reasoning_effort');
     snapshot.reasoningEffort = rawEffort == null ? null : String(rawEffort);
+    snapshot.modelFallback = modelFallback(snapRaw, snapshot);
     var home = Object.assign({}, homeRaw);
     home.workspacePath = str(pickField(homeRaw, 'workspacePath', 'workspace_path'), snapshot.workspacePath);
     home.projects = Array.isArray(homeRaw.projects) ? homeRaw.projects.filter(function (p) {
@@ -1155,44 +1186,211 @@
     return 'v2:' + JSON.stringify([snap.workspacePath, session ? String(session.id) : null]);
   }
 
-  function loadDraft(key) {
-    if (!key) return '';
-    if (Object.prototype.hasOwnProperty.call(state.drafts, key)) return state.drafts[key];
-    var value = '';
+  // Each tab edits against the exact text it last loaded or verified. A failed
+  // write stays local to its owner, including while another chat is selected.
+  function readDraft(key) {
     try {
-      var stored = window.localStorage.getItem(DRAFT_PREFIX + key);
-      if (stored != null) value = String(stored);
-    } catch (_) {}
-    state.drafts[key] = value;
-    return value;
+      return window.localStorage.getItem(DRAFT_PREFIX + key) || '';
+    } catch (_) {
+      return undefined;
+    }
   }
 
-  function saveDraft(key, value) {
-    if (!key) return;
-    var v = str(value);
-    state.drafts[key] = v;
-    try {
-      if (v) window.localStorage.setItem(DRAFT_PREFIX + key, v);
-      else window.localStorage.removeItem(DRAFT_PREFIX + key);
-    } catch (_) {}
+  function compareDraft(draft, saved) {
+    if (saved === undefined) draft.issue = 'storage';
+    else if (saved === draft.text) {
+      draft.base = saved;
+      draft.dirty = false;
+      draft.issue = '';
+    } else if (saved !== draft.base) draft.issue = 'changed';
+    else draft.issue = 'storage';
+  }
+
+  function loadDraft(key) {
+    if (!key) return '';
+    var draft = state.drafts[key];
+    var saved = readDraft(key);
+    if (!draft || (!draft.dirty && saved !== undefined)) {
+      draft = state.drafts[key] = { text: saved || '', base: saved, dirty: false };
+    }
+    compareDraft(draft, saved);
+    return draft.text;
+  }
+
+  function writeDraft(key, draft, value, expected) {
+    var saved = readDraft(key);
+    if (saved === undefined || (saved !== expected && saved !== value)) {
+      compareDraft(draft, saved);
+      return false;
+    }
+    if (saved !== value) {
+      try {
+        if (value) window.localStorage.setItem(DRAFT_PREFIX + key, value);
+        else window.localStorage.removeItem(DRAFT_PREFIX + key);
+      } catch (_) {
+        draft.issue = 'storage';
+        return false;
+      }
+      saved = readDraft(key);
+      if (saved !== value) {
+        compareDraft(draft, saved);
+        return false;
+      }
+    }
+    draft.text = value;
+    compareDraft(draft, saved);
+    return true;
   }
 
   function clearDraft(key, expected) {
-    delete state.drafts[key];
-    try {
-      var stored = window.localStorage.getItem(DRAFT_PREFIX + key);
-      if (stored === expected) window.localStorage.removeItem(DRAFT_PREFIX + key);
-      else if (stored != null) state.drafts[key] = stored;
-    } catch (_) {}
+    // A receipt only consumes the exact submitted text. Keep the editor
+    // empty and offer any newer saved text for deliberate review.
+    var draft = state.drafts[key] = { text: '', base: expected, dirty: true };
+    if (!writeDraft(key, draft, '', expected) && draft.issue === 'changed') {
+      draft.dirty = false;
+      draft.base = '';
+    }
+  }
+
+  function transferDraft(source, key, value) {
+    if (!key || !value || (state.drafts[key] && state.drafts[key].dirty)) return;
+    var draft = state.drafts[key] = { text: value, base: '', dirty: true };
+    // Preserve the blank-chat copy until the new chat has a verified copy.
+    if (writeDraft(key, draft, value, '')) clearDraft(source, value);
   }
 
   function recordDraftEdit() {
+    cancelSendPress();
+    closeDraftReview();
     state.draftRevision += 1;
-    saveDraft(state.draftKey, promptInput.value);
+    var draft = state.drafts[state.draftKey];
+    if (!draft) return;
+    draft.text = promptInput.value;
+    draft.dirty = true;
+    writeDraft(state.draftKey, draft, draft.text, draft.base || '');
+  }
+
+  function closeDraftReview() {
+    if (state.draftPress) state.draftPress = { cancelled: true };
+    if (!state.draftReview) return;
+    state.draftReview = null;
+    draftCopies.hidden = true;
+    draftStored.textContent = '';
+    draftReview.setAttribute('aria-expanded', 'false');
+    draftReview.textContent = 'Review';
+  }
+
+  function renderDraftNotice() {
+    updateSuggestions();
+    var draft = state.drafts[state.draftKey];
+    var review = state.draftReview;
+    var press = state.draftPress;
+    if (press && !press.cancelled && (press.draft !== draft || press.owner !== sendPressOwner() ||
+        state.sending || state.view !== 'session')) state.draftPress = { cancelled: true };
+    if (review && (!draft || !draft.issue || review.draft !== draft || review.owner !== sendPressOwner() ||
+        state.sending || state.view !== 'session' || overlayContainer())) {
+      closeDraftReview();
+      review = null;
+    }
+    draftNotice.hidden = !draft || !draft.issue;
+    if (draftNotice.hidden) return;
+    var warning = draft.issue === 'changed' ? 'Draft changed elsewhere. Edits stay in this tab.'
+      : draft.base === undefined ? 'Can’t read saved drafts. Keep this tab open.'
+      : !draft.text ? 'Couldn’t clear the saved draft.'
+      : 'Draft not saved. Keep this tab open.';
+    if (draftStatus.textContent !== warning) draftStatus.textContent = warning;
+    var action = review ? 'Hide' : draft.issue === 'changed' ? 'Review' : 'Retry';
+    if (draftReview.textContent !== action) draftReview.textContent = action;
+    draftReview.disabled = draftCombine.disabled = !!state.sending;
+  }
+
+  function checkStoredDraft() {
+    var draft = state.drafts[state.draftKey];
+    if (!draft) return;
+    var saved = readDraft(state.draftKey);
+    var reviewing = draftCopies.contains(document.activeElement);
+    if (state.draftReview && state.draftReview.saved !== saved) closeDraftReview();
+    if (saved !== draft.base) cancelSendPress();
+    compareDraft(draft, saved);
+    renderDraftNotice();
+    if (reviewing && !state.draftReview && !overlayContainer() && state.view === 'session') {
+      if (draft.issue) draftReview.focus();
+      else focusComposer();
+    }
+  }
+
+  function reviewDraft(key, draft, event) {
+    if (state.draftReview) {
+      closeDraftReview();
+    } else if (draft.issue === 'storage') {
+      if (draft.dirty) writeDraft(key, draft, draft.text, draft.base || '');
+      else if (draft.base === undefined) setComposerValue(loadDraft(key), { silent: true });
+      else compareDraft(draft, readDraft(key));
+    } else {
+      var saved = readDraft(key);
+      compareDraft(draft, saved);
+      if (draft.issue === 'changed') {
+        state.draftReview = {
+          draft: draft, local: draft.text, saved: saved, owner: sendPressOwner(), byPointer: event.detail > 0,
+        };
+        draftStored.textContent = saved || 'No saved text.';
+        $('draftOrder').hidden = !saved || !draft.text;
+        draftCombine.textContent = !saved ? 'Save again' : !draft.text ? 'Load saved' : 'Combine drafts';
+        draftCopies.hidden = false;
+        draftReview.setAttribute('aria-expanded', 'true');
+        draftStored.focus();
+      }
+    }
+    renderDraftNotice();
+    if (draftNotice.hidden) focusComposer();
+  }
+
+  function combineDraft(key, draft) {
+    var review = state.draftReview;
+    if (!review || review.draft !== draft || review.owner !== sendPressOwner() || review.local !== draft.text) return;
+    closeDraftReview();
+    var value = [review.saved, review.local].filter(Boolean).join('\n\n');
+    if (writeDraft(key, draft, value, review.saved)) {
+      state.draftRevision += 1;
+      setComposerValue(value, { silent: true });
+    }
+    renderDraftNotice();
+    if (draft.issue) draftReview.focus();
+    else focusComposer();
+  }
+
+  function bindDraftControl(button, activate) {
+    function remember() {
+      state.draftPress = { button: button, draft: state.drafts[state.draftKey], owner: sendPressOwner() };
+    }
+    button.addEventListener('pointerdown', remember);
+    button.addEventListener('pointercancel', function () { state.draftPress = { cancelled: true }; });
+    button.addEventListener('keydown', function (event) {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      if (event.repeat || event.isComposing || event.keyCode === 229) event.preventDefault();
+      else remember();
+    });
+    button.addEventListener('click', function (event) {
+      var key = state.draftKey;
+      var draft = state.drafts[key];
+      var press = state.draftPress;
+      state.draftPress = null;
+      if (press && (press.button !== button || press.draft !== draft || press.owner !== sendPressOwner())) return;
+      if (!draft || !draft.issue || draft.text !== promptInput.value || !state.authenticated || state.sending ||
+          overlayContainer() || state.view !== 'session' || key !== draftKeyFor(snapshot())) return;
+      // Opening a review can move Combine under the original tap. A
+      // keyboard-opened review has no such pointer gesture to consume.
+      if (button === draftCombine && state.draftReview && state.draftReview.byPointer && event.detail > 1) return;
+      cancelSendPress();
+      activate(key, draft, event);
+    });
   }
 
   function clearAllDrafts() {
+    cancelSendPress();
     state.drafts = {};
+    closeDraftReview();
+    draftNotice.hidden = true;
     try {
       var keys = [];
       for (var i = 0; i < window.localStorage.length; i++) {
@@ -1286,11 +1484,15 @@
     busyBadge.hidden = !(snap && snap.busy);
 
     var model = currentModel();
-    var modelText = snap ? (model && model.id ? modelLabelFromId(model.id, model.provider) : 'Model') : 'Model';
+    var modelText = model && model.id ? pickerName(model) : 'Model';
     if (modelChipLabel.textContent !== modelText) modelChipLabel.textContent = modelText;
-    modelChip.disabled = !pickerTarget(snap) || state.actionInFlight !== null;
-    modelChip.setAttribute('aria-label', 'Choose model' + (snap && model && model.id ? ': ' + modelText : ''));
-    modelChip.title = snap && model && model.id ? 'Model: ' + modelText : 'Choose model';
+    var route = activePickerRoute(snap);
+    modelChip.disabled = !route || state.actionInFlight !== null;
+    var fallback = !!(snap && snap.modelFallback);
+    $('modelFallbackChip').hidden = !fallback;
+    var notice = fallback ? 'Saved model unavailable. ' : '';
+    modelChip.setAttribute('aria-label', notice + 'Choose model' + (snap && model && model.id ? ': ' + modelText : ''));
+    modelChip.title = notice + (model && model.id ? 'Model: ' + modelText + (modelText === model.id ? '' : ' · ' + model.id) : 'Choose model');
 
     var variants = snap && Array.isArray(snap.reasoningVariants) ? snap.reasoningVariants : [];
     var showVariant = variants.length > 1;
@@ -1301,7 +1503,7 @@
       variantChip.setAttribute('aria-label', 'Reasoning effort: ' + effortText);
       variantChip.title = 'Reasoning effort: ' + effortText;
     }
-    variantChip.disabled = !pickerTarget(snap) || state.actionInFlight !== null;
+    variantChip.disabled = !showVariant || !pickerVariants(snap, route) || state.actionInFlight !== null;
 
     var mode = snap ? str(snap.mode, 'build') : '';
     modeExplore.hidden = mode !== 'explore';
@@ -1731,6 +1933,62 @@
     return details;
   }
 
+  // Starters fill only a clean empty draft. Even whitespace may be an
+  // intentional edit, and a different tab may have the only saved copy.
+  function suggestionOwner() {
+    var draft = state.drafts[state.draftKey];
+    if (!draft || draft.issue || draft.dirty || draft.text || promptInput.value ||
+        state.promptComposing || state.sending || state.actionInFlight || !state.authenticated ||
+        state.view !== 'session' || overlayContainer() || pendingPermissions().length ||
+        state.draftKey !== draftKeyFor(snapshot())) return null;
+    var owner = sendPressOwner();
+    return owner && JSON.stringify([owner, snapshot().picker, state.draftRevision]);
+  }
+
+  function cancelSuggestionPress() {
+    if (state.suggestionPress) state.suggestionPress = { cancelled: true };
+  }
+
+  function updateSuggestions() {
+    var empty = transcriptEl.firstElementChild;
+    var row = empty && empty.classList.contains('empty-state') && empty.querySelector('.suggestion-row');
+    if (!row) {
+      state.suggestionPress = null;
+      return;
+    }
+    var owner = suggestionOwner();
+    if (state.suggestionPress && state.suggestionPress.owner !== owner) cancelSuggestionPress();
+    row.hidden = promptInput.value.length !== 0;
+    for (var i = 0; i < row.children.length; i++) row.children[i].disabled = !owner;
+  }
+
+  function bindSuggestion(button, text) {
+    function remember() {
+      state.suggestionPress = { button: button, owner: suggestionOwner() };
+    }
+    button.addEventListener('pointerdown', remember);
+    button.addEventListener('pointercancel', cancelSuggestionPress);
+    button.addEventListener('keydown', function (event) {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      if (event.repeat || event.isComposing || event.keyCode === 229) event.preventDefault();
+      else remember();
+    });
+    button.addEventListener('click', function (event) {
+      if (!transcriptEl.contains(button) || button.disabled) return;
+      var press = state.suggestionPress;
+      state.suggestionPress = null;
+      checkStoredDraft();
+      var owner = suggestionOwner();
+      if (!owner || (press && (press.button !== button || press.owner !== owner))) return;
+      setComposerValue(text);
+      focusComposer();
+      if (plainTap(event)) {
+        state.dismissalTap = pendingTap('starter', event);
+        finishDismissal('starter', true);
+      }
+    });
+  }
+
   function buildEmptyState(snap, workspaceName) {
     var wrap = el('div', 'empty-state');
     var mark = el('div', 'empty-mark');
@@ -1747,6 +2005,7 @@
       var b = el('button', 'suggestion');
       b.type = 'button';
       b.setAttribute('data-suggestion', text);
+      bindSuggestion(b, text);
       b.appendChild(icon('arrow-up'));
       b.appendChild(el('span', '', text));
       row.appendChild(b);
@@ -2077,15 +2336,73 @@
     ta.style.overflowY = (ta.scrollHeight || 0) > 148 ? 'auto' : 'hidden';
   }
 
+  function promptSelection() {
+    return {
+      start: promptInput.selectionStart, end: promptInput.selectionEnd, direction: promptInput.selectionDirection,
+      top: promptInput.scrollTop, left: promptInput.scrollLeft,
+    };
+  }
+
+  function restorePromptSelection(selection) {
+    promptInput.setSelectionRange(selection.start, selection.end, selection.direction);
+    promptInput.scrollTop = selection.top;
+    promptInput.scrollLeft = selection.left;
+  }
+
+  // Assigning .value leaves native undo/redo attached to the old editing
+  // session. A later Redo can put the previous chat's text into a new draft.
+  // Keep the live node for ordinary edits and polls. Replace it at a real
+  // ownership boundary, including a send that leaves a follow-up in place.
+  function renewPromptInput(text, keepSelection) {
+    var old = promptInput;
+    var focused = old === document.activeElement;
+    var selection = keepSelection && text === old.value && promptSelection();
+    state.homePromptSelection = null;
+    cancelSendPress();
+    cancelSuggestionPress();
+    state.promptComposing = false;
+    promptInput = old.cloneNode(false);
+    promptInput.value = text;
+    promptInput.disabled = !state.draftKey;
+    old.replaceWith(promptInput);
+    old.value = '';
+    autoGrowComposer();
+    if (focused && !promptInput.disabled && !overlayContainer() && !pendingPermissions().length) focusComposer();
+    if (selection) restorePromptSelection(selection);
+    else promptInput.setSelectionRange(text.length, text.length);
+  }
+
+  function protectPromptHistory(event) {
+    if (event.target !== promptInput || (state.view === 'session' && !overlayContainer()) ||
+        (event.inputType !== 'historyUndo' && event.inputType !== 'historyRedo')) return false;
+    // WebKit can undo edits in the inert composer together with edits in
+    // the dialog. Cancelling alone leaves a Redo that duplicates the draft.
+    // Some native commands also deliver input without a beforeinput.
+    event.preventDefault();
+    var previous = promptInput;
+    var draft = state.drafts[state.draftKey];
+    var selection = state.homePromptSelection;
+    renewPromptInput(event.type === 'input' && draft ? draft.text : previous.value, true);
+    // This field still belongs to the same draft. Hidden layout cannot
+    // restore its scroll position until we return from Home.
+    state.homePromptSelection = selection;
+    if (state.modelReturnFocus === previous) state.modelReturnFocus = promptInput;
+    if (state.variantReturnFocus === previous) state.variantReturnFocus = promptInput;
+    if (state.renameReturnFocus === previous) state.renameReturnFocus = promptInput;
+    if (state.drawerReturnFocus === previous) state.drawerReturnFocus = promptInput;
+    return true;
+  }
+
   function setComposerValue(value, opts) {
     opts = opts || {};
-    promptInput.value = str(value);
-    autoGrowComposer();
+    var text = str(value);
+    if (opts.renew || text !== promptInput.value) renewPromptInput(text, opts.keepSelection);
     if (!opts.silent) recordDraftEdit();
     updateComposer();
   }
 
   function updateComposer() {
+    renderDraftNotice();
     var snap = snapshot();
     var busy = !!(snap && snap.busy);
     var live = state.connection === 'live';
@@ -2124,6 +2441,7 @@
   function updateChrome() {
     updateHeader();
     updateComposer();
+    renderHome();
   }
 
   /* ============================================================== navigation */
@@ -2232,16 +2550,28 @@
 
   /* ================================================================== home */
 
+  // A first prompt can exist before the host gives the chat an ID. Use
+  // this tab's live draft, including edits that storage could not save.
+  function homeDraftKey(snap) {
+    if (!state.authenticated || state.view !== 'home' || state.actionInFlight ||
+        !snap || snap.session || !state.draftKey || state.draftKey !== draftKeyFor(snap)) return null;
+    var draft = state.drafts[state.draftKey];
+    return draft && draft.text && draft.text === promptInput.value ? state.draftKey : null;
+  }
+
   function renderHome() {
     if (state.view !== 'home') return;
     var snap = snapshot();
     var nav = deriveNavigation();
+    var draftKey = homeDraftKey(snap);
+    var revision = state.draftRevision;
     var sig;
     try {
       sig = JSON.stringify([
         nav.workspacePath,
         nav.currentSessionId,
         !!snap,
+        draftKey ? revision : null,
         nav.projects.map(function (p) {
           return [p.path, p.name, p.sessionCount, p.updatedAt];
         }),
@@ -2286,7 +2616,22 @@
       });
       actions.appendChild(resume);
     } else {
-      var start = el('button', 'button button-primary');
+      if (draftKey) {
+        var back = el('button', 'button button-primary');
+        back.type = 'button';
+        back.dataset.focusKey = 'home-draft:' + nav.workspacePath;
+        back.appendChild(icon('arrow-left'));
+        back.appendChild(el('span', '', 'Resume draft'));
+        back.addEventListener('click', function (event) {
+          if (!back.isConnected || overlayContainer() || pendingPermissions().length ||
+              revision !== state.draftRevision || draftKey !== homeDraftKey(snapshot())) return;
+          if (plainTap(event)) state.dismissalTap = pendingTap('home-draft', event);
+          setView('session', { focusComposer: true });
+          finishDismissal('home-draft', true);
+        });
+        actions.appendChild(back);
+      }
+      var start = el('button', draftKey ? 'button' : 'button button-primary');
       start.type = 'button';
       start.appendChild(icon('plus'));
       start.appendChild(el('span', '', 'New session'));
@@ -2392,44 +2737,11 @@
 
   /* ================================================================== views */
 
-  // A second tap on a Home row can reach Send, Stop or a starter once
-  // navigation replaces Home with the selected chat. Bind it to that
-  // destination only on success. A slow request must not extend the guard.
-  function homeTapOwner(snap) {
-    return JSON.stringify([draftKeyFor(snap), actionTarget(snap), snap && snap.session && snap.session.createdAt,
-      snap && snap.reasoningEffort, state.draftRevision]);
-  }
-
-  function forgetHomeTap() {
-    state.homeTap = null;
-  }
-
-  function guardHomeTap(event) {
-    var tap = state.homeTap;
-    forgetHomeTap();
-    if (!event.detail || event.button !== 0 || event.ctrlKey || event.metaKey ||
-        event.shiftKey || event.altKey || overlayContainer()) return;
-    if (state.view === 'home') {
-      if (!state.actionInFlight && homePane.contains(event.target) && event.target.closest && event.target.closest('button')) {
-        state.homeTap = { x: event.clientX, y: event.clientY, at: event.timeStamp };
-      }
-      return;
-    }
-    if (!tap || tap.owner !== homeTapOwner(snapshot()) || event.timeStamp < tap.at ||
-        event.timeStamp - tap.at > 400 || Math.hypot(event.clientX - tap.x, event.clientY - tap.y) > 24) return;
-    event.preventDefault();
-    event.stopPropagation();
-  }
-
   function setView(view, opts) {
     opts = opts || {};
     var next = view === 'home' ? 'home' : 'session';
     var previous = state.view;
-    if (state.homeTap && previous === 'home' && next === 'session' && !overlayContainer()) {
-      state.homeTap.owner = homeTapOwner(snapshot());
-    } else {
-      forgetHomeTap();
-    }
+    if (next === 'home' && previous === 'session') state.homePromptSelection = promptSelection();
     state.view = next;
     updateHeader();
     renderNavigation();
@@ -2437,7 +2749,11 @@
     updateComposer();
     updateJumpButton();
     if (next === 'session') {
+      if (previous === 'home') finishDismissal('home', true);
+      state.homeSig = null;
       autoGrowComposer();
+      if (state.homePromptSelection) restorePromptSelection(state.homePromptSelection);
+      state.homePromptSelection = null;
       if (previous !== 'session' && state.pinnedToBottom) {
         window.requestAnimationFrame(function () {
           scrollToBottom(false);
@@ -2457,7 +2773,7 @@
   }
 
   function openHome() {
-    closeDrawer(false);
+    closeDrawer(false, true);
     setView('home', { focus: true });
   }
 
@@ -2484,6 +2800,10 @@
       menuBtn.setAttribute('aria-expanded', 'false');
     }
     var overlays = overlayIsOpen();
+    if (overlays || state.drawerOpen) {
+      closeDraftReview();
+      renderDraftNotice();
+    } else updateSuggestions();
     remoteApp.inert = overlays;
     sidebar.inert = mobile && !state.drawerOpen;
     mainEl.inert = mobile && state.drawerOpen && !overlays;
@@ -2499,7 +2819,7 @@
   function openDrawer() {
     if (!isMobile() || state.drawerOpen || overlayIsOpen()) return;
     state.drawerOpen = true;
-    state.drawerReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : menuBtn;
+    state.drawerReturnFocus = dialogReturnFocus(menuBtn);
     closeDrawerErrorReset();
     drawerScrim.hidden = false;
     remoteApp.classList.add('drawer-open');
@@ -2507,6 +2827,7 @@
     syncInert();
     renderDrawerError();
     window.requestAnimationFrame(function () {
+      if (!state.drawerOpen || sidebar.contains(document.activeElement)) return;
       try {
         drawerCloseBtn.focus({ preventScroll: true });
       } catch (_) {}
@@ -2520,7 +2841,7 @@
     }
   }
 
-  function closeDrawer(restoreFocus) {
+  function closeDrawer(restoreFocus, navigated) {
     if (!state.drawerOpen) {
       if (restoreFocus === undefined) restoreFocus = false;
       return;
@@ -2531,6 +2852,7 @@
     menuBtn.setAttribute('aria-expanded', 'false');
     renderDrawerError();
     syncInert();
+    finishDismissal('drawer', restoreFocus !== false || navigated);
     if (restoreFocus === undefined) restoreFocus = true;
     if (restoreFocus) {
       var target = state.drawerReturnFocus || menuBtn;
@@ -2564,18 +2886,20 @@
   function filteredModels() {
     var snap = snapshot();
     var models = snap && Array.isArray(snap.models) ? snap.models.slice() : [];
-    var q = state.modelQuery.trim().toLowerCase();
-    var filtered = !q
+    var terms = state.modelQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    var filtered = !terms.length
       ? models
       : models.filter(function (m) {
           if (!m || m.id == null) return false;
-          var text = [str(m.id), modelLabelFromId(m.id, m.provider), providerLabel(m.provider)].join(' ').toLowerCase();
-          return text.indexOf(q) >= 0;
+          var release = modelRelease(m);
+          var text = [str(m.id), modelLabelFromId(m.id, m.provider), str(m.provider), providerLabel(m.provider),
+            release && release.name, release && release.family].join(' ').toLowerCase();
+          return terms.every(function (term) { return text.indexOf(term) >= 0; });
         });
     var current = currentModel();
     // Order groups by first appearance in the server's catalog.
     var groups = [];
-    var index = {};
+    var index = Object.create(null);
     filtered.forEach(function (m) {
       if (!m || m.id == null) return;
       var provider = str(m.provider) || 'other';
@@ -2588,33 +2912,64 @@
     return { groups: groups, currentId: current ? current.id : '', total: models.length };
   }
 
+  function modelPrice(model) {
+    var input = pickField(model, 'inputCostPerMtok', 'input_cost_per_mtok');
+    var output = pickField(model, 'outputCostPerMtok', 'output_cost_per_mtok');
+    var unknown = pickField(model, 'pricingUnknown', 'pricing_unknown');
+    if (model.provider === 'opencode' && input === 0 && output === 0) return 'OpenCode key or plan';
+    if ((unknown !== undefined && unknown !== false) ||
+        (model.pricing_unknown !== undefined && model.pricing_unknown !== false) ||
+        (model.input_cost_per_mtok !== undefined && model.input_cost_per_mtok !== input) ||
+        (model.output_cost_per_mtok !== undefined && model.output_cost_per_mtok !== output) ||
+        !Number.isFinite(input) || !Number.isFinite(output) || input < 0 || output < 0) return 'Price unknown';
+    // Only bundled OpenRouter routes have verified zero prices on native
+    // hosts. Older gateways can use the same zeros for missing prices.
+    if (input === 0 && output === 0) return model.provider === 'openrouter' || unknown === false ? 'Free' : 'Price unknown';
+    return '$' + input + ' in / $' + output + ' out per Mtok';
+  }
+
   function modelSecondary(model) {
-    var bits = [];
-    var ctx = finiteNumber(model.contextWindow, 0);
-    if (ctx > 0) bits.push(formatTokenCount(ctx) + ' context');
-    var tin = finiteNumber(model.inputCostPerMtok, NaN);
-    var tout = finiteNumber(model.outputCostPerMtok, NaN);
-    if (isFinite(tin) || isFinite(tout)) {
-      var priceIn = trimPrice(isFinite(tin) ? tin : 0);
-      var priceOut = trimPrice(isFinite(tout) ? tout : 0);
-      if (priceIn === '$0' && priceOut === '$0') bits.push('Free');
-      else bits.push(priceIn + ' / ' + priceOut + ' per Mtok');
+    var limits = [];
+    function limit(camel, snake, label) {
+      var n = pickField(model, camel, snake);
+      if (Number.isSafeInteger(n) && n > 0) limits.push(formatTokenCount(n) + ' ' + label);
     }
-    if (model.supportsThinking) bits.push('Reasoning');
-    if (model.supportsCaching) bits.push('Caching');
-    return bits.join(' · ');
+    limit('contextWindow', 'context_window', 'context');
+    limit('maxInput', 'max_input', 'input');
+    limit('maxOutput', 'max_output', 'output');
+    var capabilities = [];
+    if (pickField(model, 'supportsThinking', 'supports_thinking') === true) capabilities.push('Reasoning');
+    if (pickField(model, 'supportsCaching', 'supports_caching') === true) capabilities.push('Caching');
+    var tools = pickField(model, 'supportsTools', 'supports_tools');
+    if (tools === true || tools === false) capabilities.push(tools ? 'Tools' : 'No tools');
+    return [limits.join(' · '), modelPrice(model), capabilities.join(' · ')].filter(Boolean).join('\n');
+  }
+
+  function updateModelDetails(main, model) {
+    var name = pickerName(model);
+    var labels = [name, name === model.id ? '' : str(model.id), modelSecondary(model)];
+    labels.forEach(function (label, index) {
+      var field = main.children[index];
+      if (field.textContent !== label) field.textContent = label;
+      var hidden = !label;
+      if (field.hidden !== hidden) field.hidden = hidden;
+    });
   }
 
   function renderModelList() {
     var snap = snapshot();
     if (!snap) return;
     var data = filteredModels();
+    var repair = !!snap.modelFallback;
+    $('modelFallbackNotice').hidden = !repair;
+    $('modelFoot').hidden = repair;
     var busy = state.actionInFlight === 'model';
     var sig;
     try {
       sig = JSON.stringify([
         state.modelQuery,
         state.modelPendingId,
+        repair,
         busy,
         data.currentId,
         data.groups.map(function (g) {
@@ -2624,8 +2979,22 @@
     } catch (_) {
       sig = String(Date.now());
     }
-    if (sig === state.modelListSig) return;
+    // A poll can change limits, rates or a display name without changing
+    // any row identity. Keep the actual buttons and current focus intact.
+    if (sig === state.modelListSig) {
+      var details = modelList.querySelectorAll('.model-main');
+      var index = 0;
+      data.groups.forEach(function (group) {
+        group.models.forEach(function (model) { updateModelDetails(details[index++], model); });
+      });
+      return;
+    }
+    var focused = modelList.contains(document.activeElement) && document.activeElement.dataset.modelId;
     state.modelListSig = sig;
+    var counts = Object.create(null);
+    snap.models.forEach(function (row) {
+      if (row && typeof row.id === 'string') counts[row.id] = (counts[row.id] || 0) + 1;
+    });
     var frag = document.createDocumentFragment();
     data.groups.forEach(function (group) {
       var wrap = el('div', 'model-group');
@@ -2635,28 +3004,35 @@
       wrap.appendChild(heading);
       group.models.forEach(function (model) {
         var id = String(model.id);
-        var isCurrent = id === data.currentId;
+        var canRepair = repair && id === data.currentId;
+        var isCurrent = !canRepair && id === data.currentId;
         var pending = busy && state.modelPendingId === id;
-        var row = el('button', 'model-row' + (isCurrent ? ' is-current' : ''));
+        var row = el('button', 'model-row' + (isCurrent ? ' is-current' : canRepair ? ' is-fallback' : ''));
         row.type = 'button';
         row.dataset.modelId = id;
         row.dataset.focusKey = 'model:' + id;
-        row.disabled = busy || state.actionInFlight !== null;
+        row.disabled = busy || state.actionInFlight !== null || counts[id] !== 1 ||
+          !id || id.trim() !== id || !str(model.provider).trim();
         row.setAttribute('aria-pressed', isCurrent ? 'true' : 'false');
         var iconWrap = el('span', 'model-icon', providerInitials(model.provider));
         iconWrap.setAttribute('aria-hidden', 'true');
         row.appendChild(iconWrap);
         var main = el('span', 'model-main');
-        main.appendChild(el('span', 'model-name', modelLabelFromId(id, model.provider)));
-        var sub = modelSecondary(model);
-        if (sub) main.appendChild(el('span', 'model-sub', sub));
+        main.appendChild(el('span', 'model-name'));
+        main.appendChild(el('span', 'model-route'));
+        main.appendChild(el('span', 'model-sub'));
+        updateModelDetails(main, model);
+        if (canRepair) {
+          row.setAttribute('aria-describedby', 'modelFallbackNotice');
+          main.appendChild(el('span', 'model-fallback-action', 'Use for this chat'));
+        }
         row.appendChild(main);
         if (pending) {
           var sp = el('span', 'spinner');
           sp.setAttribute('aria-hidden', 'true');
           row.appendChild(sp);
         }
-        row.appendChild(icon('check', 'model-check'));
+        if (!canRepair) row.appendChild(icon('check', 'model-check'));
         row.addEventListener('click', function () {
           if (row.isConnected) void chooseModel(id);
         });
@@ -2665,6 +3041,7 @@
       frag.appendChild(wrap);
     });
     modelList.replaceChildren(frag);
+    if (focused && !state.actionInFlight) focusModelRow(focused);
     modelEmpty.hidden = data.groups.length > 0 || data.total === 0;
     if (data.total === 0) {
       modelEmpty.textContent = 'No models are available from the server.';
@@ -2675,9 +3052,27 @@
     }
   }
 
+  function dialogReturnFocus(opener) {
+    // WebKit can leave focus on the document when a button is tapped.
+    var focused = document.activeElement;
+    return focused instanceof HTMLElement && focused !== document.body &&
+      focused !== document.documentElement ? focused : opener;
+  }
+
+  // Assigning .value alone leaves discarded edits available to Undo/Redo
+  // in the next dialog, which may belong to a different chat.
+  function freshDialogInput(previous) {
+    var next = previous.cloneNode(false);
+    next.value = '';
+    previous.replaceWith(next);
+    previous.value = '';
+    return next;
+  }
+
   function openModelSheet() {
-    if (state.actionInFlight || !pickerTarget(snapshot())) return;
-    state.modelReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : modelChip;
+    if (state.actionInFlight || !activePickerRoute(snapshot())) return;
+    state.modelReturnFocus = dialogReturnFocus(modelChip);
+    var search = modelSearch;
     state.modelQuery = '';
     modelSearch.value = '';
     modelSearchClear.hidden = true;
@@ -2690,6 +3085,9 @@
     syncInert();
     renderModelList();
     window.requestAnimationFrame(function () {
+      // A fast selection can already own focus, including a refused retry.
+      if (modelOverlay.hidden || modelSearch !== search || state.modelPendingId !== null ||
+          !modelError.hidden || modelOverlay.contains(document.activeElement)) return;
       try {
         modelSearch.focus({ preventScroll: true });
       } catch (_) {}
@@ -2702,7 +3100,11 @@
       return;
     }
     modelOverlay.hidden = true;
+    finishDismissal('model', restoreFocus !== false);
     modelChip.setAttribute('aria-expanded', 'false');
+    state.modelQuery = '';
+    modelSearch = freshDialogInput(modelSearch);
+    modelSearchClear.hidden = true;
     state.modelPendingId = null;
     state.modelListSig = null;
     clearModelError();
@@ -2730,6 +3132,8 @@
       if (rows[i].dataset.modelId === id && !rows[i].disabled) {
         try {
           rows[i].focus({ preventScroll: true });
+          var action = rows[i].querySelector('.model-fallback-action');
+          if (action) action.scrollIntoView({ block: 'nearest' });
         } catch (_) {}
         return;
       }
@@ -2757,6 +3161,9 @@
     var options = effortOptions(snap);
     var current = currentEffortId(snap);
     var busy = state.actionInFlight === 'variant';
+    var model = currentModel();
+    var description = 'How much thinking ' + (model ? pickerName(model) : 'the model') + ' does before it answers.';
+    if (variantDesc.textContent !== description) variantDesc.textContent = description;
     var sig;
     try {
       sig = JSON.stringify([current, state.variantPendingId, busy, options]);
@@ -2792,14 +3199,13 @@
       frag.appendChild(row);
     });
     variantList.replaceChildren(frag);
-    variantDesc.textContent = 'How much thinking ' + (currentModel() ? modelLabelFromId(currentModel().id, currentModel().provider) : 'the model') + ' does before it answers.';
   }
 
   function openVariantSheet() {
     var snap = snapshot();
-    if (state.actionInFlight || !pickerTarget(snap)) return;
-    if (!(snap.reasoningVariants && snap.reasoningVariants.length > 1)) return;
-    state.variantReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : variantChip;
+    if (state.actionInFlight || !snap || snap.reasoningVariants.length <= 1 ||
+        !pickerVariants(snap, activePickerRoute(snap))) return;
+    state.variantReturnFocus = dialogReturnFocus(variantChip);
     state.variantListSig = null;
     state.variantPendingId = null;
     clearVariantError();
@@ -2809,6 +3215,8 @@
     syncInert();
     renderVariantList();
     window.requestAnimationFrame(function () {
+      if (variantOverlay.hidden || state.variantPendingId !== null || !variantError.hidden ||
+          variantOverlay.contains(document.activeElement)) return;
       var current = currentEffortId(snapshot());
       var rows = variantList.querySelectorAll('.variant-row');
       var target = null;
@@ -2827,6 +3235,7 @@
       return;
     }
     variantOverlay.hidden = true;
+    finishDismissal('variant', restoreFocus !== false);
     variantChip.setAttribute('aria-expanded', 'false');
     state.variantPendingId = null;
     state.variantListSig = null;
@@ -2892,14 +3301,16 @@
     var target = renameTarget(snapshot());
     if (!target || !canMutate() || overlayIsOpen()) return;
     state.renameTarget = target;
-    state.renameReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : renameBtn;
+    state.renameReturnFocus = dialogReturnFocus(renameBtn);
     renameInput.value = target.title;
+    var initialTitle = renameInput.value;
     clearRenameError();
     renameOverlay.hidden = false;
     syncRenamePending();
     syncInert();
     window.requestAnimationFrame(function () {
-      if (state.renameTarget !== target || renameOverlay.hidden) return;
+      if (state.renameTarget !== target || renameOverlay.hidden || state.renameComposing ||
+          renameInput.value !== initialTitle || renameOverlay.contains(document.activeElement)) return;
       try {
         renameInput.focus({ preventScroll: true });
         renameInput.select();
@@ -2911,8 +3322,10 @@
     if (renameOverlay.hidden) return;
     if (!force && state.actionInFlight === 'rename') return;
     renameOverlay.hidden = true;
+    finishDismissal('rename', restoreFocus !== false);
     state.renameTarget = null;
-    renameInput.value = '';
+    state.renameComposing = false;
+    renameInput = freshDialogInput(renameInput);
     clearRenameError();
     syncInert();
     if (restoreFocus !== false) {
@@ -3165,6 +3578,7 @@
     updateHeader();
     updateComposer();
     syncPendingUi();
+    renderHome();
   }
 
   async function performAction(name, path, body, opts) {
@@ -3210,7 +3624,7 @@
     var wasDrawer = state.drawerOpen;
     var res = await performAction('open-session', '/api/session/open', { sessionId: sessionId }, { prefix: 'Couldn’t open that session.' });
     if (res.ok) {
-      closeDrawer(false);
+      closeDrawer(false, true);
       setView('session', { focusTranscript: wasDrawer || state.view === 'home' });
       if (wasDrawer || isMobile()) focusTranscript();
       updateHeader();
@@ -3227,7 +3641,7 @@
     var wasDrawer = state.drawerOpen;
     var res = await performAction('open-project', '/api/project/open', { path: path }, { prefix: 'Couldn’t open that project.' });
     if (res.ok) {
-      closeDrawer(false);
+      closeDrawer(false, true);
       setView('session', { focusTranscript: true });
       if (wasDrawer || isMobile()) focusTranscript();
     }
@@ -3249,7 +3663,7 @@
       var current = chatTarget(snapshot());
       if (!current || current.workspace !== target.chat.workspace ||
           !current.session_id || current.session_id !== res.data.createdSessionId) return;
-      closeDrawer(false);
+      closeDrawer(false, true);
       setView('session', { focusComposer: true });
       if (wasDrawer) focusComposer();
       announce('New session started.');
@@ -3320,35 +3734,234 @@
     });
   }
 
-  function pickerOwner(snap) {
-    return JSON.stringify([pickerTarget(snap), snap && snap.reasoningEffort, snap && snap.mode]);
+  // Phone pages can outlive several desktop selections. A model id can
+  // recur under a different provider, and a restored chat can reuse its id.
+  function pickerRoute(snap, id) {
+    if (!snap || typeof id !== 'string' || !id || id.trim() !== id) return null;
+    var selected = null;
+    for (var i = 0; i < snap.models.length; i++) {
+      var row = snap.models[i];
+      if (!row || row.id !== id) continue;
+      if (selected || typeof row.provider !== 'string' || !row.provider || row.provider.trim() !== row.provider) return null;
+      selected = row;
+    }
+    return selected;
+  }
+
+  // The native review binds private routes without publishing endpoints.
+  // Missing on an older host, null on an invalid or stale modern display.
+  function pickerReceipt(value) {
+    if (value === undefined) return undefined;
+    var digest = /^[0-9a-f]{64}$/;
+    if (!value || typeof value !== 'object' || Object.keys(value).length !== 2 ||
+        typeof value.owner !== 'string' || !digest.test(value.owner) ||
+        typeof value.catalog !== 'string' || !digest.test(value.catalog)) return null;
+    return { owner: value.owner, catalog: value.catalog };
+  }
+
+  function activePickerRoute(snap) {
+    if (!pickerTarget(snap) || snap.picker === null) return null;
+    var chat = snap.session;
+    if (chat) {
+      if (chat.mode !== snap.mode || (snap.pickerCreatedAt !== undefined &&
+          (!Number.isSafeInteger(snap.pickerCreatedAt) || snap.pickerCreatedAt < 0))) return null;
+      var listed = snap.sessions.filter(function (row) { return row.id === chat.id; });
+      if (listed.length > 1 || listed.some(function (row) {
+        return row.parentId || (row.createdAt && row.createdAt !== chat.createdAt) ||
+          (row.modelId && row.modelId !== chat.modelId);
+      })) return null;
+    }
+    return pickerRoute(snap, snap.modelId);
+  }
+
+  // Older clients only have a top-level variant list. When both lists
+  // exist they must describe the same choices, including Default.
+  function pickerVariants(snap, route) {
+    if (!route) return null;
+    var offered = pickField(route, 'reasoningVariants', 'reasoning_variants');
+    var variants = snap.reasoningVariants;
+    if (offered !== undefined && (!Array.isArray(offered) || offered.length !== variants.length)) return null;
+    var ids = [];
+    for (var i = 0; i < variants.length; i++) {
+      var id = variants[i].id;
+      if (typeof id !== 'string' || !/^(default|minimal|low|medium|high|xhigh|max|persistent)$/.test(id) ||
+          ids.indexOf(id) !== -1 || (id === 'default' && i !== 0) ||
+          (variants[i].label && str(variants[i].label).toLowerCase() !== id)) return null;
+      if (offered && (!offered[i] || offered[i].id !== id ||
+          (offered[i].label && str(offered[i].label).toLowerCase() !== id))) return null;
+      ids.push(id);
+    }
+    if ((!offered || !offered.length) && ids[0] !== 'default') ids.unshift('default');
+    return ids[0] === 'default' && ids.indexOf(currentEffortId(snap)) !== -1 ? ids : null;
+  }
+
+  // Display normalization fills missing values on older hosts. Saving a
+  // fallback needs an explicit modern snapshot, including the original row.
+  function reviewField(row, camel, snake) {
+    if (row[camel] !== undefined && row[snake] !== undefined && row[camel] !== row[snake]) return undefined;
+    return pickField(row, camel, snake);
+  }
+
+  function reviewedBuild(raw, snap) {
+    var chat = snap.session;
+    if (!snap.picker || !chat || raw.agent !== 'build' || raw.busy !== false ||
+        (raw.mode !== 'plan' && raw.mode !== 'build') || !Array.isArray(raw.sessions) ||
+        typeof chat.id !== 'string' || !chat.id || typeof chat.modelId !== 'string' ||
+        !chat.modelId || chat.modelId.trim() !== chat.modelId || !Number.isSafeInteger(snap.pickerCreatedAt) ||
+        snap.pickerCreatedAt <= 0 || reviewField(raw, 'workspacePath', 'workspace_path') !== snap.workspacePath ||
+        reviewField(raw, 'modelId', 'model_id') !== snap.modelId ||
+        reviewField(raw, 'baseModelId', 'base_model_id') !== snap.modelId ||
+        reviewField(raw, 'reasoningEffort', 'reasoning_effort') !== snap.reasoningEffort) return false;
+    function matches(row) {
+      return row.mode === raw.mode && reviewField(row, 'parentId', 'parent_id') === null &&
+        reviewField(row, 'createdAt', 'created_at') === snap.pickerCreatedAt &&
+        reviewField(row, 'modelId', 'model_id') === chat.modelId;
+    }
+    return matches(raw.session) && raw.sessions.every(function (row) {
+      return row && (row.id !== chat.id || matches(row));
+    }) && !!pickerVariants(snap, activePickerRoute(snap));
+  }
+
+  function modelFallback(raw, snap) {
+    if (!reviewedBuild(raw, snap) || snap.session.modelId === snap.modelId ||
+        snap.models.some(function (row) { return !row || row.id === snap.session.modelId; })) return null;
+    return {
+      saved_model: snap.session.modelId,
+      created_at: snap.pickerCreatedAt,
+      provider: pickerRoute(snap, snap.modelId).provider,
+    };
+  }
+
+  function pickerOwner(snap, kind) {
+    var route = activePickerRoute(snap);
+    if (!route) return null;
+    var options = kind === 'variant' ? pickerVariants(snap, route) : snap.models.map(function (row) {
+      return row && [row.id, row.provider];
+    });
+    if (!options || (kind === 'variant' && options.length <= 1)) return null;
+    var chat = snap.session;
+    return JSON.stringify([pickerTarget(snap), snap.picker, snap.reasoningEffort, snap.mode, route.provider,
+      snap.pickerCreatedAt, chat && chat.modelId, pickField(snap, 'baseModelId', 'base_model_id'),
+      kind === 'model' && snap.modelFallback, options]);
+  }
+
+  function confirmsPickerChoice(kind, snap, body, route, data) {
+    var next = buildState(data).snapshot;
+    var target = pickerTarget(next);
+    var active = activePickerRoute(next);
+    if (snap.picker ? !next.picker || next.picker.catalog !== snap.picker.catalog ||
+        next.picker.owner === snap.picker.owner : next.picker !== undefined) return false;
+    if (!target || !active || active.provider !== route.provider || next.mode !== snap.mode ||
+        target.workspace !== body.target.workspace || target.session_id !== body.target.session_id ||
+        target.model !== body.modelId || next.pickerCreatedAt !== snap.pickerCreatedAt) return false;
+    var base = pickField(next, 'baseModelId', 'base_model_id');
+    var previous = pickField(snap, 'baseModelId', 'base_model_id');
+    if (kind === 'variant') {
+      return target.agent === body.target.agent && base === previous &&
+        (!next.session || next.session.modelId === snap.session.modelId) &&
+        pickField(data.snapshot, 'reasoningEffort', 'reasoning_effort') !== undefined &&
+        currentEffortId(next) === (body.reasoningEffort || 'default') && !!pickerVariants(next, active);
+    }
+    if (body.fallback && (!reviewedBuild(data.snapshot, next) || next.reasoningEffort !== snap.reasoningEffort ||
+        next.models.some(function (row) { return !row || row.id === body.fallback.saved_model; }))) return false;
+    var prior = pickerRoute(next, body.target.model);
+    return target.agent === 'build' && prior && prior.provider === pickerRoute(snap, body.target.model).provider &&
+      !!pickerVariants(next, active) &&
+      ((previous === undefined && base === undefined) || base === body.modelId) &&
+      (!next.session || (!snap.session.modelId && !next.session.modelId) || next.session.modelId === body.modelId);
   }
 
   async function applyPickerChoice(kind, snap, body) {
-    var owner = pickerOwner(snap);
+    var owner = pickerOwner(snap, kind);
+    var route = pickerRoute(snap, body.modelId);
+    var changed = { ok: false, error: { message: 'The chat or model changed. Check your choice and try again.' } };
     body.target = pickerTarget(snap);
-    if (!body.target) return { skipped: true };
+    if (!owner || !route || !body.target) return changed;
+    if (snap.picker) body.picker = snap.picker;
+    if (kind === 'variant') {
+      var offered = pickerVariants(snap, route);
+      if (!offered || offered.indexOf(body.reasoningEffort || 'default') === -1) return changed;
+    }
     var applied = false;
     var res = await performAction(kind, '/api/model', body, {
       silent: true,
       onState: function (data) {
-        var next = pickerTarget(buildState(data).snapshot);
-        if (owner !== pickerOwner(snapshot()) || !next ||
-            next.workspace !== body.target.workspace || next.session_id !== body.target.session_id ||
-            next.agent !== (kind === 'variant' ? body.target.agent : 'build') ||
-            next.model !== body.modelId) return;
+        if ((body.fallback && modelOverlay.hidden) || owner !== pickerOwner(snapshot(), kind) ||
+            !confirmsPickerChoice(kind, snap, body, route, data)) return;
         applied = true;
         applyState(data);
       },
     });
-    if (res.ok ? !applied : owner !== pickerOwner(snapshot())) return { skipped: true };
-    return res;
+    if (!applied && ((body.fallback && modelOverlay.hidden) || owner !== pickerOwner(snapshot(), kind))) return { skipped: true };
+    return res.ok && !applied ? changed : res;
+  }
+
+  function dismissalOwner(snap) {
+    // The drawer and Rename can also close during a running turn.
+    return pickerOwner(snap, 'model') || JSON.stringify([
+      draftKeyFor(snap), actionTarget(snap), snap && snap.pickerCreatedAt, snap && snap.picker,
+    ]);
+  }
+
+  function forgetDismissalTap() {
+    state.dismissalTap = null;
+  }
+
+  function plainTap(event) {
+    return event.detail > 0 && event.button === 0 && !event.ctrlKey && !event.metaKey &&
+      !event.shiftKey && !event.altKey;
+  }
+
+  function pendingTap(kind, event) {
+    return { pending: kind, x: event.clientX, y: event.clientY, at: event.timeStamp };
+  }
+
+  // Only a deliberate dismissal arms the guard. An async choice may have
+  // changed the chat or model, so bind the *new* controls at that point.
+  function finishDismissal(kind, deliberate) {
+    var tap = state.dismissalTap;
+    if (!tap || tap.pending !== kind) return;
+    if (!deliberate || overlayContainer()) {
+      forgetDismissalTap();
+      return;
+    }
+    tap.pending = null;
+    tap.refocus = kind === 'starter' || kind === 'home-draft';
+    tap.owner = dismissalOwner(snapshot());
+    tap.draft = state.draftRevision;
+  }
+
+  // A fast second tap can land on Send or a suggestion underneath a
+  // disappearing sheet. Measure from the original tap, even after a slow
+  // response. Other clicks, keyboard actions and scrolling remain independent.
+  function guardDismissalTap(event) {
+    var tap = state.dismissalTap;
+    forgetDismissalTap();
+    if (!plainTap(event)) return;
+    var overlay = overlayContainer();
+    if (overlay) {
+      if (overlay.kind !== 'permission') {
+        state.dismissalTap = pendingTap(overlay.kind, event);
+      }
+      return;
+    }
+    if (!tap || tap.pending || tap.draft !== state.draftRevision ||
+        tap.owner !== dismissalOwner(snapshot()) || event.timeStamp < tap.at ||
+        event.timeStamp - tap.at > 400 || Math.hypot(event.clientX - tap.x, event.clientY - tap.y) > 24) return;
+    state.sendPress = null;
+    state.draftPress = null;
+    state.suggestionPress = null;
+    event.preventDefault();
+    event.stopPropagation();
+    if (tap.refocus) focusComposer();
   }
 
   async function chooseModel(modelId) {
     var snap = snapshot();
     if (!snap || state.actionInFlight || modelOverlay.hidden) return;
-    if (modelId === snap.modelId && str(snap.agent, 'build') === 'build') {
+    var body = { modelId: modelId };
+    if (modelId === snap.modelId && snap.modelFallback) body.fallback = snap.modelFallback;
+    else if (modelId === snap.modelId && str(snap.agent, 'build') === 'build') {
       closeModelSheet(true);
       return;
     }
@@ -3362,13 +3975,13 @@
     clearModelError();
     state.modelPendingId = modelId;
     state.modelListSig = null;
-    var res = await applyPickerChoice('model', snap, { modelId: modelId });
+    var res = await applyPickerChoice('model', snap, body);
     state.modelPendingId = null;
     state.modelListSig = null;
     if (res.skipped) return;
     if (res.ok) {
       closeModelSheet(true);
-      announce('Model set to ' + modelLabelFromId(modelId) + '.');
+      announce(body.fallback ? 'Model saved for this chat.' : 'Model set to ' + pickerName(currentModel()) + '.');
     } else if (state.authenticated) {
       var message = res.error && res.error.message ? res.error.message : "Couldn't change the model. Please try again.";
       if (!modelOverlay.hidden) {
@@ -3415,7 +4028,7 @@
   }
 
   async function submitRename() {
-    if (state.actionInFlight || renameOverlay.hidden || !ownsRenameDialog()) return;
+    if (state.actionInFlight || renameOverlay.hidden || state.renameComposing || !ownsRenameDialog()) return;
     var target = state.renameTarget;
     var title = renameInput.value.trim();
     clearRenameError();
@@ -3444,7 +4057,7 @@
       if (!renameOverlay.hidden) {
         showRenameError(message);
         window.requestAnimationFrame(function () {
-          if (renameOverlay.hidden) return;
+          if (state.renameTarget !== target || renameOverlay.hidden) return;
           if (!renameOverlay.contains(document.activeElement)) {
             try {
               renameInput.focus({ preventScroll: true });
@@ -3478,6 +4091,35 @@
     return created === undefined && receipt.created_workspace == null && receipt.session_id === target.session_id;
   }
 
+  // A poll can refill the same control with another chat's unsent text
+  // while a pointer or Space is held. Never retarget an in-progress press.
+  function sendPressOwner() {
+    var snap = snapshot();
+    var target = pickerTarget(snap);
+    if (!target) return null;
+    var route = pickerRoute(snap, target.model);
+    return JSON.stringify([target, snap.mode, snap.pickerCreatedAt, snap.session && snap.session.modelId,
+      pickField(snap, 'baseModelId', 'base_model_id'), route && route.provider, snap.reasoningEffort]);
+  }
+
+  function rememberSendPress() {
+    state.sendPress = {
+      owner: sendPressOwner(), key: state.draftKey, revision: state.draftRevision, text: promptInput.value,
+    };
+  }
+
+  function cancelSendPress() {
+    // Drop the captured text immediately. Ignore a delayed click from the
+    // cancelled press, but allow a new key, pointer or direct activation.
+    if (state.sendPress && !state.sendPress.cancelled) state.sendPress = { cancelled: true };
+  }
+
+  function staleSendPress() {
+    var press = state.sendPress;
+    return press && (press.cancelled || !press.owner || press.owner !== sendPressOwner() ||
+      press.key !== state.draftKey || press.revision !== state.draftRevision || press.text !== promptInput.value);
+  }
+
   async function sendPrompt() {
     if (state.actionInFlight) return;
     var snap = snapshot();
@@ -3509,7 +4151,9 @@
       if (!current()) return;
       var next = isStatePayload(data) && buildState(data).snapshot;
       if (!next || !promptReceiptMatches(data, next, target, snap.mode)) {
-        setActionError('The desktop did not confirm this chat. Your draft is saved. Check the chat before sending again.');
+        checkStoredDraft();
+        var kept = state.drafts[send.key].issue ? 'Keep this tab open to retain your draft.' : 'Your draft is saved.';
+        setActionError('The desktop did not confirm this chat. ' + kept + ' Check the chat before sending again.');
         return;
       }
       state.pollFailures = 0;
@@ -3517,14 +4161,10 @@
       var edited = state.draftRevision !== send.revision || promptInput.value !== rawValue;
       if (!edited) {
         clearDraft(send.key, rawValue);
-        setComposerValue('', { silent: true });
-      } else if (target.session_id === null && !loadDraft(draftKeyFor(next))) {
-        // Preserve text typed during a first send, even if it was edited
-        // back to the original value. Never replace another tab's draft.
-        saveDraft(draftKeyFor(next), promptInput.value);
-        clearDraft(send.key, promptInput.value);
+      } else if (target.session_id === null) {
+        transferDraft(send.key, draftKeyFor(next), promptInput.value);
       }
-      applyState(data);
+      applyState(data, { edited: edited });
       state.pinnedToBottom = true;
       window.requestAnimationFrame(function () {
         if (state.draftKey === draftKeyFor(next)) scrollToBottom(false);
@@ -3653,32 +4293,49 @@
 
   /* ============================================================ state applying */
 
-  function applyState(raw) {
+  function applyState(raw, confirmedSend) {
     var prev = state.data;
     var prevSnap = prev && prev.snapshot ? prev.snapshot : null;
     var prevBusy = !!(prevSnap && prevSnap.busy);
     state.data = buildState(raw);
     state.epoch += 1;
     var snap = state.data.snapshot;
-    if (state.homeTap && (pendingPermissions().length ||
-        (state.homeTap.owner && state.homeTap.owner !== homeTapOwner(snap)))) forgetHomeTap();
-    if (prevSnap && pickerOwner(prevSnap) !== pickerOwner(snap)) {
-      closeModelSheet(false);
-      closeVariantSheet(false);
-    }
+    // A partial poll cannot silently downgrade an already guarded page.
+    if (prevSnap && prevSnap.picker !== undefined && snap.picker === undefined) snap.picker = null;
+    if (pendingPermissions().length || (state.dismissalTap && !state.dismissalTap.pending &&
+        state.dismissalTap.owner !== dismissalOwner(snap))) forgetDismissalTap();
+    // Let confirmed actions restore focus after their controls re-enable.
+    // Polls retire only sheets whose actual choices or owner changed.
+    if (prevSnap && !modelOverlay.hidden && state.actionInFlight !== 'model' &&
+        pickerOwner(prevSnap, 'model') !== pickerOwner(snap, 'model')) closeModelSheet(false);
+    if (prevSnap && !variantOverlay.hidden && state.actionInFlight !== 'variant' &&
+        pickerOwner(prevSnap, 'variant') !== pickerOwner(snap, 'variant')) closeVariantSheet(false);
     if (state.renameTarget && state.actionInFlight !== 'rename' && !ownsRenameDialog()) {
       closeRenameDialog(false, true);
       if (!pendingPermissions().length) setActionError('The chat or its title changed. Reopen Rename to review it.');
     }
+    if (!state.actionInFlight) {
+      if (!modelOverlay.hidden) renderModelList();
+      if (!variantOverlay.hidden) renderVariantList();
+    }
+    if (staleSendPress()) cancelSendPress();
     var newKey = draftKeyFor(snap);
     if (newKey !== state.draftKey) {
-      // Every edit was already saved under its owner. Re-saving the old
-      // text here could overwrite an edit from a second paired tab.
+      // Failed edits stay in memory with their owner. Never replay a
+      // previous tab's value over a newer save just because we switched.
+      closeDraftReview();
       state.draftKey = newKey;
-      setComposerValue(loadDraft(newKey), { silent: true });
+      setComposerValue(loadDraft(newKey), {
+        silent: true, renew: true, keepSelection: confirmedSend && confirmedSend.edited,
+      });
       state.pinnedToBottom = true;
       state.openDetails = {};
       state.transcriptSig = null;
+    } else if (newKey && (confirmedSend || (prevSnap && prevSnap.pickerCreatedAt !== snap.pickerCreatedAt))) {
+      closeDraftReview();
+      setComposerValue(confirmedSend && !confirmedSend.edited ? '' : promptInput.value, {
+        silent: true, renew: true, keepSelection: confirmedSend && confirmedSend.edited,
+      });
     }
     updateHeader();
     renderNavigation();
@@ -3892,7 +4549,6 @@
   }
 
   function enterLoggedOut(notice) {
-    forgetHomeTap();
     state.authenticated = false;
     state.actionInFlight = null;
     state.epoch += 1;
@@ -3901,6 +4557,7 @@
       pollTimer = null;
     }
     state.refreshQueued = false;
+    forgetDismissalTap();
     closeAllOverlays();
     clearAllDrafts();
     state.data = null;
@@ -3916,8 +4573,7 @@
     state.view = 'session';
     state.pollFailures = 0;
     state.connection = 'connecting';
-    promptInput.value = '';
-    autoGrowComposer();
+    renewPromptInput('', false);
     renderDrawerError();
     showLogin(notice || 'Your session ended. Pair again to reconnect.');
     announce('Signed out. Pair again to reconnect.');
@@ -4137,13 +4793,14 @@
     modelOverlay.addEventListener('click', function (e) {
       if (e.target === modelOverlay) closeModelSheet(true);
     });
-    modelSearch.addEventListener('input', function () {
+    modelOverlay.addEventListener('input', function (event) {
+      if (event.target !== modelSearch || modelOverlay.hidden) return;
       state.modelQuery = modelSearch.value || '';
       modelSearchClear.hidden = !state.modelQuery;
       state.modelListSig = null;
       clearModelError();
       renderModelList();
-    });
+    }, true);
     modelSearchClear.addEventListener('click', function () {
       modelSearch.value = '';
       state.modelQuery = '';
@@ -4170,9 +4827,24 @@
     });
     renameCloseBtn.addEventListener('click', function () { closeRenameDialog(true); });
     renameCancelBtn.addEventListener('click', function () { closeRenameDialog(true); });
-    renameInput.addEventListener('input', function () {
-      if (!renameError.hidden) clearRenameError();
-    });
+    renameForm.addEventListener('input', function (e) {
+      if (e.target === renameInput && !renameError.hidden) clearRenameError();
+    }, true);
+    renameForm.addEventListener('compositionstart', function (e) {
+      if (e.target === renameInput) state.renameComposing = true;
+    }, true);
+    renameForm.addEventListener('compositionend', function (e) {
+      if (e.target === renameInput) state.renameComposing = false;
+    }, true);
+    // Held Enter can follow focus from the opener or retry a failed save.
+    // Space is an editing key in the title and an activation key on buttons.
+    renameForm.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' && (e.repeat || e.isComposing || e.keyCode === 229 || state.renameComposing)) {
+        e.preventDefault();
+      } else if (e.key === ' ' && e.repeat && e.target !== renameInput) {
+        e.preventDefault();
+      }
+    }, true);
     renameOverlay.addEventListener('click', function (e) {
       if (e.target === renameOverlay) closeRenameDialog(true);
     });
@@ -4197,29 +4869,78 @@
       if (e.target === permissionOverlay) e.preventDefault();
     });
 
-    remoteApp.addEventListener('click', guardHomeTap, true);
-    remoteApp.addEventListener('touchmove', forgetHomeTap, { capture: true, passive: true });
-    remoteApp.addEventListener('wheel', forgetHomeTap, { capture: true, passive: true });
+    // A second tap on a Home row can hit Send in the destination chat.
+    // Capture before navigation and arm only when it actually shows the chat.
+    homePane.addEventListener('click', function (event) {
+      if (state.view === 'home' && !state.actionInFlight && !overlayContainer() && plainTap(event) &&
+          event.target instanceof window.Element && event.target.closest('button')) {
+        state.dismissalTap = pendingTap('home', event);
+      }
+    }, true);
+
+    [remoteApp, modelOverlay, variantOverlay, renameOverlay].forEach(function (root) {
+      root.addEventListener('click', guardDismissalTap, true);
+      root.addEventListener('pointercancel', forgetDismissalTap, true);
+      root.addEventListener('wheel', forgetDismissalTap, { capture: true, passive: true });
+    });
 
     // Composer
-    promptInput.addEventListener('input', function () {
+    bindDraftControl(draftReview, reviewDraft);
+    bindDraftControl(draftCombine, combineDraft);
+    window.addEventListener('storage', function (event) {
+      if (!state.draftKey || (event.key !== null && event.key !== DRAFT_PREFIX + state.draftKey)) return;
+      if (state.draftPress) state.draftPress = { cancelled: true };
+      checkStoredDraft();
+    });
+    window.addEventListener('focus', checkStoredDraft);
+    // The form outlives the editor. Accept input only from the live field.
+    composerForm.addEventListener('compositionstart', function (e) {
+      if (e.target !== promptInput) return;
+      state.promptComposing = true;
+      updateSuggestions();
+    }, true);
+    composerForm.addEventListener('compositionend', function (e) {
+      if (e.target !== promptInput) return;
+      state.promptComposing = false;
+      updateSuggestions();
+    }, true);
+    composerForm.addEventListener('beforeinput', protectPromptHistory, true);
+    composerForm.addEventListener('input', function (e) {
+      if (e.target !== promptInput || protectPromptHistory(e)) return;
       recordDraftEdit();
       autoGrowComposer();
       updateComposer();
-    });
-    promptInput.addEventListener('keydown', function (e) {
+    }, true);
+    composerForm.addEventListener('keydown', function (e) {
+      if (e.target !== promptInput) return;
       if (e.key === 'Enter' && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && !e.isComposing && e.keyCode !== 229) {
         e.preventDefault();
-        if (!sendBtn.disabled && !sendBtn.hidden) void sendPrompt();
+        if (!e.repeat && !sendBtn.disabled && !sendBtn.hidden) void sendPrompt();
       }
-    });
+    }, true);
     composerForm.addEventListener('submit', function (e) {
       e.preventDefault();
       if (!sendBtn.disabled && !sendBtn.hidden) void sendPrompt();
     });
+    sendBtn.addEventListener('pointerdown', rememberSendPress);
+    sendBtn.addEventListener('pointercancel', cancelSendPress);
+    window.addEventListener('blur', function () {
+      forgetDismissalTap();
+      cancelSuggestionPress();
+      cancelSendPress();
+      if (state.draftPress) state.draftPress = { cancelled: true };
+    });
+    sendBtn.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape') cancelSendPress();
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      if (e.repeat || e.isComposing || e.keyCode === 229) e.preventDefault();
+      else rememberSendPress();
+    });
     sendBtn.addEventListener('click', function (e) {
       e.preventDefault();
-      if (!sendBtn.disabled && !sendBtn.hidden) void sendPrompt();
+      var stale = staleSendPress();
+      state.sendPress = null;
+      if (!stale && !sendBtn.disabled && !sendBtn.hidden) void sendPrompt();
     });
     bindTurnControl(stopBtn, function () { void cancelPrompt(); });
     jumpLatest.addEventListener('click', function () {
@@ -4231,7 +4952,7 @@
       } catch (_) {}
     });
 
-    // Transcript delegated clicks (copy buttons and prompt suggestions)
+    // Transcript code copy buttons
     transcriptEl.addEventListener('click', function (e) {
       var target = e.target instanceof Element ? e.target : null;
       if (!target) return;
@@ -4255,16 +4976,6 @@
             copyBtn.setAttribute('aria-label', 'Copy code block');
           }, 1600);
         });
-        return;
-      }
-      var suggestion = target.closest('[data-suggestion]');
-      if (suggestion && state.draftKey && transcriptEl.contains(suggestion)) {
-        var value = suggestion.getAttribute('data-suggestion') || '';
-        setComposerValue(value);
-        try {
-          promptInput.focus({ preventScroll: true });
-          promptInput.setSelectionRange(value.length, value.length);
-        } catch (_) {}
       }
     });
 
@@ -4285,8 +4996,13 @@
     document.addEventListener('visibilitychange', function () {
       if (!state.authenticated) return;
       if (document.hidden) {
+        forgetDismissalTap();
+        cancelSuggestionPress();
+        closeDraftReview();
+        renderDraftNotice();
         schedulePoll(HIDDEN_POLL_MS);
       } else {
+        checkStoredDraft();
         schedulePoll(0);
       }
     });
@@ -4363,8 +5079,12 @@
   }
 
   function onGlobalKeydown(e) {
-    forgetHomeTap();
-    if (!permissionOverlay.hidden && e.repeat && (e.key === 'Enter' || e.key === ' ')) {
+    forgetDismissalTap();
+    // A held key can follow focus back to an opener or retry a rejected
+    // choice. Only block activation on buttons so model search stays editable.
+    if (e.repeat && (e.key === 'Enter' || e.key === ' ') && (!permissionOverlay.hidden ||
+        e.target === menuBtn || e.target === drawerCloseBtn || e.target === modelChip || e.target === variantChip ||
+        (e.target.tagName === 'BUTTON' && (modelSheet.contains(e.target) || variantSheet.contains(e.target))))) {
       e.preventDefault();
       return;
     }
@@ -4393,6 +5113,11 @@
         e.preventDefault();
         closeDrawer(true);
         return;
+      }
+      if (state.draftReview) {
+        e.preventDefault();
+        closeDraftReview();
+        draftReview.focus();
       }
       return;
     }

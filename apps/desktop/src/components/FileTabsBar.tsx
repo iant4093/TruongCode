@@ -1,8 +1,8 @@
-import { useMemo, useRef } from 'react';
+import { useLayoutEffect, useMemo, useRef } from 'react';
 import type { MouseEvent as ReactMouseEvent } from 'react';
 import { ArrowLeft, ArrowRight, Plus, RotateCcw, Search, X } from 'lucide-react';
 import {
-  fileNumberShortcuts, fileTabFocus, fileTabNavigation, guardFileTabAction,
+  fileNumberShortcuts, fileTabFocus, fileTabNavigation, fileTabVisible, guardFileTabAction,
   type FileTabAction, type FileTabs,
 } from '../lib/fileTabs';
 import {
@@ -112,7 +112,7 @@ export function showFileTabMenu(
   });
 }
 
-export function FileTabsBar(controls: FileTabControls & { suspended?: boolean }) {
+export function FileTabsBar(controls: FileTabControls & { suspended?: boolean; onFocusSource?: () => void }) {
   const { tabs, isMac, overrides, keymap, onAction, onNew, onTabSearch, suspended } = controls;
   const strip = useRef<HTMLDivElement>(null);
   const drag = useFileTabGestures(strip, { tabs, suspended, available: controls.shortcutsCurrent },
@@ -127,15 +127,36 @@ export function FileTabsBar(controls: FileTabControls & { suspended?: boolean })
     : keys.quickOpen.find(key => !key.includes(' ') && effective.byChord[key] === 'quickOpen');
   const focusActive = () => strip.current?.querySelector<HTMLElement>('[aria-selected=true]')?.focus();
 
-  useFileTabReveal(strip, tabs, active ? paths.indexOf(active) : -1, active ?? undefined, suspended);
+  const keepHidden = useRef<HTMLElement | null>(null);
+  const revealActive = useFileTabReveal(strip, tabs, active ? paths.indexOf(active) : -1,
+    active ?? undefined, suspended, keepHidden);
+  useLayoutEffect(() => { keepHidden.current = null; });
+
+  function closeCell(path: string, cell: Element | null) {
+    const list = strip.current;
+    if (!list || cell?.parentElement !== list || suspended || getContextMenuRequest() ||
+        controls.shortcutsCurrent?.() === false) return;
+    const origin = document.activeElement;
+    const selected = path !== active ? list.querySelector<HTMLElement>('[aria-selected=true]') : null;
+    const target = cell.contains(origin) && fileTabFocus(origin, list) ? selected : null;
+    // A background middle close can shift the selected tab's index.
+    // Leave a manual scroll intact if that tab was already out of view.
+    if (!target && selected?.parentElement && active && paths.indexOf(path) < paths.indexOf(active)) {
+      const tab = selected.parentElement.getBoundingClientRect();
+      const view = list.getBoundingClientRect();
+      if (tab.left < view.left - 1 || tab.right > view.right + 1) keepHidden.current = selected.parentElement;
+    }
+    onAction({ type: 'close', path });
+    // Closing an inactive tab leaves the viewer mounted. Recover focus
+    // before React removes the label, unless another control has taken it.
+    if (!target || strip.current !== list || !list.contains(target) || !document.hasFocus() ||
+        getContextMenuRequest() || !fileTabFocus(origin, list)) return;
+    target.focus({ preventScroll: true });
+    if (fileTabFocus(target, list)) revealActive(target);
+  }
 
   function middleButton(event: ReactMouseEvent<HTMLDivElement>, path: string) {
-    drag.middleButton(event, cell => {
-      if (path !== tabs.active && cell.contains(document.activeElement)) {
-        strip.current?.querySelector<HTMLElement>('[aria-selected=true]')?.focus({ preventScroll: true });
-      }
-      onAction({ type: 'close', path });
-    });
+    drag.middleButton(event, cell => closeCell(path, cell));
   }
 
   // WebKit can leave focus on the body after a mouse click. Establish
@@ -160,6 +181,7 @@ export function FileTabsBar(controls: FileTabControls & { suspended?: boolean })
         onKeyDownCapture={guardFileTabAction} onClickCapture={guardFileTabAction}>
         {paths.map((path, index) => {
           const selected = path === active;
+          const focusSource = selected && !suspended ? controls.onFocusSource : undefined;
           const name = path.split('/').pop()!;
           const duplicated = paths.some((other) => other !== path && other.split('/').pop() === name);
           return (
@@ -174,9 +196,10 @@ export function FileTabsBar(controls: FileTabControls & { suspended?: boolean })
                 });
               }}>
               <button type="button" className="file-tab-label" role="tab" tabIndex={selected ? 0 : -1}
-                aria-selected={selected} aria-label={path} title={path}
+                aria-selected={selected} aria-label={path} title={focusSource ? path + ' · ↓ Focus source line' : path}
+                aria-description={focusSource ? 'Press Arrow Down to focus the current source line.' : undefined}
                 aria-controls={selected ? 'file-tab-body' : undefined}
-                aria-keyshortcuts={'Alt+ArrowLeft Alt+ArrowRight' +
+                aria-keyshortcuts={'Alt+ArrowLeft Alt+ArrowRight' + (focusSource ? ' ArrowDown' : '') +
                   (suspended ? '' : fileNumberShortcuts(index, paths.length, isMac))}
                 onPointerDown={(event) => drag.arm(event, path, index)}
                 onMouseDown={(event) => {
@@ -190,6 +213,20 @@ export function FileTabsBar(controls: FileTabControls & { suspended?: boolean })
                 }}
                 onKeyDown={(event) => {
                   if (event.nativeEvent.isComposing || event.ctrlKey || event.metaKey) return;
+                  if (event.key === 'ArrowDown' && focusSource) {
+                    const button = event.currentTarget;
+                    const list = strip.current;
+                    if (event.defaultPrevented || event.altKey || event.shiftKey || event.nativeEvent.keyCode === 229 ||
+                        event.getModifierState('AltGraph') || !list || !fileTabFocus(button, list) ||
+                        !document.hasFocus() || getContextMenuRequest() || controls.shortcutsCurrent?.() === false) return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    if (event.repeat || !fileTabVisible(button, list)) return;
+                    const bounds = button.parentElement?.getBoundingClientRect();
+                    if (bounds?.width && bounds.height && bounds.bottom > 0 && bounds.top < window.innerHeight &&
+                        getComputedStyle(button).visibility === 'visible') focusSource();
+                    return;
+                  }
                   const delta = event.key === 'ArrowLeft' ? -1 : event.key === 'ArrowRight' ? 1 : 0;
                   if (delta) {
                     if (event.altKey) onAction({ type: 'move', path, to: index + delta });
@@ -197,7 +234,8 @@ export function FileTabsBar(controls: FileTabControls & { suspended?: boolean })
                   } else if (event.key === 'Home' || event.key === 'End') {
                     onAction({ type: 'open', path: paths[event.key === 'Home' ? 0 : paths.length - 1]! });
                   } else if (event.key === 'Delete') {
-                    if (!event.repeat) onAction({ type: 'close', path });
+                    if (!event.repeat && !event.defaultPrevented && event.nativeEvent.keyCode !== 229 &&
+                        fileTabFocus(event.currentTarget, strip.current)) closeCell(path, event.currentTarget.parentElement);
                   } else if (event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey)) {
                     menu(path, index, event.currentTarget, pointFromElement(event.currentTarget));
                   } else return;

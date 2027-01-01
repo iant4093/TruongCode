@@ -2311,6 +2311,104 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
     expect(native.invoke.mock.calls.some(([name]) => ['cancel_turn', 'send_prompt'].includes(name))).toBe(false);
   });
 
+  async function sendFromPanel(action = 'Enter') {
+    await responsiveDock()(1440);
+    await mount(false, SESSION_ID, workspace, { ...overlayKeys, panelFull: [], composerInPlace: ['F3'] });
+    await promptCommand('Full panel');
+    await flushTimer();
+    await activate(chatToggle);
+    await widthFrame();
+    const field = element('.composer-input') as HTMLTextAreaElement;
+    const log = element('.workbench-scroll');
+    const shown = () => element(chatToggle).getAttribute('aria-expanded');
+    Object.defineProperties(log, { scrollHeight: { value: 940 }, clientHeight: { value: 280 } });
+    if (action === 'in place') {
+      await act(async () => { log.scrollTop = 125; log.dispatchEvent(new Event('scroll')); });
+    }
+    await typeDraft(field, 'Check the selected file');
+    const normal = native.invoke.getMockImplementation()!;
+    let acknowledge!: (value: object) => void;
+    let reject!: (error: Error) => void;
+    native.invoke.mockImplementation(async (name, args) => name === 'send_prompt'
+      ? new Promise((resolve, refuse) => { acknowledge = resolve; reject = refuse; })
+      : normal(name, args));
+    if (action === 'Send') await activate('.composer-send');
+    else await act(async () => press(field, action === 'in place' ? 'F3' : 'Enter'));
+    await widthFrame();
+    expect(native.invoke.mock.calls.filter(([cmd]) => cmd === 'send_prompt')).toHaveLength(1);
+    expect(shown()).toBe('true');
+    expect(field.value).toBe('');
+    const finish = async (mode?: string) => {
+      await act(async () => {
+        if (mode === 'reject') reject(new Error('Host declined the request'));
+        else acknowledge({
+          turn_id: '55667788-1111-4111-8111-111111111111',
+          session_id: mode === 'other chat' ? SESSION_ID_2 : SESSION_ID,
+          created_workspace: mode === 'other project' ? '/work/elsewhere' : workspace,
+        });
+      });
+      await widthFrame();
+    };
+    return { field, log, shown, finish };
+  }
+
+  it.each(['Enter', 'Send', 'in place'])(
+    'returns to Full panel only after a confirmed direct %s and keeps the prompt focused', async action => {
+      const { field, log, shown, finish } = await sendFromPanel(action);
+      await finish();
+      expect(shown()).toBe('false');
+      expect(element(exitFull)).not.toBeNull();
+      expect(document.activeElement).toBe(field);
+      expect(field.value).toBe('');
+      press(field, 'F4');
+      await widthFrame();
+      expect(shown()).toBe('true');
+      expect(document.activeElement).toBe(field);
+      expect(element('.workbench-scroll')).toBe(log);
+      expect(log.textContent).toContain('Check the selected file');
+      if (action === 'in place') expect(log.scrollTop).toBe(125);
+    },
+  );
+
+  it.each(['reject', 'other chat', 'other project', 'new draft', 'reopen', 'selection', 'reader', 'question', 'blur'])(
+    'keeps the expanded chat after a pending direct send encounters %s', async mode => {
+      const { field, log, shown, finish } = await sendFromPanel();
+      if (mode === 'new draft') await typeDraft(field, 'A later draft');
+      if (mode === 'reopen') {
+        press(field, 'F4');
+        await widthFrame();
+        expect(shown()).toBe('false');
+        press(field, 'F4');
+        await widthFrame();
+        expect(document.activeElement).toBe(field);
+      }
+      if (mode === 'selection') {
+        const range = document.createRange();
+        range.selectNodeContents(log);
+        document.getSelection()!.removeAllRanges();
+        document.getSelection()!.addRange(range);
+      }
+      if (mode === 'reader') await act(async () => log.focus());
+      if (mode === 'question') await act(async () => native.question!({ payload: {
+        id: 'q1', call_id: 'c1', session_id: SESSION_ID, created_at: 3,
+        questions: [{ question: 'Continue?', options: [{ label: 'Proceed' }], multiple: false, custom: true }],
+      } }));
+      if (mode === 'blur') act(() => { window.dispatchEvent(new Event('blur')); });
+      await finish(mode);
+      expect(shown()).toBe('true');
+      if (mode === 'reject') expect(field.value).toBe('Check the selected file');
+      if (mode === 'new draft') expect(field.value).toBe('A later draft');
+      if (mode === 'reader') expect(document.activeElement).toBe(log);
+      if (mode === 'selection') {
+        expect(document.getSelection()!.toString()).toContain('Check the selected file');
+        document.getSelection()!.removeAllRanges();
+      }
+      if (mode === 'question') expect(element('[data-question-dock]')).not.toBeNull();
+      if (mode === 'blur') act(() => { window.dispatchEvent(new Event('focus')); });
+      expect(native.invoke.mock.calls.some(([cmd]) => ['cancel_turn', 'reply_permission'].includes(cmd))).toBe(false);
+    },
+  );
+
   it('keeps the chat editor and Review note intact across Full panel chat shortcuts and palette commands', async () => {
     await responsiveDock()(1440);
     await mount(false, SESSION_ID, workspace, overlayKeys);

@@ -24,9 +24,10 @@ use crate::attachments::{
 use crate::dto::{
     CommandOverridesDto, ComposerMenu, CustomAgentInputDto, CustomCommandInputDto,
     CustomSkillInputDto, EnvSecretInputDto, EnvSecretsOverview, HomeOverview, McpAuthStatusDto,
-    McpImportApplyResult, McpImportPreview, McpPromptResultDto, ModelDto, MoveTargets, ProjectDto,
-    ReviewPatchExport, SendPromptResult, SessionDetail, SessionDto, SessionReview,
-    SettingsOverview, SteerPromptResult, UndoResult, WebsearchTestResultDto, WorkspaceSnapshot,
+    McpImportApplyResult, McpImportPreview, McpPromptResultDto, ModelDto, MoveTargets,
+    PickerReceipt, ProjectDto, ReviewPatchExport, SendPromptResult, SessionDetail, SessionDto,
+    SessionReview, SettingsOverview, SteerPromptResult, UndoResult, WebsearchTestResultDto,
+    WorkspaceSnapshot,
 };
 use crate::open_in::OpenInEditor;
 use crate::questions::{PendingQuestion, QuestionAnswerInput, QuestionResolved};
@@ -1702,8 +1703,10 @@ pub async fn set_agent(
     state: State<'_, Arc<AppRuntime>>,
     agent_id: String,
     target: Option<crate::app::EffortTarget>,
+    picker: Option<PickerReceipt>,
 ) -> Result<WorkspaceSnapshot, String> {
-    state.inner().set_agent_for(&agent_id, target).await
+    let target = crate::app::PickerTarget::from_parts(target, picker)?;
+    state.inner().select_agent(&agent_id, target).await
 }
 
 /// Set the current chat's reasoning effort and the preference for new chats.
@@ -1713,11 +1716,10 @@ pub async fn set_reasoning_effort(
     state: State<'_, Arc<AppRuntime>>,
     effort: Option<String>,
     target: Option<crate::app::EffortTarget>,
+    picker: Option<PickerReceipt>,
 ) -> Result<WorkspaceSnapshot, String> {
-    state
-        .inner()
-        .set_reasoning_effort_for(effort.as_deref(), target)
-        .await
+    let target = crate::app::PickerTarget::from_parts(target, picker)?;
+    state.inner().select_effort(effort.as_deref(), target).await
 }
 
 /// Run a one-shot local command without sending it to a model.
@@ -2190,6 +2192,21 @@ pub async fn review_changes(
         .await
 }
 
+/// Page within the last displayed comparison. No paths or revision
+/// expressions are accepted from the caller.
+#[tauri::command]
+pub(crate) async fn review_page<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    review_ticket: uuid::Uuid,
+    direction: crate::app::review_export::Direction,
+) -> Result<crate::app::review_export::Reply, String> {
+    if webview.label() != "main" || webview.window().label() != "main" {
+        return Err("Only the current Review window can open another page.".into());
+    }
+    state.inner().review_page(review_ticket, direction).await
+}
+
 /// Only untracked entries below the selected, current project folder.
 #[tauri::command]
 pub(crate) async fn review_untracked_folder<R: tauri::Runtime>(
@@ -2412,7 +2429,9 @@ pub async fn set_model(
     preset: Option<crate::app::ModelPresetInput>,
     target: Option<crate::app::EffortTarget>,
     fallback: Option<crate::app::ModelFallback>,
+    picker: Option<PickerReceipt>,
 ) -> Result<WorkspaceSnapshot, String> {
+    let target = crate::app::PickerTarget::from_parts(target, picker)?;
     if let Some(fallback) = fallback {
         let (Some(owner), None) = (target, preset) else {
             return Err("Choose a replacement model in the current chat.".to_owned());
@@ -2422,7 +2441,7 @@ pub async fn set_model(
             .confirm_model_fallback(&model_id, &owner, &fallback)
             .await;
     }
-    state.inner().set_model_for(&model_id, preset, target).await
+    state.inner().select_model(&model_id, preset, target).await
 }
 
 /// Review the exact credential destination for the active chat or draft.

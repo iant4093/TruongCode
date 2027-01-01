@@ -48,10 +48,10 @@ use tokio::sync::{watch, Mutex};
 use uuid::Uuid;
 
 use crate::app::{
-    AppRuntime, EffortTarget, ModelPresetInput, PairedAction, TitleTarget, PAIRED_ACTION_CHANGED,
-    PAIRED_PROMPT_CHANGED, WORKER_TRANSCRIPT,
+    AppRuntime, EffortTarget, ModelFallback, ModelPresetInput, PairedAction, PickerTarget,
+    TitleTarget, PAIRED_ACTION_CHANGED, PAIRED_PROMPT_CHANGED, WORKER_TRANSCRIPT,
 };
-use crate::dto::SendPromptResult;
+use crate::dto::{PickerReceipt, SendPromptResult};
 
 pub const DEFAULT_PORT: u16 = 38421;
 pub const COOKIE_NAME: &str = "truongcode_remote";
@@ -73,6 +73,7 @@ type BoxFut<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>
 /// a custom primary must not implicitly switch that chat back to Build.
 pub enum RemoteModelChoice {
     Effort(Option<String>),
+    Fallback(ModelFallback),
     Model {
         id: String,
         preset: Option<ModelPresetInput>,
@@ -103,7 +104,7 @@ pub trait RemoteBackend: Send + Sync {
     fn open_workspace<'a>(&'a self, path: String) -> BoxFut<'a, ()>;
     fn apply_model_choice<'a>(
         &'a self,
-        target: EffortTarget,
+        target: PickerTarget,
         choice: RemoteModelChoice,
     ) -> BoxFut<'a, ()>;
     fn switch_mode<'a>(&'a self, mode: AgentMode, target: PairedAction) -> BoxFut<'a, ()>;
@@ -214,17 +215,23 @@ impl RemoteBackend for AppRuntime {
     }
     fn apply_model_choice<'a>(
         &'a self,
-        target: EffortTarget,
+        target: PickerTarget,
         choice: RemoteModelChoice,
     ) -> BoxFut<'a, ()> {
         Box::pin(async move {
             match choice {
                 RemoteModelChoice::Effort(effort) => {
-                    self.set_reasoning_effort_for(effort.as_deref(), Some(target))
+                    self.select_effort(effort.as_deref(), Some(target)).await?;
+                }
+                RemoteModelChoice::Fallback(fallback) => {
+                    if target.picker.is_none() {
+                        return Err("The chat or model changed. Reopen the picker.".into());
+                    }
+                    self.confirm_model_fallback(&target.owner.model, &target, &fallback)
                         .await?;
                 }
                 RemoteModelChoice::Model { id, preset } => {
-                    self.set_model_for(&id, preset, Some(target)).await?;
+                    self.select_model(&id, preset, Some(target)).await?;
                 }
             }
             Ok(())
@@ -1128,9 +1135,19 @@ where
     Value::deserialize(deserializer).map(Some)
 }
 
+fn present_receipt<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 struct ModelBody {
     target: Option<EffortTarget>,
+    #[serde(default, deserialize_with = "present_receipt")]
+    picker: Option<PickerReceipt>,
+    #[serde(default, deserialize_with = "present_receipt")]
+    fallback: Option<ModelFallback>,
     #[serde(rename = "modelId", alias = "model_id")]
     model_id: String,
     #[serde(
@@ -1182,6 +1199,42 @@ fn model_owner(snapshot: &Value) -> Result<EffortTarget, ApiError> {
     Ok(owner)
 }
 
+// Only a current paired picker may pin the displayed route in place of an
+// unavailable saved model. The runtime rechecks the catalog and stored row
+// again before committing, including edits that have not reached this page.
+fn reviewed_fallback(
+    snapshot: &Value,
+    owner: &EffortTarget,
+    body: &ModelBody,
+    fallback: &ModelFallback,
+) -> bool {
+    let session = &snapshot["session"];
+    body.target.is_some()
+        && body.picker.is_some()
+        && body.reasoning_effort.is_none()
+        && owner.session_id.is_some()
+        && owner.agent == "build"
+        && snapshot["agent"] == "build"
+        && snapshot["base_model_id"] == owner.model
+        && owner.model == body.model_id
+        && matches!(snapshot["mode"].as_str(), Some("build" | "plan"))
+        && session["mode"] == snapshot["mode"]
+        && session.get("parent_id") == Some(&Value::Null)
+        && fallback.created_at > 0
+        && session["created_at"] == fallback.created_at
+        && session["model_id"] == fallback.saved_model
+        && !fallback.saved_model.trim().is_empty()
+        && !fallback.provider.trim().is_empty()
+        && snapshot["models"].as_array().is_some_and(|rows| {
+            let mut routes = rows.iter().filter(|row| row["id"] == owner.model);
+            routes
+                .next()
+                .is_some_and(|row| row["provider"] == fallback.provider)
+                && routes.next().is_none()
+                && !rows.iter().any(|row| row["id"] == fallback.saved_model)
+        })
+}
+
 async fn post_model(
     State(ctx): State<Arc<RemoteContext>>,
     headers: HeaderMap,
@@ -1200,10 +1253,28 @@ async fn post_model(
         .await
         .map_err(ApiError::from_backend)?;
     let owner = model_owner(&snapshot)?;
-    if body.target.as_ref().is_some_and(|target| *target != owner) {
+    if body.target.as_ref().is_some_and(|target| *target != owner)
+        || body.picker.as_ref().is_some_and(|expected| {
+            body.target.is_none()
+                || serde_json::from_value::<PickerReceipt>(snapshot["picker"].clone())
+                    .ok()
+                    .as_ref()
+                    != Some(expected)
+        })
+    {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "The active chat changed. Reopen the picker.",
+        ));
+    }
+    if body
+        .fallback
+        .as_ref()
+        .is_some_and(|fallback| !reviewed_fallback(&snapshot, &owner, &body, fallback))
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "The chat or model changed. Reopen the picker.",
         ));
     }
     let model = snapshot["models"]
@@ -1240,11 +1311,12 @@ async fn post_model(
             ));
         }
     }
-    let choice = match effort {
-        Some(id) if owner.model == model_id => {
+    let choice = match (body.fallback, effort) {
+        (Some(fallback), _) => RemoteModelChoice::Fallback(fallback),
+        (None, Some(id)) if owner.model == model_id => {
             RemoteModelChoice::Effort((id != "default").then(|| id.to_owned()))
         }
-        picked => {
+        (None, picked) => {
             let provider = model["provider"]
                 .as_str()
                 .ok_or_else(|| ApiError::bad("The selected model has no provider."))?;
@@ -1261,7 +1333,13 @@ async fn post_model(
         }
     };
     ctx.backend
-        .apply_model_choice(owner, choice)
+        .apply_model_choice(
+            PickerTarget {
+                owner,
+                picker: body.picker,
+            },
+            choice,
+        )
         .await
         .map_err(ApiError::from_backend)?;
     ctx.state_response().await

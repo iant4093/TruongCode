@@ -344,7 +344,7 @@ impl AppRuntime {
         self.switch_model(
             &approval.review.preview.model_id,
             None,
-            Some(approval.review.owner.target.clone()),
+            Some(approval.review.owner.target.clone().into()),
             Some(&approval),
         )
         .await

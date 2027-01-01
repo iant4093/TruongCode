@@ -1544,11 +1544,22 @@ pub struct ProposedMove {
     pub destination: String,
 }
 
+/// The rendered chat generation and catalog routes a picker choice refers to.
+/// Neither field contains provider settings or credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PickerReceipt {
+    pub owner: String,
+    pub catalog: String,
+}
+
 /// Complete state of the active workspace.
 ///
 /// Returned by `bootstrap`, `set_model` and `open_workspace`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceSnapshot {
+    #[serde(default)]
+    pub picker: Option<PickerReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposed_move: Option<ProposedMove>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1620,6 +1631,8 @@ pub struct WorkspaceSnapshot {
 /// Returned by `new_session` and `load_session`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionDetail {
+    #[serde(default)]
+    pub picker: Option<PickerReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_policy: Option<ContextPolicyDto>,
     /// Session metadata.
@@ -2113,6 +2126,7 @@ mod tests {
             output_cost_per_mtok: 15.0,
         });
         let snapshot = WorkspaceSnapshot {
+            picker: None,
             proposed_move: None,
             context_policy: None,
             base_model_id: "claude-sonnet-4-5".to_owned(),

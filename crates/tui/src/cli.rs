@@ -23,7 +23,7 @@
 //! opencode-rs redo [--session <uuid>] [--json]
 //! opencode-rs export [session | --pick] [-o <file>] [--include-recordings] [--json]
 //! opencode-rs import <file> [--json]
-//! opencode-rs review [session] [--source session|uncommitted|branch|committed] [--base <ref>] [--ignore-whitespace] [--json]
+//! opencode-rs review [session] [--source session|uncommitted|branch|committed] [--base <ref>] [--path <path>] [--ignore-whitespace] [--json]
 //! opencode-rs mcp list [--json | --short]
 //! opencode-rs mcp auth <server> [--no-browser] [--timeout <seconds>]
 //! opencode-rs mcp logout <server> [--require-revocation]
@@ -684,7 +684,7 @@ pub struct ImportArgs {
     pub json: bool,
 }
 
-/// `opencode-rs review [session] [--source session|uncommitted|branch|committed] [--base <ref>] [--ignore-whitespace] [--json]`.
+/// `opencode-rs review [session] [--source session|uncommitted|branch|committed] [--base <ref>] [--path <path>] [--ignore-whitespace] [--json]`.
 #[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct ReviewArgs {
     /// Session UUID to review (session source default: the most recently
@@ -699,6 +699,10 @@ pub struct ReviewArgs {
     /// Defaults to the detected main branch. Use a full ref for ambiguous names.
     #[arg(long, value_name = "REF")]
     pub base: Option<String>,
+    /// Review a workspace-relative file or folder before applying the file
+    /// limit. Names match literally, including either end of a rename.
+    #[arg(long, value_name = "PATH")]
+    pub path: Option<String>,
     /// Ignore whitespace changes when comparing Git sources.
     #[arg(long)]
     pub ignore_whitespace: bool,
@@ -4452,6 +4456,15 @@ async fn review_command(args: ReviewArgs) -> Result<i32, CliError> {
             "Ignore whitespace applies only to Git reviews.".into(),
         ));
     }
+    let path = args
+        .path
+        .as_deref()
+        .map(|name| {
+            opencode_storage::review::ReviewPath::parse(name).ok_or_else(|| {
+                CliError::Message("Use a workspace-relative file or folder for --path.".into())
+            })
+        })
+        .transpose()?;
     let review = match args.source {
         CliReviewSource::Uncommitted | CliReviewSource::Branch | CliReviewSource::Committed => {
             let unavailable = committed::unavailable(args.source.as_storage_source());
@@ -4461,7 +4474,7 @@ async fn review_command(args: ReviewArgs) -> Result<i32, CliError> {
                     args.source.as_storage_source(),
                     args.session,
                     args.base.as_deref(),
-                    options,
+                    options.within(path.as_ref()),
                 )
             })
             .await
@@ -4474,7 +4487,7 @@ async fn review_command(args: ReviewArgs) -> Result<i32, CliError> {
                 .map_err(|error| {
                     clean_snapshot_error("failed to open the snapshot store", error)
                 })?;
-            manager.review_local_session(args.session).await
+            manager.review_local_session_path(args.session, path).await
                 .map_err(|error|clean_snapshot_error("failed to review session changes",error))?
                 .ok_or_else(||CliError::Message(match args.session{
                     Some(id)=>format!("session `{id}` was not found"),
@@ -4486,7 +4499,7 @@ async fn review_command(args: ReviewArgs) -> Result<i32, CliError> {
     if args.json {
         print_json_listing(&review)
     } else {
-        let summary = format_review(&review, args.source, args.session);
+        let summary = format_review(&review, args.source, args.session, args.path.is_some());
         print_listing(|out| write!(out, "{}", display::prose(&summary)))
     }
 }
@@ -4508,6 +4521,7 @@ fn format_review(
     review: &SessionReview,
     source: CliReviewSource,
     explicit_session: Option<Uuid>,
+    scoped: bool,
 ) -> String {
     let mut output = String::new();
     match source {
@@ -4559,10 +4573,19 @@ fn format_review(
             ));
         }
     }
+    if scoped {
+        output.push_str("Limited to the requested file or folder.\n");
+    }
     output.push('\n');
 
     if review.files.is_empty() {
-        output.push_str("No changes.\n");
+        if scoped {
+            output.push_str("No visible changes match this path.\n");
+        } else if review.totals.truncated {
+            output.push_str("No changes shown within the review limits.\n");
+        } else {
+            output.push_str("No changes.\n");
+        }
     } else {
         let headers = ["STATUS", "ADDED", "DELETED", "PATH", "FLAGS"];
         let rows: Vec<Vec<String>> = review
@@ -4612,6 +4635,9 @@ fn format_review(
         output.push_str(
             "Truncated: yes — the review hit its bounds (at most 200 files, 64 KiB per diff, 512 KiB total).\n",
         );
+        if review.next_page.is_some() {
+            output.push_str("Use --path <file-or-folder> to review a smaller set of changes.\n");
+        }
     }
     if !review.files.is_empty() {
         output.push_str(

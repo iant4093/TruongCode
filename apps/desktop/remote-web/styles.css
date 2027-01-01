@@ -1906,6 +1906,50 @@ img {
   padding: 4px 12px calc(10px + env(safe-area-inset-bottom));
   background: linear-gradient(180deg, rgba(11, 11, 12, 0) 0%, var(--bg) 32%);
 }
+.composer-dock:has(.draft-notice:not([hidden])) {
+  flex-shrink: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.draft-notice {
+  margin: 6px 6px 0;
+  padding: 6px 8px;
+  border: 1px solid var(--warn-border);
+  border-radius: 14px;
+  background: var(--warn-bg);
+  color: var(--warn);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.draft-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+.draft-row .button {
+  flex: none;
+  max-width: 60%;
+  min-height: 44px;
+  overflow-wrap: normal;
+  padding: 6px 10px;
+  white-space: normal;
+}
+.draft-notice pre {
+  max-height: clamp(60px, 16dvh, 160px);
+  margin: 6px 0;
+  padding: 8px;
+  overflow: auto;
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
 .composer-wrap {
   width: 100%;
   max-width: 820px;
@@ -2037,6 +2081,15 @@ img {
   gap: 12px;
   margin-bottom: 22px;
 }
+.home-head-copy {
+  min-width: 0;
+  max-width: 100%;
+}
+.home-head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
 .home-eyebrow {
   margin: 0 0 6px;
   color: var(--text-4);
@@ -2101,11 +2154,12 @@ img {
 }
 .project-grid {
   display: grid;
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
 }
 .project-card {
   display: flex;
+  container-type: inline-size;
   align-items: center;
   gap: 11px;
   width: 100%;
@@ -2187,6 +2241,16 @@ img {
   width: 16px;
   height: 16px;
   color: var(--text-4);
+}
+@container (max-width: 190px) {
+  .project-card-icon,
+  .project-card-arrow {
+    display: none;
+  }
+  .project-card-name {
+    flex-wrap: wrap;
+    row-gap: 2px;
+  }
 }
 .home-session-list {
   display: flex;
@@ -2604,6 +2668,13 @@ img {
   letter-spacing: 0.09em;
   text-transform: uppercase;
 }
+.model-group-title span:first-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.model-group-title span:last-child {
+  flex: none;
+}
 .model-row {
   display: flex;
   align-items: center;
@@ -2629,6 +2700,47 @@ img {
 .model-row:disabled {
   opacity: 0.55;
 }
+.model-row.is-fallback {
+  border-color: var(--warn-border);
+  background: var(--warn-bg);
+}
+@media (max-height: 460px) {
+  .model-sheet:has(.model-fallback-notice:not([hidden])) {
+    max-height: calc(100dvh - 4px);
+    overflow-y: auto;
+  }
+  .model-sheet:has(.model-fallback-notice:not([hidden])) .sheet-grab,
+  .model-sheet:has(.model-fallback-notice:not([hidden])) .eyebrow {
+    display: none;
+  }
+  .model-sheet:has(.model-fallback-notice:not([hidden])) .sheet-head {
+    align-items: center;
+    padding: 0 12px 4px;
+  }
+  .model-sheet:has(.model-fallback-notice:not([hidden])) .sheet-body {
+    min-height: 72px;
+  }
+  .model-row.is-fallback .model-sub {
+    order: 1;
+  }
+}
+.model-fallback-chip,
+.model-fallback-action {
+  color: var(--warn);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.model-fallback-action {
+  margin-top: 3px;
+  overflow-wrap: anywhere;
+}
+/* Keep the final choice above Send when dismissal follows a quick tap. */
+.sheet-foot.model-fallback-notice {
+  min-height: 48px;
+  color: var(--warn);
+  font-size: 12px;
+  line-height: 1.4;
+}
 .model-icon {
   display: flex;
   align-items: center;
@@ -2653,22 +2765,23 @@ img {
   min-width: 0;
 }
 .model-name {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  overflow: hidden;
   font-size: 13.5px;
   font-weight: 500;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+}
+.model-route,
+.model-sub {
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+  color: var(--text-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.model-route {
+  unicode-bidi: isolate;
 }
 .model-sub {
-  overflow: hidden;
-  color: var(--text-4);
-  font-size: 10.5px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
+  white-space: pre-line;
 }
 .model-check {
   width: 18px;

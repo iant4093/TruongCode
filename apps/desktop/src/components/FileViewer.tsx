@@ -262,6 +262,7 @@ export function FileViewer({
   initialEndLine,
   initialHeading,
   currentFile,
+  sameReadAfterMove,
   outlineSession,
   outlinePermission,
   findLocations,
@@ -303,6 +304,7 @@ export function FileViewer({
   /** One destination from the winning read of a linked Markdown document. */
   initialHeading?: string;
   currentFile?: () => boolean;
+  sameReadAfterMove?: () => boolean;
   outlineSession?: string;
   outlinePermission?: PermissionRequest | null;
   findLocations?: typeof workspaceFileLocations;
@@ -1194,6 +1196,14 @@ export function FileViewer({
   });
 
   const sourceEscape = useRef<SourceEscape>(null);
+  const focusCursor = useRef<() => boolean>(null);
+  const focusSource = sourceReady && mode === 'source' && !file.binary && fileContext &&
+    !viewerInert && !lookupBusy && !outline.panel && !definition.panel ? () => {
+      // WebKit collapses a native source selection when a gutter button
+      // takes focus. Restore its original direction only on a successful move.
+      const restore = bodySelection('.file-viewer-code');
+      if (focusCursor.current?.()) restore?.();
+    } : undefined;
   useFileViewerKeys({
     tabs, suspended: viewerInert, onClose, panel: panelRef, expandedVideo, sourceEscape,
     handleFind: event => {
@@ -1216,8 +1226,8 @@ export function FileViewer({
     fullscreen: imageFullscreen, exitFullscreen: () => setImageFullscreen(false),
   });
 
-  function bodySelection() {
-    const body = panelRef.current?.querySelector('.file-viewer-body');
+  function bodySelection(scope = '.file-viewer-body') {
+    const body = panelRef.current?.querySelector(scope);
     const selection = document.getSelection();
     if (!body || !selection || selection.isCollapsed || !selection.anchorNode || !selection.focusNode ||
         !body.contains(selection.anchorNode) || !body.contains(selection.focusNode)) return;
@@ -2057,7 +2067,7 @@ export function FileViewer({
         aria-labelledby="file-viewer-title"
         aria-describedby="file-viewer-path"
       >
-        {tabs && <FileTabsBar {...tabs} suspended={viewerInert} />}
+        {tabs && <FileTabsBar {...tabs} suspended={viewerInert} onFocusSource={focusSource} />}
         <header className="file-viewer-head">
           <span className="file-viewer-icon" aria-hidden="true">
             <HeaderIcon size={17} strokeWidth={1.7} />
@@ -2325,7 +2335,9 @@ export function FileViewer({
               <FileSource file={file} context={fileContext} initialLine={line}
                 tabPosition={position?.mode === 'source' ? position : undefined}
                 tabReference={initialColumn === undefined && !fileContext?.comments?.reveal ? findSource?.reference : undefined}
-                currentSource={currentSource} sourceEscape={sourceEscape} readRevision={mediaRefreshKey} refreshing={refreshing}
+                currentSource={currentSource} sameReadAfterMove={sameReadAfterMove}
+                sourceEscape={sourceEscape} focusCursor={focusCursor}
+                readRevision={mediaRefreshKey} refreshing={refreshing}
                 suspended={suspended || (unavailable && !commentOpen)}
                 symbolJump={symbolJump} onCommentOpen={setCommentOpen}
                 onSelectionCommands={(request) => request ? openCommands(request) : finishCommands(false)}

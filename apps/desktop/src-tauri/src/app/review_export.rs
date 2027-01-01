@@ -22,7 +22,9 @@ use opencode_tui::cli::committed;
 pub(super) mod context;
 pub(crate) use context::ContextReply;
 mod image;
+mod paging;
 pub(crate) use image::{ImageReply, IMAGE_UNAVAILABLE};
+pub(crate) use paging::Direction;
 
 const CHANGED: &str = "The review changed. Refresh Review and try again.";
 pub(crate) const FOLDER_CHANGED: &str =
@@ -34,6 +36,8 @@ pub struct Reply {
     pub(super) review: SessionReview,
     #[serde(skip_serializing_if = "Option::is_none")]
     review_ticket: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page: Option<paging::Page>,
 }
 
 impl From<SessionReview> for Reply {
@@ -41,6 +45,7 @@ impl From<SessionReview> for Reply {
         Self {
             review,
             review_ticket: None,
+            page: None,
         }
     }
 }
@@ -74,6 +79,7 @@ pub(super) struct Slot {
 
 struct Approved {
     plan: Plan,
+    continuation: paging::Continuation,
     digest: blake3::Hash,
     context_paths: std::collections::HashSet<blake3::Hash>,
     committed_paths: std::collections::HashSet<blake3::Hash>,
@@ -129,6 +135,7 @@ fn owner_agent(
 
 #[derive(Clone)]
 struct Plan {
+    position: paging::Position,
     runtime: Weak<Runtime>,
     runner: Option<Weak<AgentRunner>>,
     document: u64,
@@ -292,6 +299,7 @@ impl Plan {
             None
         };
         Ok(Self {
+            position: Default::default(),
             comparison,
             working,
             runtime: Arc::downgrade(&runtime),
@@ -393,29 +401,32 @@ impl Plan {
         self.valid_source(&runtime)?;
         self.valid_display(app, &*app.inner.lock().await)?;
         let id = self.target.map_or_else(Uuid::nil, |chat| chat.0);
+        let after = self.position.after().cloned();
         let review = if self.source == ReviewSource::Session {
             let (session, created_at) = self.target.ok_or(CHANGED)?;
             runtime
                 .snapshot_manager
-                .review_displayed_session(session, created_at)
+                .review_displayed_session_page(session, created_at, after)
                 .await
                 .map_err(|_| CHANGED.to_owned())
         } else if let Some(comparison) = self.comparison.clone() {
             let policies = self.policies(&runtime)?;
-            let compare = if self.source == ReviewSource::Branch {
-                committed::read_branch
-            } else {
-                committed::read
-            };
+            let branch = self.source == ReviewSource::Branch;
             let runtime = runtime.clone();
             let base = self.base.clone();
             let ignore_whitespace = self.ignore_whitespace;
             tokio::task::spawn_blocking(move || {
+                let compare = if branch {
+                    committed::read_branch
+                } else {
+                    committed::read
+                };
                 let (review, receipt) = compare(
                     &runtime.loaded.paths,
                     id,
                     base.as_deref(),
-                    opencode_storage::git_review::GitReviewOptions { ignore_whitespace },
+                    opencode_storage::git_review::GitReviewOptions { ignore_whitespace }
+                        .page(after.as_ref()),
                     comparison.agent.as_deref(),
                     runtime.events.clone(),
                     policies,
@@ -443,7 +454,8 @@ impl Plan {
                 let (review, receipt) = committed::read_worktree(
                     &working.paths,
                     id,
-                    opencode_storage::git_review::GitReviewOptions { ignore_whitespace },
+                    opencode_storage::git_review::GitReviewOptions { ignore_whitespace }
+                        .page(after.as_ref()),
                     working.agent.as_deref(),
                     events,
                     policies,
@@ -487,7 +499,32 @@ impl Plan {
         }
         self.valid_source(&runtime)?;
         self.valid_display(app, &*app.inner.lock().await)?;
-        review
+        let mut review = review?;
+        // Returning to the start after changes disappear is also a partial
+        // navigation result. Only a fresh review can claim full coverage.
+        review.totals.truncated |= self.position.paged();
+        Ok(review)
+    }
+
+    fn require_revision(&self, runtime: &Runtime) -> Result<(), String> {
+        let current = if let Some(comparison) = &self.comparison {
+            comparison.receipt.get().ok_or(CHANGED)?.revision_current(
+                &runtime.loaded.paths,
+                comparison.agent.as_deref(),
+                runtime.events.clone(),
+                self.policies(runtime)?,
+            )
+        } else if let Some(working) = &self.working {
+            working.receipt.get().ok_or(CHANGED)?.revision_current(
+                &working.paths,
+                working.agent.as_deref(),
+                runtime.events.clone(),
+                self.policies(runtime)?,
+            )
+        } else {
+            true
+        };
+        current.then_some(()).ok_or_else(|| CHANGED.into())
     }
 
     async fn save(
@@ -514,29 +551,10 @@ impl Plan {
                     plan.valid_source(&runtime)?;
                     Ok(state)
                 };
-                if let Some(comparison) = &plan.comparison {
-                    // Recheck HEAD and the exact base around the destination
-                    // write. Never hold the app lock across a Git command.
+                if plan.comparison.is_some() || plan.working.is_some() {
+                    // Never hold the app lock while revalidating Git refs.
                     drop(validate()?);
-                    let receipt = comparison.receipt.get().ok_or(CHANGED)?;
-                    if !receipt.revision_current(
-                        &runtime.loaded.paths,
-                        comparison.agent.as_deref(),
-                        runtime.events.clone(),
-                        plan.policies(&runtime)?,
-                    ) {
-                        return Err(CHANGED.into());
-                    }
-                } else if let Some(working) = &plan.working {
-                    drop(validate()?);
-                    if !working.receipt.get().ok_or(CHANGED)?.revision_current(
-                        &working.paths,
-                        working.agent.as_deref(),
-                        runtime.events.clone(),
-                        plan.policies(&runtime)?,
-                    ) {
-                        return Err(CHANGED.into());
-                    }
+                    plan.require_revision(&runtime)?;
                 }
                 validate()
             })?;
@@ -596,19 +614,44 @@ impl AppRuntime {
         )
         .await?;
         let review = plan.read(self).await?;
+        // Image access requires the exact unfiltered command as submitted.
+        // Plan capture normalizes source names and discards unrelated bases.
+        let allow_images = source == "uncommitted" && base.is_none() && !ignore_whitespace;
+        self.install_review(plan, review, allow_images).await
+    }
+
+    async fn install_review(
+        &self,
+        plan: Plan,
+        review: SessionReview,
+        allow_images: bool,
+    ) -> Result<Reply, String> {
         let review_ticket = plan.request;
+        let page = plan.position.metadata(&review, review_ticket);
         if review_ticket.is_some() {
             let digest = digest(&review)?;
             let context_paths = context::approved_paths(&review, plan.ignore_whitespace);
             let committed_paths = context::committed_paths(&review, plan.ignore_whitespace);
-            let images = if source == "uncommitted" && base.is_none() && !ignore_whitespace {
+            let images = if allow_images && page.is_none() {
                 image::approved_images(&plan, &review).await
             } else {
                 Default::default()
             };
+            // Detect a branch or HEAD movement after collecting the page,
+            // including a same-tree commit while image approvals were read.
+            if page.is_some() && (plan.comparison.is_some() || plan.working.is_some()) {
+                let verify = plan.clone();
+                tokio::task::spawn_blocking(move || {
+                    let runtime = verify.runtime.upgrade().ok_or(CHANGED)?;
+                    verify.require_revision(&runtime)
+                })
+                .await
+                .map_err(|_| CHANGED)??;
+            }
             let mut state = self.inner.lock().await;
             plan.valid_display(self, &state)?;
             state.review_export.loaded = Some(Arc::new(Approved {
+                continuation: paging::Continuation::new(&review),
                 plan,
                 digest,
                 context_paths,
@@ -619,6 +662,7 @@ impl AppRuntime {
         Ok(Reply {
             review,
             review_ticket,
+            page,
         })
     }
 

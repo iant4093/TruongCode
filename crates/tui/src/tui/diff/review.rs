@@ -104,6 +104,7 @@ impl Menu {
         if self.preview.is_some()
             || self.source != draft.source
             || self.limited
+            || self.path_filter.is_some()
             || self.omitted != 0
             || self.source == ReviewSource::Session
             || self.help

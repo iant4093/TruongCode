@@ -268,7 +268,7 @@ async fn draft_picker_cannot_follow_a_tab_change_and_does_not_stop_a_background_
     provider.shutdown().await;
 }
 
-fn picker_target(snapshot: &crate::dto::WorkspaceSnapshot) -> crate::app::EffortTarget {
+pub(super) fn picker_target(snapshot: &crate::dto::WorkspaceSnapshot) -> crate::app::EffortTarget {
     crate::app::EffortTarget {
         session_id: snapshot.session.as_ref().map(|s| s.id),
         workspace: snapshot.workspace_path.clone(),
@@ -353,6 +353,14 @@ async fn confirmed_single_model_fallback_repairs_only_the_reviewed_session_and_s
         CHEAP_MODEL
     );
     std::fs::write(path, single).unwrap();
+    args["picker"] = json!(snapshot.picker.as_ref().unwrap());
+    let mut expired = args.clone();
+    expired["picker"]["catalog"] = json!("a".repeat(64));
+    assert!(invoke_ipc(&view, "set_model", expired).is_err());
+    assert_eq!(
+        repo.get_session(saved.id).unwrap().unwrap().model_id,
+        CHEAP_MODEL
+    );
     let fixed = invoke_ipc(&view, "set_model", args.clone()).unwrap();
     assert_eq!(fixed["session"]["model_id"], TEST_MODEL);
     assert_eq!(fixed["session"]["created_at"], saved.created_at);
@@ -396,7 +404,7 @@ async fn model_fallback_expires_if_another_window_changes_the_chat_before_confir
     app.load_session(&saved.id.to_string()).await.unwrap();
     let before = app.bootstrap().await.unwrap();
     assert_eq!(before.model_id, TEST_MODEL);
-    let target = picker_target(&before);
+    let target = picker_target(&before).into();
     let fallback = crate::app::ModelFallback {
         created_at: saved.created_at,
         saved_model: saved.model_id.clone(),
@@ -514,7 +522,7 @@ async fn paired_effort_keeps_the_custom_agent_and_combined_picks_are_all_or_noth
     let view = app.set_agent("critic").await.unwrap();
     let target = picker_target(&view);
     app.apply_model_choice(
-        target.clone(),
+        target.clone().into(),
         RemoteModelChoice::Effort(Some("low".into())),
     )
     .await
@@ -535,7 +543,7 @@ async fn paired_effort_keeps_the_custom_agent_and_combined_picks_are_all_or_noth
     };
     let old = std::fs::read(&fixture.paths.global_config).unwrap();
     assert!(app
-        .apply_model_choice(target.clone(), make("minimal"))
+        .apply_model_choice(target.clone().into(), make("minimal"))
         .await
         .is_err());
     assert_eq!(std::fs::read(&fixture.paths.global_config).unwrap(), old);
@@ -543,7 +551,7 @@ async fn paired_effort_keeps_the_custom_agent_and_combined_picks_are_all_or_noth
     assert_eq!(unchanged.agent, "critic");
     assert_eq!(unchanged.model_id, CHEAP_MODEL);
     assert_eq!(unchanged.reasoning_effort, Some(ReasoningEffort::Low));
-    app.apply_model_choice(target.clone(), make("high"))
+    app.apply_model_choice(target.clone().into(), make("high"))
         .await
         .unwrap();
     let switched = app.bootstrap().await.unwrap();
@@ -551,7 +559,7 @@ async fn paired_effort_keeps_the_custom_agent_and_combined_picks_are_all_or_noth
     assert_eq!(switched.model_id, TEST_MODEL);
     assert_eq!(switched.reasoning_effort, Some(ReasoningEffort::High));
     assert!(app
-        .apply_model_choice(target, RemoteModelChoice::Effort(None))
+        .apply_model_choice(target.into(), RemoteModelChoice::Effort(None))
         .await
         .is_err());
     assert_eq!(
@@ -681,7 +689,7 @@ async fn broken_saved_provider_keeps_history_readable_until_the_user_confirms_a_
     assert_eq!(selected.messages.len(), 1);
     let snapshot = app.bootstrap().await.unwrap();
     assert_eq!(snapshot.models.len(), 1);
-    let target = picker_target(&snapshot);
+    let target = picker_target(&snapshot).into();
     let fallback = crate::app::ModelFallback {
         created_at: saved.created_at,
         saved_model: saved.model_id.clone(),
@@ -732,6 +740,107 @@ async fn broken_saved_provider_keeps_history_readable_until_the_user_confirms_a_
         std::fs::read_to_string(&fixture.paths.project_config).unwrap(),
         project
     );
+    app.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paired_fallback_repairs_only_the_reviewed_chat_and_preserves_effort() {
+    use crate::app::{ModelFallback, PickerTarget};
+    use crate::remote::{RemoteBackend, RemoteModelChoice};
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let path = fixture.paths.model_catalog.as_ref().unwrap();
+    write_reasoning_models(path, &provider.base_url);
+    let catalog = format!("{}\n[[models]]\nid = 'old-route'\nprovider = 'removed-provider'\ncontext_window = 4096\nmax_output = 512\n", std::fs::read_to_string(path).unwrap());
+    std::fs::write(path, &catalog).unwrap();
+    // A Build chat cannot pin an effort to the fallback before adoption.
+    // Seed the inherited preference and verify it becomes chat-local.
+    let preference = &fixture.paths.global_config;
+    std::fs::create_dir_all(preference.parent().unwrap()).unwrap();
+    std::fs::write(preference, "reasoning_effort = 'high'\n").unwrap();
+    let (app, _) = start_runtime(&fixture).await;
+    let other = app.new_session().await.unwrap().session;
+    let workspace = app.bootstrap().await.unwrap().workspace_path;
+    let repo = SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    let saved = repo
+        .create_session(&opencode_storage::repository::NewSession::new(
+            workspace,
+            "old-route",
+        ))
+        .unwrap();
+    app.load_session(&saved.id.to_string()).await.unwrap();
+    let prior = app.bootstrap().await.unwrap();
+    assert_eq!(prior.reasoning_effort, Some(ReasoningEffort::High));
+    let global = std::fs::read(&fixture.paths.global_config).ok();
+    let target = || PickerTarget {
+        owner: picker_target(&prior),
+        picker: prior.picker.clone(),
+    };
+    let choice = || {
+        RemoteModelChoice::Fallback(ModelFallback {
+            created_at: saved.created_at,
+            saved_model: saved.model_id.clone(),
+            provider: "anthropic".into(),
+        })
+    };
+    let unchanged = || {
+        assert_eq!(
+            repo.get_session(saved.id).unwrap().unwrap().model_id,
+            saved.model_id
+        )
+    };
+    app.apply_model_choice(
+        picker_target(&prior).into(),
+        RemoteModelChoice::Model {
+            id: TEST_MODEL.into(),
+            preset: None,
+        },
+    )
+    .await
+    .unwrap();
+    unchanged();
+    assert!(app
+        .apply_model_choice(picker_target(&prior).into(), choice())
+        .await
+        .is_err());
+    for changed in [
+        catalog.replace("removed-provider", "anthropic"),
+        catalog.replace(&provider.base_url, "http://127.0.0.1:1"),
+    ] {
+        std::fs::write(path, changed).unwrap();
+        assert!(app.apply_model_choice(target(), choice()).await.is_err());
+        unchanged();
+    }
+    std::fs::write(path, &catalog).unwrap();
+    app.load_session(&other.id.to_string()).await.unwrap();
+    assert!(app.apply_model_choice(target(), choice()).await.is_err());
+    unchanged();
+    app.load_session(&saved.id.to_string()).await.unwrap();
+    app.apply_model_choice(target(), choice()).await.unwrap();
+    let updated = app.bootstrap().await.unwrap();
+    assert_eq!(updated.session.as_ref().unwrap().model_id, TEST_MODEL);
+    assert_eq!(
+        repo.get_session(saved.id).unwrap().unwrap().model_id,
+        TEST_MODEL
+    );
+    assert_eq!(updated.reasoning_effort, prior.reasoning_effort);
+    let stored = repo.get_session(saved.id).unwrap().unwrap();
+    assert_eq!(
+        repo.session_effort(&stored, "build", TEST_MODEL).unwrap(),
+        Some(Some(ReasoningEffort::High))
+    );
+    let receipt = updated.picker.unwrap();
+    let before = prior.picker.as_ref().unwrap();
+    assert_eq!(receipt.catalog, before.catalog);
+    assert_ne!(receipt.owner, before.owner);
+    assert!(app.apply_model_choice(target(), choice()).await.is_err());
+    assert_eq!(
+        repo.get_session(other.id).unwrap().unwrap().model_id,
+        other.model_id
+    );
+    assert_eq!(std::fs::read(&fixture.paths.global_config).ok(), global);
+    assert_eq!(provider.request_count(), 0);
     app.shutdown().await;
     provider.shutdown().await;
 }
