@@ -5435,6 +5435,26 @@ export interface WorkspaceTreeListing {
   git_status?: { changes: Array<[number, string]>; partial: boolean };
 }
 
+/** A direct name page is metadata, never a file read or a Git review. */
+export interface WorkspaceDirectoryQuery {
+  folder: string;
+  after: string | null;
+  focus: string | null;
+}
+
+export interface WorkspaceDirectoryPage {
+  folder: string;
+  entries: Array<{ name: string; directory: boolean }>;
+  next: string | null;
+  selected: string | null;
+}
+
+export function listWorkspaceDirectory(
+  expectedWorkspace: string, listingTicket: string, directory: WorkspaceDirectoryQuery, request: FileSearchRequest,
+): Promise<WorkspaceDirectoryPage> {
+  return invoke<WorkspaceDirectoryPage>('list_workspace_directory', { expectedWorkspace, listingTicket, directory, request });
+}
+
 /** A changed file from a current opt-in Files listing. */
 export interface FilesReviewTarget {
   expectedWorkspace: string;

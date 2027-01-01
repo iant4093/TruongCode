@@ -128,7 +128,7 @@ export function UsageDialog({ details, entries, turns, onJump, onClose, onCompac
         role="dialog" aria-modal="true" aria-labelledby="context-heading"
         onKeyDown={(event) => {
           if (event.key !== 'Tab' || event.defaultPrevented) return;
-          const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('button:enabled, [role="slider"]'));
+          const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('button:enabled, [role="slider"], [data-step-excerpt]'));
           const index = buttons.findIndex((button) => button === document.activeElement);
           const next = buttons[index + (event.shiftKey ? -1 : 1)];
           if (next) {

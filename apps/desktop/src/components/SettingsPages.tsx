@@ -1222,7 +1222,7 @@ export function PreferencesPanel({
       />
       <div className="card settings-pref-card" role="group" aria-label="Web sources">
         <Row title="Sources"
-          description="List search results and pages the agent opened under each finished reply. Sites load only when you choose to open them.">
+          description="Review searches, page requests and their results under each finished reply. Sites load only when you choose to open them.">
           <ToggleSwitch
             label="Sources"
             checked={preferences.showSources}

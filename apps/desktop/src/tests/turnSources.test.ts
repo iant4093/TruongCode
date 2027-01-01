@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { buildTurnsFromMessages } from '../lib/ledger';
-import { SOURCE_LIMIT, turnSources } from '../lib/turnSources';
+import { SOURCE_LIMIT, turnSourceReport, turnSources } from '../lib/turnSources';
 import { applyAgentEvent, stateFromSnapshot } from '../lib/workbench';
 import {
   CHILD_SESSION_ID, SESSION_ID, assistantMessage, reasoningPart, snapshot, textPart,
@@ -118,4 +118,50 @@ it('matches live completion to a cold reload and ignores worker calls and late c
     name: 'webfetch', output: 'late', is_error: true, truncated: false,
   });
   expect(turnSources(state.turns[0])).toEqual(summary);
+});
+
+it('maps searches and fetches to the exact deduplicated page numbers without copying tool data', () => {
+  const turn = fetched(['https://site.org/doc', 'https://private.org/doc?private-token', 'http://www.site.org/doc/']);
+  const [first, second, third] = turn.tools;
+  const lookup = { ...first, name: 'websearch', arguments: { query }, output: search([
+    'https://site.org/doc', 'https://www.site.org/doc/#secret', 'https://other.org/path',
+  ]) };
+  const report = turnSourceReport({ ...turn, tools: [
+    lookup, second, third, { ...first, isError: true }, { ...lookup, status: 'cancelled' },
+    { ...first, status: 'unknown' }, { ...first, status: 'running' }, { ...first, callId: '' },
+    { ...first, messageId: null }, { ...first, name: 'mcp.webfetch' },
+  ] });
+  expect(report.steps).toEqual([
+    { kind: 'Search', outcome: 'Completed', references: [1, 2] },
+    { kind: 'Page request', outcome: 'Completed', references: [3] },
+    { kind: 'Page request', outcome: 'Completed', references: [1] },
+    { kind: 'Page request', outcome: 'Failed', references: [] },
+    { kind: 'Search', outcome: 'Cancelled', references: [] },
+    { kind: 'Page request', outcome: 'Unconfirmed', references: [] },
+    { kind: 'Page request', outcome: 'Unconfirmed', references: [] },
+  ]);
+  expect(report.pages[0]).toMatchObject({ found: true, opened: true });
+  expect(report.pages[2].destination).toBeNull();
+  expect(JSON.stringify(report)).not.toMatch(/guidance|private-token|secret|img|untrusted|https?:\/\/body/);
+});
+
+it('preserves failed attempts without promoting them to sources or reporting incomplete turns', () => {
+  const turn = fetched(['https://example.org/']);
+  const tools = [{ ...turn.tools[0], name: 'websearch', status: 'error' as const, output: 'secret failure' }];
+  expect(turnSourceReport({ ...turn, tools })).toEqual({
+    limited: false, pages: [], steps: [{ kind: 'Search', outcome: 'Failed', references: [] }],
+  });
+  for (const status of ['streaming', 'error', 'max_steps', 'cancelled'] as const) {
+    expect(turnSourceReport({ ...turn, status, tools }).steps).toEqual([]);
+  }
+  expect(turnSourceReport({ ...turn, request: { ...turn.request!, id: null } }).steps).toEqual([]);
+});
+
+it('bounds the step report and never points beyond the visible list of pages', () => {
+  const turn = fetched(Array.from({ length: 259 }, (_, i) => 'https://example.org/' + i));
+  const report = turnSourceReport(turn);
+  expect(report.steps).toHaveLength(256);
+  expect(report.pages).toHaveLength(SOURCE_LIMIT);
+  expect(report.limited).toBe(true);
+  expect(report.steps.flatMap(s => s.references)).toEqual(Array.from({ length: SOURCE_LIMIT }, (_, i) => i + 1));
 });

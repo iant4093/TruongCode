@@ -59,6 +59,13 @@ const TOOL_LABELS: Record<string, string> = {
   todowrite: 'Plan',
 };
 
+/** Only trusted labels may appear in a summary outside the transcript. */
+export function knownToolLabel(name: string): string {
+  if (typeof name !== 'string' || name.length > 64) return 'Other tool';
+  const normalized = name.trim().toLowerCase();
+  return Object.hasOwn(TOOL_LABELS, normalized) ? TOOL_LABELS[normalized] : 'Other tool';
+}
+
 /** Friendly display name for a tool id (`read` → `Read`, `apply_patch` → `Patch`). */
 export function friendlyToolName(name: string): string {
   const normalized = name.trim().toLowerCase();

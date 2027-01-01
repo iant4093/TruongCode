@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import {
-  cancelWorkspaceFileSearch, searchWorkspaceFiles,
-  type FileSearchRequest, type WorkspaceFileMatch,
+  cancelWorkspaceFileSearch, listWorkspaceDirectory, searchWorkspaceFiles,
+  type FileSearchRequest, type WorkspaceDirectoryPage, type WorkspaceDirectoryQuery, type WorkspaceFileMatch,
 } from '../contract';
 import { searchConsumerId } from './searchConsumer';
 
@@ -54,4 +54,31 @@ export function useWorkspaceFileSearch() {
     };
   });
   return schedule;
+}
+
+/** Directory pages share the bounded native file-search pool, but never
+ * supersede a filter or Quick Open. Cancel just this mounted tree's request. */
+export function useWorkspaceDirectory() {
+  const [load] = useState(() => {
+    let consumer: string | undefined;
+    let sequence = 0;
+    return (workspace: string, ticket: string, query: WorkspaceDirectoryQuery,
+      receive: (page: WorkspaceDirectoryPage | null) => void) => {
+      consumer ??= searchConsumerId();
+      const request = { consumer, sequence: ++sequence };
+      let pending = true;
+      const finish = (page: WorkspaceDirectoryPage | null) => {
+        if (!pending) return;
+        pending = false;
+        receive(page);
+      };
+      void listWorkspaceDirectory(workspace, ticket, query, request).then(finish, () => finish(null));
+      return () => {
+        if (!pending) return;
+        pending = false;
+        void cancelWorkspaceFileSearch(request).catch(() => {});
+      };
+    };
+  });
+  return load;
 }

@@ -1455,6 +1455,45 @@
   margin: 0;
 }
 
+.turn-steps-toggle {
+  display: inline-flex;
+  gap: 5px;
+  align-items: center;
+  margin-top: 8px;
+  padding: 4px 0;
+  font: inherit;
+  color: var(--text-secondary);
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+.turn-steps-toggle:hover { color: var(--text-primary); }
+.turn-steps-toggle[aria-expanded='true'] svg { transform: rotate(90deg); }
+.turn-web-steps {
+  padding-top: 6px;
+  margin-top: 6px;
+  border-top: 1px solid var(--border);
+}
+.turn-step-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.turn-web-steps .button {
+  height: auto;
+  min-height: 24px;
+  padding: 2px 6px;
+  font-size: 11px;
+}
+.turn-step-controls [aria-disabled='true'] { opacity: .5; cursor: default; }
+.turn-web-steps li .button { margin: 2px 0 2px 6px; }
+.turn-web-steps ol li > .web-step-failed { color: var(--danger-text); }
+.turn-sources-panel li[tabindex='-1']:focus {
+  background: var(--surface-input);
+  outline: 1px solid var(--text-muted);
+  outline-offset: 2px;
+}
 .turn-sources-panel ol {
   margin: 6px 0 0;
   padding: 0 6px 0 26px;
@@ -12126,6 +12165,41 @@ html[data-resolved-scheme='light'] .windows-captions-layer .caption-button:not(.
 }
 .context-history .context-totals { overflow-wrap: anywhere; }
 .context-history .context-totals dd { text-align: right; }
+.context-step-open { margin-right: 8px; margin-bottom: 6px; }
+.step-inspector { margin-top: 12px; }
+.step-inspector > p { margin: 10px 0; }
+.step-inspector-heading, .step-filters {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.step-inspector-heading {
+  justify-content: space-between;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.step-inspector-heading [aria-disabled="true"] { opacity: .45; cursor: default; }
+.step-filters { margin: 12px 0 8px; flex-wrap: wrap; }
+.step-filters .button { gap: 4px; padding: 3px 7px; min-height: 26px; font-size: 12px; }
+.step-filters .button span { color: var(--text-muted); }
+.step-filters .button-primary span { color: inherit; }
+.step-inspector [data-step-excerpt] {
+  margin: 6px 0 12px;
+  background: var(--surface-input);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  max-height: min(220px, 32vh);
+  overflow: auto;
+  overscroll-behavior: contain;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 10px;
+  user-select: text;
+  font: 12px/1.5 var(--font-mono);
+  color: var(--text-primary);
+}
+.step-inspector [data-step-excerpt]:focus-visible { outline: 1px solid var(--info-text); outline-offset: 1px; }
+.step-inspector [data-step-excerpt].step-issue { color: var(--danger-text); background: var(--danger-bg); }
 
 .confirm-dialog.workspace-stats {
   width: min(648px, calc(100% - 32px));

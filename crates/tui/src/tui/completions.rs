@@ -1047,6 +1047,26 @@ pub fn search_workspace_files(root: &Path, query: &str, limit: usize) -> Vec<Fil
     filter_files(&candidates, query, limit)
 }
 
+/// Bounded initial tree inventory. Preserve a walk deadline as well as
+/// the result cap so slow workspaces still offer direct folder browsing.
+pub fn workspace_tree_paths(root: &Path, limit: usize) -> (Vec<String>, bool) {
+    if limit == 0 {
+        return (Vec::new(), false);
+    }
+    let (mut paths, partial) = collect_flat_candidates(
+        root,
+        MAX_SEARCH_CANDIDATES,
+        SEARCH_WALK_TIME_BUDGET,
+        None,
+        None,
+        None,
+        None,
+    );
+    let truncated = partial || paths.len() >= limit;
+    paths.truncate(limit);
+    (paths, truncated)
+}
+
 /// Cancellable Quick Open search for the desktop. Preserve the standard
 /// directory-diverse listing and rank matching files in bounded batches.
 /// No partially ranked results are returned after cancellation.
@@ -1312,6 +1332,200 @@ fn workspace_walk_builder(root: &Path) -> ignore::WalkBuilder {
         .require_git(false)
         .follow_links(false);
     builder
+}
+
+/// A direct child name. No file body, native path, timestamp or file handle
+/// crosses the picker boundary.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct WorkspaceChild {
+    pub name: String,
+    pub directory: bool,
+}
+
+/// The digest binds continuation pages to these exact visible names,
+/// pinned ancestors and the observed directory version. It stays native.
+pub struct DirectoryInventory {
+    pub entries: Vec<WorkspaceChild>,
+    pub revision: blake3::Hash,
+}
+
+fn browse_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    !name.is_empty()
+        && name.len() <= 1024
+        && name.trim() == name
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && !name.contains(['/', '\\', ':', '\u{fffd}'])
+        && !name.chars().any(|ch| ch.is_control() ||
+            matches!(ch, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'))
+        && !opencode_tools::path_guard::protected_component(name)
+        && !matches!(stem.as_str(), "CONIN$" | "CONOUT$" | "COM¹" | "COM²" | "COM³" | "LPT¹" | "LPT²" | "LPT³")
+}
+
+fn browse_metadata(path: &Path) -> Option<std::fs::Metadata> {
+    let meta = path.symlink_metadata().ok()?;
+    if crate::local_context::is_link(&meta) || !(meta.is_file() || meta.is_dir()) {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        if meta.st_flags() & libc::UF_HIDDEN != 0 {
+            return None;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
+        };
+        if meta.file_attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0 {
+            return None;
+        }
+    }
+    Some(meta)
+}
+
+/// Collect exactly one directory, not a sample from a recursive search.
+/// Start the ignore walker at the workspace so ancestors can exclude the
+/// requested directory. A failure never returns a partial or ambiguous page.
+/// The policy predicate receives workspace-relative names, including the
+/// requested ancestors before traversal. It must only veto, never prompt.
+pub fn workspace_directory_entries(
+    root: &Path,
+    folder: &str,
+    cancelled: &AtomicBool,
+    allowed: impl Fn(&Path) -> bool,
+) -> Option<DirectoryInventory> {
+    use crate::worktrees::WorkspaceDirectory;
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let interrupted = || cancelled.load(Ordering::Acquire) || Instant::now() >= deadline;
+    if interrupted()
+        || folder.len() > 4096
+        || (!folder.is_empty()
+            && (!folder.split('/').all(browse_name) || folder.split('/').count() >= 128))
+    {
+        return None;
+    }
+    // The wire format uses '/'. Join validated components natively even
+    // when an alias filter also checks a Windows verbatim prefix.
+    let relative: PathBuf = folder.split('/').collect();
+    #[cfg(windows)]
+    opencode_tools::path_guard::validate_windows_input(&relative, root).ok()?;
+    for parent in relative.ancestors() {
+        if !allowed(parent) {
+            return None;
+        }
+    }
+    let target = root.join(&relative);
+    let checked = target.clone();
+    let mut walk = workspace_walk_builder(root);
+    walk.max_depth(Some(relative.components().count() + 1))
+        .filter_entry(move |entry| {
+            entry.path().parent() == Some(&checked)
+                || (checked.starts_with(entry.path())
+                    && browse_metadata(entry.path()).is_some_and(|m| m.is_dir()))
+        });
+    let mut pins = Vec::new();
+    let mut revision = blake3::Hasher::new();
+    revision.update(folder.as_bytes());
+    revision.update(&[0]);
+    let mut remaining = MAX_SEARCH_CANDIDATES;
+    let mut found = false;
+    let mut entries = Vec::new();
+    for item in walk.build() {
+        let entry = item.ok()?;
+        if interrupted() || entry.error().is_some() {
+            return None;
+        }
+        let path = entry.path();
+        if target.starts_with(path) {
+            if !browse_metadata(path)?.is_dir() {
+                return None;
+            }
+            let pin = WorkspaceDirectory::open(path).ok()?;
+            let (volume, index) = pin.identity();
+            revision.update(&volume.to_le_bytes());
+            revision.update(&index.to_le_bytes());
+            let modified = path.symlink_metadata().ok()?.modified().ok()?;
+            if path == target {
+                revision.update(
+                    &modified
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()?
+                        .as_nanos()
+                        .to_le_bytes(),
+                );
+            }
+            pins.push((pin, path.to_owned(), modified));
+            // Count raw entries *before* advancing the walker. A sea of
+            // hidden or ignored entries cannot evade the scan budget.
+            for candidate in std::fs::read_dir(path).ok()? {
+                if interrupted() || candidate.is_err() {
+                    return None;
+                }
+                remaining = remaining.checked_sub(1)?;
+            }
+            found = path == target;
+            continue;
+        }
+        if !found || path.parent() != Some(&target) || entries.len() >= MAX_SEARCH_CANDIDATES {
+            return None;
+        }
+        let Some(name) = entry.file_name().to_str().filter(|name| browse_name(name)) else {
+            continue;
+        };
+        let child = path.strip_prefix(root).ok()?;
+        if child.as_os_str().len() > 4096 || !allowed(child) {
+            continue;
+        }
+        let Some(meta) = browse_metadata(path) else {
+            continue;
+        };
+        entries.push(WorkspaceChild {
+            name: name.to_owned(),
+            directory: meta.is_dir(),
+        });
+    }
+    if !found || interrupted() {
+        return None;
+    }
+    entries.sort_by_cached_key(|entry| {
+        (
+            !entry.directory,
+            entry.name.to_lowercase(),
+            entry.name.clone(),
+        )
+    });
+    if entries.windows(2).any(|pair| pair[0].name == pair[1].name)
+        || !pins.iter().all(|(pin, dir, modified)| {
+            pin.is_current()
+                && dir
+                    .symlink_metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|current| current == *modified)
+        })
+        || interrupted()
+    {
+        return None;
+    }
+    for child in &entries {
+        revision.update(&[u8::from(child.directory)]);
+        revision.update(child.name.as_bytes());
+        revision.update(&[0]);
+    }
+    (!interrupted()).then(|| DirectoryInventory {
+        entries,
+        revision: revision.finalize(),
+    })
 }
 
 /// A folder preview needs the complete set of visible names, without the
@@ -2198,6 +2412,112 @@ mod tests {
         assert_eq!(shared_agent.len(), 1);
         assert!(!shared_agent[0].is_builtin());
         assert_eq!(shared.len(), 10, "eight shared built-ins + two custom rows");
+    }
+
+    #[test]
+    fn workspace_directory_honors_ancestors_ignores_visibility_and_links() {
+        let temp = tempfile::tempdir().expect("tree");
+        let root = crate::runtime::canonicalize_workspace(temp.path()).expect("canonical root");
+        for folder in [
+            "src/views/sub",
+            "src/ignored",
+            "private",
+            ".hidden",
+            "node_modules",
+            "build",
+        ] {
+            std::fs::create_dir_all(root.join(folder)).expect("folder");
+        }
+        std::fs::create_dir_all(root.join(".git/info")).expect("git exclude directory");
+        std::fs::create_dir(root.join("excluded")).expect("excluded");
+        std::fs::write(root.join(".git/info/exclude"), "/excluded/\n").expect("exclude");
+        std::fs::write(root.join(".gitignore"), "src/ignored/\nsrc/views/skip*\n").expect("ignore");
+        std::fs::write(root.join(".ignore"), "build/\n").expect("ignore");
+        std::fs::write(root.join("src/.ignore"), "views/no.rs\n").expect("ignore");
+        for name in [
+            "A.rs",
+            "z.rs",
+            "skip.rs",
+            "no.rs",
+            "veto.rs",
+            ".hidden",
+            "auth.json",
+        ] {
+            std::fs::write(root.join("src/views").join(name), "").expect("file");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("src/views"), root.join("alias")).expect("link");
+            std::os::unix::fs::symlink(temp.path(), root.join("src/views/loop")).expect("link");
+        }
+        let cancelled = AtomicBool::new(false);
+        let collect = |folder: &str| {
+            workspace_directory_entries(&root, folder, &cancelled, |path| {
+                #[cfg(windows)]
+                assert!(
+                    !path.as_os_str().to_string_lossy().contains('/'),
+                    "native relative names only"
+                );
+                !path.starts_with("private") && !path.ends_with("veto.rs")
+            })
+            .map(|listing| {
+                listing
+                    .entries
+                    .into_iter()
+                    .map(|child| (child.name, child.directory))
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(collect(""), Some(vec![("src".into(), true)]));
+        assert_eq!(
+            collect("src/views"),
+            Some(vec![
+                ("sub".into(), true),
+                ("A.rs".into(), false),
+                ("z.rs".into(), false)
+            ])
+        );
+        assert_eq!(collect("src/views/sub"), Some(Vec::new()));
+        for folder in [
+            "src/ignored",
+            "excluded",
+            "alias",
+            "private",
+            ".hidden",
+            "build",
+            "node_modules",
+            "src/../build",
+            "/",
+            "src/",
+            "src//views",
+            "src/views/A.rs",
+            r"src\views",
+            r"C:\src",
+            "C:src",
+            "Secret",
+            "CON",
+            "LPT².txt",
+        ] {
+            assert_eq!(collect(folder), None, "{folder}");
+        }
+        cancelled.store(true, Ordering::Release);
+        assert_eq!(collect("src/views"), None);
+    }
+
+    #[test]
+    fn workspace_directory_cancellation_never_returns_a_partial_page() {
+        let temp = tempfile::tempdir().expect("tree");
+        let root = crate::runtime::canonicalize_workspace(temp.path()).expect("canonical root");
+        std::fs::write(root.join("visible.rs"), "").expect("file");
+        let cancelled = AtomicBool::new(false);
+        let result = workspace_directory_entries(&root, "", &cancelled, |path| {
+            if path.ends_with("visible.rs") {
+                cancelled.store(true, Ordering::Release);
+            }
+            true
+        });
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(result.is_none());
     }
 
     #[test]

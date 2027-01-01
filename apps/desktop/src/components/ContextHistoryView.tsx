@@ -3,6 +3,8 @@ import { ChevronLeft, ChevronRight } from 'lucide-react';
 import type { TurnView } from '../lib/ledger';
 import { formatCost } from '../lib/format';
 import { ContextEstimate } from './ContextEstimate';
+import { stepTarget, type StepTarget } from '../lib/contextStep';
+import { StepInspector } from './StepInspector';
 import {
   CONTEXT_VISIBLE_STEPS, contextIndex, contextTurn, type ContextEntry,
 } from '../lib/contextHistory';
@@ -38,7 +40,17 @@ interface Props {
 export function ContextHistoryView({ entries, turns, onJump, onOverview }: Props) {
   const chart = useRef<HTMLDivElement>(null);
   const [selected, select] = useState<ContextEntry | null>(null);
-  useLayoutEffect(() => { chart.current?.focus({ preventScroll: true }); }, []);
+  const [details, inspect] = useState<StepTarget | null>(null);
+  useLayoutEffect(() => {
+    if (!details && chart.current) {
+      const panel = chart.current.closest<HTMLElement>('.context-usage-dialog');
+      if (panel) panel.scrollTop = 0;
+      chart.current.focus({ preventScroll: true });
+    }
+  }, [details]);
+
+  if (details) return <StepInspector target={details} entries={entries} turns={turns}
+    onBack={() => inspect(null)} onJump={onJump} />;
 
   const last = entries.at(-1);
   if (!last) return (
@@ -56,6 +68,7 @@ export function ContextHistoryView({ entries, turns, onJump, onOverview }: Props
   const switched = entry.kind === 'step' && entry.model && previous?.kind === 'step' &&
     previous.model && entry.model !== previous.model;
   const turn = pinned >= 0 ? contextTurn(entry, turns) : null;
+  const target = turn ? stepTarget(entry, entries, turns) : null;
   const start = Math.min(Math.floor(index / CONTEXT_VISIBLE_STEPS) * CONTEXT_VISIBLE_STEPS,
     Math.max(0, entries.length - CONTEXT_VISIBLE_STEPS));
   const visible = entries.slice(start, start + CONTEXT_VISIBLE_STEPS);
@@ -128,6 +141,8 @@ export function ContextHistoryView({ entries, turns, onJump, onOverview }: Props
           <p>One model step. {entry.cache === 'separate' ? 'Cache counts are separate from input.'
             : entry.cache === 'included' ? 'Input includes cached tokens.'
             : 'The catalog does not specify how this model counts cached tokens.'}</p>
+          {target && <button type="button" className="button context-step-open"
+            onClick={() => { select(entry); inspect(target); }}>Inspect step</button>}
           {turn && <button type="button" className="button" onClick={() => onJump(entry, turn.id)}>
             Jump to message {turn.number}
           </button>}

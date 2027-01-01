@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
   FILES_EMPTY_LABEL,
+  addDirectoryPage,
   ancestorDirectories,
+  directoryExpansion,
+  directoryTree,
+  nextDirectoryPage,
   buildFileTree,
   compareTreeNames,
   expandAncestors,
@@ -27,6 +31,63 @@ const PATHS = [
   'src/main.tsx',
   'Zebra.txt',
 ];
+
+describe('listing one verified folder at a time', () => {
+  const visible = (path: string) => !path.split('/').some(part => part.startsWith('.'));
+  const query = { folder: 'src', after: null, focus: null };
+  const next = '2-' + 'a'.repeat(64);
+  const entries = [{ name: 'nested', directory: true }, { name: 'read.rs', directory: false }];
+  const receipt = { folder: 'src', entries, next, selected: null };
+  const first = addDirectoryPage(new Map(), query, receipt, visible)!;
+
+  it('replaces the sample locally and never restores removed children under a refreshed parent', () => {
+    const expanded = new Set(['src', 'src/nested', 'src/obsolete', 'other']);
+    const files = ['src/obsolete/item.rs', 'src/sample.rs', 'other/sample.rs'];
+    const child = { folder: 'src/nested', entries: [], selected: 'outside.rs', next: null };
+    const pages = addDirectoryPage(first, { ...query, folder: child.folder, focus: child.selected }, child, visible)!;
+    const rows = visibleTreeRows(directoryTree(files, pages), directoryExpansion(pages, expanded));
+    expect(rows.map(row => row.path)).toEqual([
+      'other', 'other/sample.rs', 'src', 'src/nested', 'src/nested/outside.rs', 'src/read.rs',
+    ]);
+    expect(directoryExpansion(first, expanded)).toEqual(new Set(['src', 'other']));
+    expect(nextDirectoryPage(pages, 'src/nested/outside.rs', expanded)).toEqual(receipt);
+    expect(nextDirectoryPage(pages, 'other/sample.rs', expanded)).toBeUndefined();
+    expect(addDirectoryPage(pages, query, receipt, visible)).toEqual(first);
+    const root = addDirectoryPage(pages, { ...query, folder: '' }, { ...receipt, folder: '' }, visible)!;
+    expect([...root.keys()]).toEqual(['']);
+    expect(nextDirectoryPage(root, null, expanded)?.next).toBe(next);
+    expect(visibleTreeRows(directoryTree(files, root), expanded).map(row => row.path)).toEqual(['nested', 'read.rs']);
+  });
+
+  it('accepts a continuation once and deduplicates the selected row when its page arrives', () => {
+    const selected = 'later.rs';
+    const start = addDirectoryPage(first, { ...query, focus: selected }, { ...receipt, selected }, visible)!;
+    const continuation = { ...query, after: next };
+    const page = { ...receipt, entries: [{ name: selected, directory: false }], next: null };
+    const end = addDirectoryPage(start, continuation, page, visible)!;
+    expect(end.get('src')?.entries).toHaveLength(3);
+    expect(end.get('src')?.selected).toBe(selected);
+    expect(directoryTree([], end)[0]?.children.map(row => row.name)).toEqual(['nested', 'later.rs', 'read.rs']);
+    expect(addDirectoryPage(start, continuation, receipt, visible)).toBeNull();
+    expect(addDirectoryPage(end, continuation, page, visible)).toBeNull();
+    expect(addDirectoryPage(first, { ...continuation, focus: selected }, { ...page, selected }, visible)).toBeNull();
+    expect(addDirectoryPage(first, continuation, { ...page, entries: [] }, visible)).toBeNull();
+    expect(first.get('src')).toEqual(receipt);
+  });
+
+  it('rejects the entire reply for a foreign directory, selection, stale offset, hidden or malformed entry', () => {
+    for (const invalid of [null, { ...receipt, folder: 'lib' }, { ...receipt, selected: 'nested' },
+      { ...receipt, next: '3-' + 'a'.repeat(64) }, { ...receipt, next: 'bogus' },
+      { ...receipt, entries: [entries[0]!, entries[0]!] },
+      { ...receipt, entries: Array.from({ length: 201 }, (_, i) => ({ name: String(i), directory: false })), next: null },
+      ...['', '..', '.env', 'C:', 'a\\b', 'a/b', 'x'.repeat(1025)].map(name => ({
+        ...receipt, entries: [{ name, directory: false }], next: null,
+      })),
+    ]) expect(addDirectoryPage(first, query, invalid, visible)).toBeNull();
+    expect(addDirectoryPage(first, { ...query, focus: 'nested' }, { ...receipt, selected: 'nested' }, visible)).toBeNull();
+    expect(first.get('src')).toEqual(receipt);
+  });
+});
 
 describe('refreshing visible folder rows', () => {
   it('preserves live, collapsed descendants and drops only missing or replaced directories', () => {

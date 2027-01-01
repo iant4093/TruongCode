@@ -38,7 +38,7 @@ use opencode_tui::runtime::Runtime;
 
 use serde::{Deserialize, Serialize};
 
-use opencode_tui::tui::completions::{search_workspace_files, workspace_file_paths};
+use opencode_tui::tui::completions::{workspace_file_paths, workspace_tree_paths};
 
 use crate::attachments::encode_base64;
 
@@ -75,6 +75,170 @@ pub const ERR_VIDEO_TOO_LARGE: &str = "File is too large to preview (max 32 MiB)
 pub const ERR_PDF_TOO_LARGE: &str = "File is too large to preview (max 32 MiB).";
 /// Maximum files returned by the T32 workspace Files tree listing.
 pub const MAX_TREE_FILES: usize = 2000;
+
+const DIRECTORY_PAGE_SIZE: usize = 200;
+const DIRECTORY_NAME_BYTES: usize = 128 * 1024;
+const DIRECTORY_CHANGED: &str =
+    "This folder changed or is unavailable. Refresh Files and try again.";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DirectoryQuery {
+    pub(crate) folder: String,
+    pub(crate) after: Option<String>,
+    /// A direct file name, verified independently of the returned page.
+    pub(crate) focus: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct DirectoryPage {
+    pub(crate) folder: String,
+    pub(crate) entries: Vec<opencode_tui::tui::completions::WorkspaceChild>,
+    pub(crate) next: Option<String>,
+    pub(crate) selected: Option<String>,
+}
+
+fn slice_directory(
+    query: DirectoryQuery,
+    status_request: uuid::Uuid,
+    inventory: opencode_tui::tui::completions::DirectoryInventory,
+) -> Result<DirectoryPage, String> {
+    let entries = inventory.entries;
+    let cursor = |offset: usize| {
+        let mut token = blake3::Hasher::new();
+        token.update(status_request.as_bytes());
+        token.update(inventory.revision.as_bytes());
+        token.update(&offset.to_le_bytes());
+        format!("{offset}-{}", token.finalize().to_hex())
+    };
+    let start = if let Some(after) = query.after {
+        let offset = after
+            .split_once('-')
+            .and_then(|(at, _)| at.parse::<usize>().ok())
+            .ok_or(DIRECTORY_CHANGED)?;
+        if query.focus.is_some()
+            || offset == 0
+            || offset >= entries.len()
+            || cursor(offset) != after
+        {
+            return Err(DIRECTORY_CHANGED.into());
+        }
+        offset
+    } else {
+        0
+    };
+    if query.focus.as_ref().is_some_and(|name| {
+        !entries
+            .iter()
+            .any(|child| !child.directory && child.name == *name)
+    }) {
+        return Err(DIRECTORY_CHANGED.into());
+    }
+    let mut remaining = DIRECTORY_NAME_BYTES;
+    let mut end = start;
+    for child in entries.iter().skip(start).take(DIRECTORY_PAGE_SIZE) {
+        let Some(left) = remaining.checked_sub(child.name.len()) else {
+            break;
+        };
+        remaining = left;
+        end += 1;
+    }
+    if end == start && start < entries.len() {
+        return Err(DIRECTORY_CHANGED.into());
+    }
+    Ok(DirectoryPage {
+        folder: query.folder,
+        next: (end < entries.len()).then(|| cursor(end)),
+        entries: entries[start..end].to_vec(),
+        selected: query.focus,
+    })
+}
+
+/// Metadata only. Honor the running requester, agent overrides and fresh
+/// restrictions. This never asks for access, creates a Git ticket, runs a
+/// process, or expands the set of files eligible for a Git review.
+pub(crate) fn directory_page(
+    runtime: &Runtime,
+    agent: Option<Arc<dyn PermissionRequester>>,
+    status_request: uuid::Uuid,
+    query: DirectoryQuery,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<DirectoryPage, String> {
+    use opencode_core::permission::engine::{PermissionEngine, PermissionMode};
+    use opencode_integrations::config::{load_config, load_custom_agents};
+    use opencode_tools::path_guard::DenyFilter;
+    use std::sync::atomic::Ordering;
+
+    let root = &runtime.workspace_root;
+    let physical = root.canonicalize().map_err(|_| DIRECTORY_CHANGED)?;
+    let paths = &runtime.loaded.paths;
+    let restrictions = || {
+        if cancelled.load(Ordering::Acquire)
+            || paths
+                .project_config
+                .symlink_metadata()
+                .is_ok_and(|m| !m.is_file())
+            || !load_custom_agents(paths)
+                .is_ok_and(|live| live.agents == runtime.loaded.custom_agents)
+        {
+            return None;
+        }
+        Some(load_config(paths).ok()?.permission_rules().to_vec())
+    };
+    let rules = restrictions().ok_or(DIRECTORY_CHANGED)?;
+    let configured = PermissionEngine::new(
+        runtime.events.clone(),
+        rules.clone(),
+        PermissionMode::NonInteractive,
+    )
+    .map_err(|_| DIRECTORY_CHANGED)?;
+    let mut policies: Vec<Arc<dyn PermissionRequester>> =
+        vec![runtime.permission_requester.clone(), Arc::new(configured)];
+    policies.extend(agent);
+    let mut filters = Vec::new();
+    for policy in policies {
+        if policy.is_explicitly_denied(PermissionAction::Read, ".")
+            || policy.is_explicitly_denied(PermissionAction::Glob, ".")
+        {
+            return Err(DIRECTORY_CHANGED.into());
+        }
+        filters.push(
+            DenyFilter::for_workspace(policy, PermissionAction::Glob, root)
+                .map_err(|_| DIRECTORY_CHANGED)?,
+        );
+    }
+    let allowed = |path: &Path| {
+        let logical = root.join(path);
+        let canonical = physical.join(path);
+        filters
+            .iter()
+            .all(|filter| !filter.selection_blocked(&logical, &canonical))
+    };
+    let inventory = opencode_tui::tui::completions::workspace_directory_entries(
+        root,
+        &query.folder,
+        cancelled,
+        allowed,
+    )
+    .ok_or(DIRECTORY_CHANGED)?;
+    let page = slice_directory(query, status_request, inventory)?;
+    let folder: PathBuf = page.folder.split('/').collect();
+    if restrictions().as_ref() != Some(&rules)
+        || !allowed(&folder)
+        || page
+            .entries
+            .iter()
+            .any(|entry| !allowed(&folder.join(&entry.name)))
+        || page
+            .selected
+            .as_ref()
+            .is_some_and(|name| !allowed(&folder.join(name)))
+        || cancelled.load(Ordering::Acquire)
+    {
+        return Err(DIRECTORY_CHANGED.into());
+    }
+    Ok(page)
+}
 
 /// One Quick Open result row. `path` is workspace-relative with `/` separators.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,9 +386,7 @@ pub(crate) fn search_interruptible(
 /// sorted by path and reports `truncated` when the cap was reached.
 pub fn list_tree_files(root: &Path, limit: Option<usize>) -> WorkspaceTreeListing {
     let limit = limit.unwrap_or(MAX_TREE_FILES).clamp(1, MAX_TREE_FILES);
-    let hits = search_workspace_files(root, "", limit);
-    let truncated = hits.len() >= limit;
-    let mut paths: Vec<String> = hits.into_iter().map(|hit| hit.path).collect();
+    let (mut paths, truncated) = workspace_tree_paths(root, limit);
     paths.sort();
     paths.dedup();
     let files = paths
@@ -1309,6 +1471,78 @@ mod tests {
         assert!(
             root_itself.contains("workspace folder itself") || root_itself.contains("folder"),
             "{root_itself}"
+        );
+    }
+
+    #[test]
+    fn directory_pages_make_bounded_stable_progress_and_reject_another_revision() {
+        use opencode_tui::tui::completions::{DirectoryInventory, WorkspaceChild};
+
+        let entries = (0..2025)
+            .map(|i| WorkspaceChild {
+                name: format!("entry-{i:04}.rs"),
+                directory: i < 10,
+            })
+            .collect::<Vec<_>>();
+        let version = uuid::Uuid::new_v4();
+        let run = |after: Option<String>, version, seed: &[u8]| {
+            slice_directory(
+                DirectoryQuery {
+                    folder: "src".into(),
+                    after,
+                    focus: None,
+                },
+                version,
+                DirectoryInventory {
+                    entries: entries.clone(),
+                    revision: blake3::hash(seed),
+                },
+            )
+        };
+        let mut seen = Vec::new();
+        let mut after = None;
+        for _ in 0..11 {
+            let page = run(after.clone(), version, b"live").expect("valid page");
+            assert!(!page.entries.is_empty() && page.entries.len() <= DIRECTORY_PAGE_SIZE);
+            assert_ne!(page.next, after);
+            seen.extend(page.entries);
+            after = page.next;
+            if after.is_none() {
+                break;
+            }
+            assert!(run(after.clone(), version, b"changed").is_err());
+            assert!(run(after.clone(), uuid::Uuid::new_v4(), b"live").is_err());
+        }
+        assert!(after.is_none());
+        assert_eq!(seen, entries);
+        for malformed in ["", "0-", "123-invalid", "18446744073709551616-000"] {
+            assert!(run(Some(malformed.into()), version, b"live").is_err());
+        }
+        let long = slice_directory(
+            DirectoryQuery {
+                folder: "".into(),
+                after: None,
+                focus: None,
+            },
+            version,
+            DirectoryInventory {
+                entries: (0..200)
+                    .map(|i| WorkspaceChild {
+                        name: format!("{i:03}{}", "x".repeat(1000)),
+                        directory: false,
+                    })
+                    .collect(),
+                revision: blake3::hash(b"long names"),
+            },
+        )
+        .expect("long names");
+        assert!(long.next.is_some());
+        assert!(
+            long.entries
+                .iter()
+                .map(|entry| entry.name.len())
+                .sum::<usize>()
+                <= DIRECTORY_NAME_BYTES
         );
     }
 

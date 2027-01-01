@@ -4,6 +4,8 @@
 // and keyboard navigation (↑/↓/←/→/Home/End/Enter/Space). No React/DOM/Tauri
 // here so every rule is unit-testable.
 
+import type { WorkspaceDirectoryPage, WorkspaceDirectoryQuery } from '../contract';
+
 /** One node in the workspace file tree. Directories sort before files. */
 export interface FileTreeNode {
   name: string;
@@ -136,9 +138,9 @@ function sortLevel(level: Map<string, MutableNode>): FileTreeNode[] {
  * level. Empty, absolute, backslash and `..` entries are ignored so a bad row
  * can never escape the workspace tree.
  */
-export function buildFileTree(paths: readonly string[]): FileTreeNode[] {
+export function buildFileTree(paths: readonly string[], folders: ReadonlySet<string> = new Set()): FileTreeNode[] {
   const root = new Map<string, MutableNode>();
-  for (const raw of paths) {
+  for (const raw of folders.size ? [...paths, ...folders] : paths) {
     if (typeof raw !== 'string' || raw.length === 0) continue;
     if (raw.startsWith('/') || raw.startsWith('\\') || raw.includes('\\')) continue;
     const segments = raw.split('/').filter((segment) => segment.length > 0 && segment !== '.');
@@ -147,7 +149,7 @@ export function buildFileTree(paths: readonly string[]): FileTreeNode[] {
     let prefix = '';
     for (let index = 0; index < segments.length; index += 1) {
       const segment = segments[index]!;
-      const isFile = index === segments.length - 1;
+      const isFile = index === segments.length - 1 && !folders.has(raw);
       const path = prefix.length > 0 ? `${prefix}/${segment}` : segment;
       let node = level.get(segment);
       if (node === undefined) {
@@ -168,6 +170,110 @@ export function buildFileTree(paths: readonly string[]): FileTreeNode[] {
     }
   }
   return sortLevel(root);
+}
+
+export type DirectoryPages = ReadonlyMap<string, WorkspaceDirectoryPage>;
+
+function childPath(folder: string, name: string) {
+  return folder ? folder + '/' + name : name;
+}
+
+/** Only accept a complete, well-formed response to the exact query. A
+ * continuation cannot replace a prior row or silently restart at page one. */
+export function addDirectoryPage(
+  pages: DirectoryPages,
+  query: WorkspaceDirectoryQuery,
+  page: WorkspaceDirectoryPage | null,
+  visible: (path: string) => boolean,
+): DirectoryPages | null {
+  const { folder, after, focus } = query;
+  const previous = after ? pages.get(folder) : undefined;
+  if (!page || page.folder !== folder || page.selected !== focus ||
+      (folder !== '' && !visible(folder)) || !Array.isArray(page.entries) || page.entries.length > 200 ||
+      (after && (!previous || previous.next !== after || focus !== null || !page.entries.length))) return null;
+  const ancestors = ancestorDirectories(folder);
+  const segments = folder.split('/');
+  for (const [index, parent] of ['', ...ancestors].entries()) {
+    const ancestor = pages.get(parent);
+    if (ancestor && (ancestor.selected === segments[index] ||
+        ancestor.entries.some(child => child.name === segments[index] && !child.directory))) return null;
+  }
+  const entries = [...(previous?.entries ?? [])];
+  const total = entries.length + page.entries.length;
+  if (total > 65536 || (page.next !== null && (typeof page.next !== 'string' || !page.entries.length ||
+      !/^[1-9]\d{0,4}-[a-f0-9]{64}$/.test(page.next) || !page.next.startsWith(total + '-')))) return null;
+  const valid = (name: string) => typeof name === 'string' && !!name && !/[/\\:]/.test(name) &&
+    new TextEncoder().encode(name).length <= 1024 && visible(childPath(folder, name));
+  const taken = new Set(entries.map(entry => entry.name));
+  const selected = focus ?? previous?.selected ?? null;
+  if (selected !== null && !valid(selected)) return null;
+  let bytes = 0;
+  for (const child of page.entries) {
+    if (!child || typeof child.directory !== 'boolean' || !valid(child.name) || taken.has(child.name) ||
+        (child.name === selected && child.directory)) return null;
+    bytes += new TextEncoder().encode(child.name).length;
+    if (bytes > 128 * 1024) return null;
+    taken.add(child.name);
+    entries.push(child);
+  }
+  if (after) {
+    const newFiles = new Set(page.entries.filter(child => !child.directory).map(child => childPath(folder, child.name)));
+    for (const path of pages.keys()) {
+      if (newFiles.has(path) || ancestorDirectories(path).some(parent => newFiles.has(parent))) return null;
+    }
+  }
+  const updated = new Map(pages);
+  // A fresh page may contain replacements. Never attach previously
+  // expanded descendants to a newly verified folder at the same name.
+  if (!after) {
+    for (const path of pages.keys()) {
+      if (!folder || path.startsWith(folder + '/')) updated.delete(path);
+    }
+  }
+  updated.set(folder, { folder, selected, next: page.next, entries });
+  return updated;
+}
+
+export function directoryTree(
+  paths: readonly string[], pages: DirectoryPages,
+): FileTreeNode[] {
+  if (!pages.size) return buildFileTree(paths);
+  const covered = (path: string) => pages.has('') || ancestorDirectories(path).some(parent => pages.has(parent));
+  // A loaded directory replaces that part of the sampled tree. No denied,
+  // removed or not-yet-loaded child can leak back through the initial sample.
+  const files = paths.filter(path => !covered(path));
+  const folders = new Set<string>();
+  for (const { folder, entries, selected } of pages.values()) {
+    if (folder) folders.add(folder);
+    for (const child of entries) {
+      const path = childPath(folder, child.name);
+      if (child.directory) folders.add(path);
+      else files.push(path);
+    }
+    if (selected) files.push(childPath(folder, selected));
+  }
+  return buildFileTree(files, folders);
+}
+
+export function directoryExpansion(pages: DirectoryPages, expanded: ReadonlySet<string>) {
+  if (!pages.size) return expanded;
+  const loaded = new Set<string>();
+  for (const folder of pages.keys()) {
+    loaded.add(folder);
+    for (const parent of ancestorDirectories(folder)) loaded.add(parent);
+  }
+  return new Set([...expanded].filter(path => loaded.has(path) ||
+    (!pages.has('') && !ancestorDirectories(path).some(parent => pages.has(parent)))));
+}
+
+export function nextDirectoryPage(pages: DirectoryPages, path: string | null, open: ReadonlySet<string>) {
+  if (path) {
+    for (const folder of [path, ...ancestorDirectories(path).reverse()]) {
+      if (open.has(folder) && pages.get(folder)?.next) return pages.get(folder);
+    }
+  }
+  const root = pages.get('');
+  return root?.next ? root : undefined;
 }
 
 /**

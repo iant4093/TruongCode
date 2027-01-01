@@ -1,6 +1,6 @@
 // File links are hints for the workspace viewer. Only read_workspace_file
 // decides whether a real path exists and is contained after following links.
-import type { ReviewFile, WorkspaceTreeListing } from '../contract';
+import type { ReviewFile, WorkspaceDirectoryPage, WorkspaceDirectoryQuery, WorkspaceTreeListing } from '../contract';
 import type { ToolChangeTarget } from './toolChange';
 import type { TextBlock, ToolStepView, TurnRequest, TurnView } from './ledger';
 import type { PromptLink } from './promptLinks';
@@ -11,7 +11,8 @@ import type { HunkChoice } from './reviewHunks';
 import { validTabPath } from './fileTabs';
 import { visibleWorkspacePath } from './visiblePath';
 import { filePaths, matchesFileLabel } from './filePathCopy';
-import { restoreTreeFolders, type TreePosition } from './fileTree';
+import { addDirectoryPage, restoreTreeFolders, type DirectoryPages, type TreePosition } from './fileTree';
+import { gitTicket } from './fileTreeGit';
 import { filePoint } from './fileLocation';
 
 export type FileTarget = { kind: 'file'; path: string; line?: number; column?: number; endLine?: number; heading?: string };
@@ -59,11 +60,15 @@ export function replyFolder(raw: string, workspace: string, code = false): strin
 /** Preserve a mounted Files panel's listing owner (including opt-in Git
  * status). Otherwise deliver the single fresh listing with its exact jump. */
 export interface TreeNavigation {
-  listed?: (position: TreePosition) => boolean;
-  incoming: WeakMap<TreePosition, WorkspaceTreeListing>;
+  listed?: () => WorkspaceTreeListing | null;
+  cancelLookup?: () => void;
+  incoming: WeakMap<TreePosition, {
+    listing: WorkspaceTreeListing;
+    page?: { pages: DirectoryPages; folders: ReadonlySet<string> };
+  }>;
 }
 
-export function listedTreeTarget(position: TreePosition, workspace: string,
+function treePaths(position: TreePosition, workspace: string,
   { files, limit }: Pick<WorkspaceTreeListing, 'files' | 'limit'>) {
   if (!position.jump || !visibleWorkspacePath(workspace, position.path) ||
       !Number.isInteger(limit) || limit < 1 || limit > 2000 ||
@@ -73,7 +78,41 @@ export function listedTreeTarget(position: TreePosition, workspace: string,
     if (!matchesFileLabel(file) || !validTabPath(file.path) || !filePaths(workspace, file.path) ||
         (file.path.startsWith(prefix) && !visibleWorkspacePath(workspace, file.path))) return null;
   }
-  return restoreTreeFolders(position, files.map(file => file.path));
+  return files.map(file => file.path);
+}
+
+export function listedTreeTarget(position: TreePosition, workspace: string,
+  listing: Pick<WorkspaceTreeListing, 'files' | 'limit'>) {
+  const paths = treePaths(position, workspace, listing);
+  return paths && restoreTreeFolders(position, paths);
+}
+
+/** Only an absent file in an otherwise coherent, capped listing can be
+ * verified by name. A collision or malformed response is never a miss. */
+export function omittedSourceQuery(position: TreePosition, workspace: string, listing: WorkspaceTreeListing) {
+  const ticket = gitTicket(listing.git_ticket);
+  if (!ticket || listing.truncated !== true || position.jump?.kind !== 'file' ||
+      (listing.git_scope !== undefined && listing.git_scope !== 'managed')) return null;
+  const paths = treePaths(position, workspace, listing);
+  const { path } = position;
+  if (!paths || !validTabPath(path) || new Set(paths).size !== paths.length ||
+      paths.some(p => p === path || p.startsWith(path + '/') || path.startsWith(p + '/'))) return null;
+  const split = path.lastIndexOf('/');
+  const folder = split < 0 ? '' : path.slice(0, split);
+  const focus = path.slice(split + 1);
+  return { ticket, directory: { folder, focus, after: null } };
+}
+
+/** This receipt is consumed by one exact jump. Never extend the original
+ * list of files, whose indices also identify optional Git markers. */
+export function sourceTreePage(position: TreePosition, workspace: string,
+  query: WorkspaceDirectoryQuery, receipt: WorkspaceDirectoryPage | null) {
+  if (position.jump?.kind !== 'file' || query.after !== null || !query.focus ||
+      (query.folder ? query.folder + '/' : '') + query.focus !== position.path) return null;
+  const pages = addDirectoryPage(new Map(), query, receipt, path =>
+    validTabPath(path) && visibleWorkspacePath(workspace, path));
+  const folders = pages && restoreTreeFolders(position, [position.path]);
+  return pages && folders ? { pages, folders } : null;
 }
 
 function positiveLine(value: unknown): number | undefined {

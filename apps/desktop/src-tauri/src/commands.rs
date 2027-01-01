@@ -2722,6 +2722,27 @@ pub async fn search_workspace_files<R: tauri::Runtime>(
         .await
 }
 
+/// Read a single metadata page for the main window’s reviewed tree.
+#[tauri::command]
+pub(crate) async fn list_workspace_directory<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppRuntime>>,
+    expected_workspace: String,
+    listing_ticket: uuid::Uuid,
+    directory: crate::workspace_files::DirectoryQuery,
+    request: crate::session_search::SearchRequest,
+) -> Result<crate::workspace_files::DirectoryPage, String> {
+    state
+        .inner()
+        .list_workspace_directory(
+            &expected_workspace,
+            listing_ticket,
+            directory,
+            (webview.label(), request),
+        )
+        .await
+}
+
 /// Stop exactly one pending or running Quick Open, tree filter or palette generation.
 #[tauri::command]
 pub(crate) fn cancel_workspace_file_search<R: tauri::Runtime>(

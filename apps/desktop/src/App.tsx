@@ -297,6 +297,7 @@ import {
   type WorkspaceFileContent,
   type TerminalFileLink,
   type WorkspaceFileMatch,
+  type WorkspaceDirectoryPage,
   listWorkspaceTree,
 } from './contract';
 import { OpenCodeImportDialog } from './components/OpenCodeImportDialog';
@@ -1089,7 +1090,10 @@ import { watchToastPlacement } from './lib/toastPlacement';
 import { isTauri, openExternalUrl } from './lib/tauri';
 import { ownsPromptLink } from './lib/promptLinks';
 import { completePromptLink, oversizedPrompt } from './lib/promptLayout';
-import { listedTreeTarget, replyFolder, type FileNavigation, type TreeNavigation } from './lib/fileNavigation';
+import {
+  listedTreeTarget, omittedSourceQuery, replyFolder, sourceTreePage, type FileNavigation, type TreeNavigation,
+} from './lib/fileNavigation';
+import { useWorkspaceDirectory } from './lib/workspaceFileSearch';
 import { imageBudget } from './lib/markdownImage';
 import { replyMediaSlot } from './lib/replyMedia';
 import { ChatImageContext, type ChatImageScope } from './lib/chatImage';
@@ -25500,8 +25504,12 @@ export function App() {
     board.workspacePath, board.activeSessionId, board.activeSession?.created_at, board.agent,
     state.composerOwner, state.preferences.activeTabId,
   ]);
-  useLayoutEffect(() => () => pendingViewerJump.current?.abort(),
-    [treeNavigation, state.fileViewerOpen, state.fileViewerFile]);
+  const verifySourceDirectory = useWorkspaceDirectory();
+  useLayoutEffect(() => () => pendingViewerJump.current?.abort(), [
+    treeNavigation, state.fileViewerOpen, state.fileViewerFile, state.filesWatchTick, board.mode, board.modelId,
+    state.accessModes, state.workspaceAccess, state.preferences.autoAcceptPermissions,
+    currentPermission(board.permissions), snapshotAllowed(state),
+  ]);
   const filePositionKey = JSON.stringify([openFiles.workspace, openFiles.root, state.fileViewerPath]);
   const sourceChat = useMemo(() => state.fileViewerOpen && verifiedFindOwner(board.activeSession, board.sessions),
     [state.fileViewerOpen, board.activeSession, board.sessions]);
@@ -25599,18 +25607,35 @@ export function App() {
       const check = treeNavigation.listed;
       // Keep the document and its scroll position on screen until Files can
       // actually show the target. Looking it up never reads file contents.
-      const listing = check ? null : await listWorkspaceTree(2000, workspace);
+      const listing = check ? check() : await listWorkspaceTree(2000, workspace);
       if (!current() || treeNavigation.listed !== check) return;
-      if (!(check ? check(position) : listing && listedTreeTarget(position, workspace, listing))) {
-        pushToast('info', `That ${item} is not in the current Files listing.`);
-        return;
+      if (listing && listedTreeTarget(position, workspace, listing)) {
+        if (!check) treeNavigation.incoming.set(position, { listing });
+      } else {
+        const query = listing && omittedSourceQuery(position, workspace, listing);
+        if (!listing || !query) {
+          pushToast('info', `That ${item} is not in the current Files listing.`);
+          return;
+        }
+        treeNavigation.cancelLookup = cancel;
+        const receipt = await new Promise<WorkspaceDirectoryPage | null>(resolve => {
+          const retire = verifySourceDirectory(workspace, query.ticket, query.directory, resolve);
+          controller.signal.addEventListener('abort', () => { retire(); resolve(null); }, { once: true });
+        });
+        if (!current() || treeNavigation.listed !== check || (check && check() !== listing)) return;
+        const page = sourceTreePage(position, workspace, query.directory, receipt);
+        if (!page) {
+          pushToast('info', 'Could not verify the file in Files. Refresh Files and try again.');
+          return;
+        }
+        treeNavigation.incoming.set(position, { listing, page });
       }
-      if (listing) treeNavigation.incoming.set(position, listing);
       closeFileViewer(false, undefined, position);
     } catch {
       if (current()) pushToast('warning', `Could not check this ${item} in Files.`);
     } finally {
       cancel();
+      if (treeNavigation.cancelLookup === cancel) delete treeNavigation.cancelLookup;
       if (pendingViewerJump.current === controller) pendingViewerJump.current = null;
     }
   }

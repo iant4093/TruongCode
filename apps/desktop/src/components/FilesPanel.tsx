@@ -25,7 +25,9 @@ import {
   RefreshCw,
   SquareTerminal,
 } from 'lucide-react';
-import type { FilesReviewTarget, OpenInEditor, WorkspaceFileMatch } from '../contract';
+import type { FilesReviewTarget, OpenInEditor, WorkspaceDirectoryQuery, WorkspaceFileMatch, WorkspaceTreeListing } from '../contract';
+import { useWorkspaceDirectory } from '../lib/workspaceFileSearch';
+import { visibleWorkspacePath } from '../lib/visiblePath';
 import { filePathMenu, filePaths, matchesFileLabel } from '../lib/filePathCopy';
 import { listedTreeTarget, type TreeNavigation } from '../lib/fileNavigation';
 import { listWorkspaceTree } from '../contract';
@@ -41,7 +43,12 @@ import { FileTreeFilter } from './FileTreeFilter';
 import { changedFolder, fileActionKeys, fileActionsKey, gitTicket, treeGitStatus, type FileGitBadge, type TreeGitStatus } from '../lib/fileTreeGit';
 import {
   FILES_EMPTY_LABEL,
-  buildFileTree,
+  addDirectoryPage,
+  ancestorDirectories,
+  directoryTree,
+  directoryExpansion,
+  nextDirectoryPage,
+  type DirectoryPages,
   expandAncestors,
   handleTreeKey,
   pickTreeFocus,
@@ -143,6 +150,15 @@ function revealRow(view: HTMLElement, row: HTMLElement, offset: number | null) {
   }
 }
 
+const EMPTY_PAGES: DirectoryPages = new Map();
+
+interface DirectoryLoad {
+  owner: object;
+  query: WorkspaceDirectoryQuery;
+  purpose: 'open' | 'root' | 'more' | 'reveal';
+  anchor?: HTMLElement;
+}
+
 interface FilesPanelProps {
   dockFiles?: DockFiles;
   roomy?: boolean;
@@ -240,8 +256,16 @@ function WorkspaceFiles({
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
 
-  const tree = useMemo(() => buildFileTree(files.map(file => file.path)), [files]);
-  const rows = useMemo(() => visibleTreeRows(tree, expanded), [tree, expanded]);
+  const [pages, setPages] = useState(EMPTY_PAGES);
+  const [job, setJob] = useState<DirectoryLoad | null>(null);
+  const [failed, setFailed] = useState<DirectoryLoad | null>(null);
+  const loadDirectory = useWorkspaceDirectory();
+  const directoryButton = useRef<HTMLButtonElement>(null);
+  const pageFocus = useRef<{ path: string; anchor: HTMLElement } | null>(null);
+  const tree = useMemo(() => directoryTree(files.map(file => file.path), pages), [files, pages]);
+  const shown = useMemo(() => directoryExpansion(pages, expanded), [pages, expanded]);
+  const rows = useMemo(() => visibleTreeRows(tree, shown), [tree, shown]);
+  const more = nextDirectoryPage(pages, activeTreePath, shown);
 
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -263,14 +287,18 @@ function WorkspaceFiles({
   useLayoutEffect(() => {
     if (jumpTick !== undefined) firstRequest.current = request;
   }, [jumpTick]);
-  const copyListing = useMemo(() => ({}), [request, filter]);
+  const copyListing = useMemo(() => ({}), [request, filter, pages]);
   const copyListingRef = useRef(copyListing);
   useLayoutEffect(() => { copyListingRef.current = copyListing; }, [copyListing]);
   const [answer, setAnswer] = useState<{
-    request: object; scope: object; git: TreeGitStatus | null; shared?: boolean; review?: boolean;
+    request: object; scope: object; git: TreeGitStatus | null; snapshot?: WorkspaceTreeListing; shared?: boolean; review?: boolean; tick?: number;
   } | null>(null);
   const error = answer?.scope === scope ? failure : null;
-  const currentTree = open && !parked && !loading && !filter.trim() && !error && answer?.request === request;
+  const listed = open && !parked && !loading && !filter.trim() && !error && answer?.request === request;
+  const listingTicket = listed && truncated ? answer?.snapshot?.git_ticket : undefined;
+  const pending = listingTicket && job?.owner === copyListing ? job : null;
+  const problem = listingTicket && failed?.owner === copyListing ? failed : null;
+  const currentTree = listed && !pending;
   const mentions = useFileMention(currentTree ? prepareMention : undefined, 'files', workspacePath, rows);
   const disclose = open && !showGit && answer?.request === request && answer.shared && !error;
   const git = open && showGit && answer?.request === request ? answer.git : null;
@@ -278,11 +306,11 @@ function WorkspaceFiles({
   // viewer. The ordinary tree refresh checks the target again on entry.
   useLayoutEffect(() => {
     if (!treeNavigation || (!open && !showGit)) return;
-    treeNavigation.listed = position => !!answer && !loading && !filter && !error &&
-      (open ? answer.request === request : ticket.current?.owner === scope) &&
-      !!listedTreeTarget(position, workspacePath, { files, limit });
-    return () => { delete treeNavigation.listed; };
-  }, [treeNavigation, open, showGit, loading, filter, error, answer, request, scope, workspacePath, files, limit]);
+    treeNavigation.cancelLookup?.();
+    treeNavigation.listed = () => answer?.snapshot && answer.tick === watchTick && !loading && !filter && !error &&
+      (open ? answer.request === request : ticket.current?.owner === scope) ? answer.snapshot : null;
+    return () => { treeNavigation.cancelLookup?.(); delete treeNavigation.listed; };
+  }, [treeNavigation, open, showGit, loading, filter, error, answer, request, scope, watchTick]);
   const preview = open && !dockFiles?.compact ? dockFiles?.preview : undefined;
   const previewHere = useCallback((path: string, fromRow = false) => {
     if (!preview) return;
@@ -296,11 +324,26 @@ function WorkspaceFiles({
     };
     preview(path, position);
   }, [preview, filter, loading, error, request, answer, rows, workspacePath, roomy]);
+  // Page names are verified separately. Never add them to the Git snapshot.
+  const pagePaths = useMemo(() => {
+    const result = new Map<string, FileTreeRow['kind']>();
+    for (const { folder, entries, selected } of pages.values()) {
+      if (folder) result.set(folder, 'directory');
+      const prefix = folder ? folder + '/' : '';
+      for (const child of entries) result.set(prefix + child.name, child.directory ? 'directory' : 'file');
+      if (selected) result.set(prefix + selected, 'file');
+    }
+    return result;
+  }, [pages]);
   const previewable = useMemo(() => {
     if (!preview || loading || error || answer?.request !== request || filter.trim()) return null;
-    return new Set(files.filter(file => matchesFileLabel(file) &&
+    const paths = new Set(files.filter(file => matchesFileLabel(file) &&
       canPreviewSource(workspacePath, file.path)).map(file => file.path));
-  }, [preview, request, answer, files, workspacePath, loading, error, filter]);
+    for (const [path, kind] of pagePaths) {
+      if (kind === 'file' && canPreviewSource(workspacePath, path)) paths.add(path);
+    }
+    return paths;
+  }, [preview, request, answer, files, workspacePath, loading, error, filter, pagePaths]);
   const previewRow = useCallback((path: string, anchor: HTMLElement) => {
     if (previewable?.has(path) && copyListingRef.current === copyListing &&
         anchor.isConnected && !anchor.closest('[hidden],[inert]') &&
@@ -321,6 +364,7 @@ function WorkspaceFiles({
       return;
     }
     if (loading || answer?.request !== request) return;
+    const incoming = jump ? treeNavigation?.incoming.get(returnPosition) : undefined;
     if (jump) treeNavigation?.incoming.delete(returnPosition);
     if (jump && (document.activeElement?.id !== 'dock-tab-files' || !document.hasFocus())) {
       discard();
@@ -329,7 +373,9 @@ function WorkspaceFiles({
     const view = viewport.current;
     if (!view?.closest('[hidden],[inert]') && files.length <= 2000 && files.length <= limit &&
         !document.querySelector('[aria-modal="true"],dialog[open]')) {
-      const folders = jump ? listedTreeTarget(returnPosition, workspacePath, { files, limit }) :
+      const verified = incoming?.listing === answer.snapshot && incoming?.page?.pages === pages
+        ? incoming.page.folders : null;
+      const folders = jump ? verified ?? listedTreeTarget(returnPosition, workspacePath, { files, limit }) :
         restoreTreeFolders(returnPosition, files.filter(file => matchesFileLabel(file) && validTabPath(file.path) &&
           filePaths(workspacePath, file.path)).map(file => file.path));
       if (view && folders) {
@@ -343,7 +389,7 @@ function WorkspaceFiles({
     }
     discard();
   }, [returnPosition, onPositionHandled, request, preview, filter, error, loading, answer, files, limit,
-    workspacePath, selectTreePath, jumpTick, treeNavigation, open, watchTick]);
+    workspacePath, selectTreePath, jumpTick, treeNavigation, open, watchTick, pages]);
 
   useLayoutEffect(() => {
     const position = reveal.current;
@@ -369,6 +415,8 @@ function WorkspaceFiles({
     if (!open) return;
     const id = ++requestRef.current;
     setNotice(null);
+    setJob(null);
+    setFailed(null);
     setLoading(true);
     // Inspect actual focus at completion. A user can move to chat or another
     // row while the watcher request is waiting, even while Git is busy.
@@ -397,9 +445,13 @@ function WorkspaceFiles({
       const priorTicket = showGit && ticket.current?.owner === scope ? ticket.current : null;
       const token = priorTicket?.value;
       try {
-        const incoming = returnPosition && jumpTick === watchTick && firstRequest.current === request && !showGit &&
-          treeNavigation?.incoming.get(returnPosition);
-        const listing = incoming || await listWorkspaceTree(2000, workspacePath, token);
+        const handoff = returnPosition && jumpTick === watchTick && firstRequest.current === request
+          ? treeNavigation?.incoming.get(returnPosition) : undefined;
+        // A page from an already-mounted panel belongs to its current ticket.
+        // Keep status opt-in intact and never reread Git to reveal that page.
+        const incoming = !showGit || (handoff?.page && handoff.listing === answer?.snapshot &&
+          token && handoff.listing.git_ticket === token) ? handoff : undefined;
+        const listing = incoming?.listing ?? await listWorkspaceTree(2000, workspacePath, token);
         if (id !== requestRef.current) return;
         const received = gitTicket(listing.git_ticket);
         // A rejected ticket can only be replaced by a new ordinary listing.
@@ -412,16 +464,19 @@ function WorkspaceFiles({
           ? { owner: scope, value: received, shared } : null;
         rememberFocus();
         setFailure(null);
+        setPages(ticket.current && incoming?.page ? incoming.page.pages : EMPTY_PAGES);
         setFiles(listing.files);
         setLimit(listing.limit);
         setTruncated(listing.truncated);
         setAnswer({
-          request, scope, shared: shared && !!ticket.current, review,
+          request, scope, tick: watchTick, shared: shared && !!ticket.current, review,
+          snapshot: ticket.current ? listing : { files: listing.files, limit: listing.limit, truncated: listing.truncated },
           git: validScope ? treeGitStatus(listing, token) : null,
         });
       } catch (reason: unknown) {
         if (id !== requestRef.current) return;
         rememberFocus();
+        setPages(EMPTY_PAGES);
         setFiles([]);
         setTruncated(false);
         setAnswer({ request, scope, git: null });
@@ -485,14 +540,75 @@ function WorkspaceFiles({
   const source = pendingPath ?? activePath;
   const follow = useRef<{ path: string | null; listing: object | null }>({ path: null, listing: null });
   const localOpen = useRef<string | null>(null);
-  const stopFollowing = useCallback(() => { follow.current.listing = null; }, []);
-  useLayoutEffect(() => watchVisibility(stopFollowing), [stopFollowing]);
+  const stopFollowing = useCallback(() => {
+    follow.current.listing = null;
+    setJob(previous => previous?.purpose === 'reveal' ? null : previous);
+  }, []);
+  useLayoutEffect(() => watchVisibility(() => {
+    stopFollowing();
+    if (!windowVisible()) setJob(null);
+  }), [stopFollowing]);
   const onOpenFile = useCallback((path: string) => {
     // A tree activation already has a local scroll position.
     localOpen.current = path;
     stopFollowing();
     openSource(path);
   }, [openSource, stopFollowing]);
+
+  const requestDirectory = useCallback((query: WorkspaceDirectoryQuery, purpose: DirectoryLoad['purpose'],
+    anchor?: HTMLElement) => {
+    if (!currentTree || !listingTicket || copyListingRef.current !== copyListing || !windowVisible() ||
+        !panel.current || panel.current.closest('[hidden],[inert]') ||
+        (query.folder && !visibleWorkspacePath(workspacePath, query.folder)) ||
+        (anchor && !panel.current.contains(anchor))) return false;
+    setFailed(null);
+    setJob({ owner: copyListing, query, purpose, anchor });
+    return true;
+  }, [currentTree, listingTicket, copyListing, workspacePath]);
+
+  const revealSource = pending?.purpose === 'reveal' && source === activePath ? source : null;
+  useLayoutEffect(() => {
+    if (!pending || !listingTicket) return;
+    const { query, purpose, anchor } = pending;
+    const { folder } = query;
+    const selected = query.focus && (folder ? folder + '/' : '') + query.focus;
+    if (selected && revealSource !== selected) {
+      setJob(null);
+      return;
+    }
+    return loadDirectory(workspacePath, listingTicket, query, receipt => {
+      setJob(null);
+      if (copyListingRef.current !== pending.owner || !panel.current || panel.current.closest('[hidden],[inert]') ||
+          !windowVisible() || (selected && (follow.current.listing !== request || follow.current.path !== selected))) return;
+      const updated = addDirectoryPage(pages, query, receipt, path =>
+        validTabPath(path) && visibleWorkspacePath(workspacePath, path));
+      if (!receipt || !updated) {
+        if (selected) stopFollowing();
+        setFailed(pending);
+        return;
+      }
+      setPages(updated);
+      if (purpose === 'open') setExpanded(previous => new Set(previous).add(folder));
+      const first = receipt.entries[0];
+      if (anchor && anchor === document.activeElement && canRestoreTree(panel.current)) {
+        if (!first) filterRef.current?.focus({ preventScroll: true });
+        else pageFocus.current = { path: (folder ? folder + '/' : '') + first.name, anchor };
+      }
+    });
+  }, [pending, listingTicket, loadDirectory, workspacePath, request, pages, revealSource, stopFollowing]);
+
+  useLayoutEffect(() => {
+    const target = pageFocus.current;
+    pageFocus.current = null;
+    if (!target || !currentTree || !canRestoreTree(panel.current) ||
+        (document.activeElement !== target.anchor && document.activeElement !== document.body)) return;
+    const view = viewport.current;
+    const row = rowRefs.current.get(target.path);
+    if (view && row && view.contains(row)) {
+      row.focus({ preventScroll: true });
+      revealRow(view, row, null);
+    }
+  }, [rows, currentTree]);
 
   useLayoutEffect(() => {
     if (follow.current.path !== source) {
@@ -508,8 +624,22 @@ function WorkspaceFiles({
     if (source !== activePath || loading || answer?.request !== request) return;
     const view = viewport.current;
     const target: TreePosition = { path: source, expanded: [], offset: null, jump: { kind: 'file', tick: watchTick } };
-    if (!view || view.closest('[hidden],[inert]') || view.contains(document.activeElement) ||
-        !listedTreeTarget(target, workspacePath, { files, limit })) {
+    if (!view || view.closest('[hidden],[inert]') || view.contains(document.activeElement)) {
+      stopFollowing();
+      return;
+    }
+    // A single exact parent lookup can verify an omitted active source,
+    // even when it belongs to a later page. Never recursively load siblings.
+    const split = source.lastIndexOf('/');
+    const folder = split < 0 ? '' : source.slice(0, split);
+    const focus = source.slice(split + 1);
+    const page = pages.get(folder);
+    const confirmed = page?.selected === focus || page?.entries.some(child => !child.directory && child.name === focus);
+    const paged = pages.has('') || ancestorDirectories(source).some(parent => pages.has(parent));
+    if (!confirmed && (paged || !listedTreeTarget(target, workspacePath, { files, limit }))) {
+      if (pending?.purpose === 'reveal') return;
+      if (!problem && validTabPath(source) && visibleWorkspacePath(workspacePath, source) &&
+          requestDirectory({ folder, after: null, focus }, 'reveal')) return;
       stopFollowing();
       return;
     }
@@ -526,7 +656,7 @@ function WorkspaceFiles({
     const rect = row.getBoundingClientRect();
     if (rect.top < box.top || rect.bottom > box.bottom) revealRow(view, row, null);
   }, [source, activePath, request, answer, open, filter, returnPosition, loading, error, watchTick,
-    workspacePath, files, limit, expanded, selectTreePath, stopFollowing]);
+    workspacePath, files, limit, expanded, selectTreePath, stopFollowing, pages, pending, problem, requestDirectory]);
 
   // Active row follows: current row → open viewer file → first row, so the
   // roving tabindex always has a reachable row. T72: the dock tab strip keeps
@@ -543,9 +673,14 @@ function WorkspaceFiles({
   }, [open, loading, error, rows, activeTreePath, activePath, selectTreePath, returnPosition]);
 
   const toggleDir = useCallback((path: string) => {
-    setExpanded((previous) => toggleExpanded(previous, path));
+    if (!currentTree) return;
     selectTreePath(path);
-  }, [selectTreePath]);
+    if (!shown.has(path) && listingTicket) {
+      requestDirectory({ folder: path, after: null, focus: null }, 'open');
+      return;
+    }
+    setExpanded(previous => toggleExpanded(previous, path));
+  }, [currentTree, listingTicket, shown, requestDirectory, selectTreePath]);
 
   const activateRow = useCallback((row: FileTreeRow) => {
     selectTreePath(row.path);
@@ -563,11 +698,13 @@ function WorkspaceFiles({
   function guardTreeAction(event: ReactMouseEvent<HTMLDivElement> | ReactKeyboardEvent<HTMLDivElement>) {
     const keyboard = 'key' in event;
     const menu = keyboard && fileActionsKey(event);
-    if (keyboard && !menu && (event.ctrlKey || event.metaKey ||
-        (event.key !== 'Enter' && (event.key !== ' ' || event.altKey)))) return;
     const view = event.currentTarget;
     const row = (event.target as Element).closest<HTMLElement>('[data-tree-path]');
     const path = row?.dataset.treePath;
+    const expand = keyboard && event.key === 'ArrowRight' && listingTicket && !event.ctrlKey && !event.metaKey && !event.altKey &&
+      row?.dataset.treeKind === 'directory' && path && !shown.has(path);
+    if (keyboard && !menu && !expand && (event.ctrlKey || event.metaKey ||
+        (event.key !== 'Enter' && (event.key !== ' ' || event.altKey)))) return;
     if (keyboard && event.altKey && (!path || !previewable?.has(path))) return;
     const deliberate = !keyboard || (!event.repeat && !event.nativeEvent.isComposing &&
       event.nativeEvent.keyCode !== 229 && !event.getModifierState('AltGraph') &&
@@ -625,7 +762,7 @@ function WorkspaceFiles({
     event.preventDefault();
     event.stopPropagation();
     if (result.togglePath !== undefined) {
-      setExpanded((previous) => toggleExpanded(previous, result.togglePath!));
+      toggleDir(result.togglePath);
     }
     if (result.openPath !== undefined) {
       onOpenFile(result.openPath);
@@ -673,9 +810,9 @@ function WorkspaceFiles({
     const focus = filtered ? filterRef.current : anchor;
     const listed = filtered
       ? row.dir !== undefined && matchesFileLabel({ name: row.name, path: row.path, dir: row.dir })
-      : !loading && !error && answer?.request === request && files.some(file =>
-        matchesFileLabel(file) && (isFile ? file.path === row.path : file.path.startsWith(row.path + '/')) &&
-        filePaths(workspacePath, file.path));
+      : !loading && !error && answer?.request === request && (pagePaths.get(row.path) === row.kind ||
+        files.some(file => matchesFileLabel(file) && (isFile ? file.path === row.path : file.path.startsWith(row.path + '/')) &&
+          filePaths(workspacePath, file.path)));
     const current = () => open && copyListingRef.current === copyListing && anchor.isConnected &&
       !anchor.closest('[hidden], [inert], [aria-disabled="true"]') && (canCopyPath?.() ?? true) &&
       (filtered ? query === filterRef.current?.value && anchor.dataset.filterPath === row.path
@@ -751,7 +888,7 @@ function WorkspaceFiles({
       ],
     });
   }, [selectTreePath, editors, revealLabel, onOpenInEditor, onOpenFile, onReveal, terminalOptions, mentions, git, review,
-    request, answer, files, copyListing, loading, error, open, workspacePath, canCopyPath, preview, previewHere]);
+    request, answer, files, pagePaths, copyListing, loading, error, open, workspacePath, canCopyPath, preview, previewHere]);
 
   function openProjectTerminalMenu(anchor: HTMLButtonElement) {
     const bounds = anchor.getBoundingClientRect();
@@ -771,6 +908,25 @@ function WorkspaceFiles({
   }
 
   const refresh = () => setRefreshTick((tick) => tick + 1);
+
+  const folderAction = !listingTicket ? null : pending ? 'cancel'
+    : problem && problem.purpose !== 'reveal' ? 'retry'
+    : more?.next ? 'more' : !pages.has('') ? 'root' : null;
+
+  function browse(event: ReactMouseEvent<HTMLButtonElement>, purpose: 'root' | 'more' | 'retry' | 'cancel') {
+    const anchor = directoryButton.current ?? event.currentTarget;
+    if (event.defaultPrevented || !listed || !listingTicket || anchor.closest('[inert],[hidden]') ||
+        !panel.current?.contains(anchor) || !windowVisible()) return;
+    anchor.focus({ preventScroll: true });
+    if (purpose === 'cancel') {
+      stopFollowing();
+      setJob(null);
+    } else if (purpose === 'retry') {
+      if (problem && problem.purpose !== 'reveal') requestDirectory(problem.query, problem.purpose, anchor);
+    } else if (purpose === 'more') {
+      if (more?.next) requestDirectory({ folder: more.folder, after: more.next, focus: null }, 'more', anchor);
+    } else requestDirectory({ folder: '', after: null, focus: null }, 'root', anchor);
+  }
 
   return (
     <section
@@ -815,7 +971,9 @@ function WorkspaceFiles({
         if (event.key !== 'Escape') return;
         event.preventDefault();
         event.stopPropagation();
-        if (filter) {
+        if (pending) {
+          setJob(null);
+        } else if (filter) {
           setFilter('');
           filterRef.current?.focus();
         } else if (!event.repeat) closeRef.current();
@@ -828,7 +986,7 @@ function WorkspaceFiles({
           <span className="files-toolbar-name">{workspaceBasename(workspacePath)}</span>
           {tree.length > 0 && (
             <span className="files-toolbar-count muted tabular" data-files-count>
-              {pluralize(files.length, 'file')}
+              {pages.size ? pluralize(rows.length, 'item') : pluralize(files.length, 'file')}
             </span>
           )}
         </span>
@@ -917,7 +1075,7 @@ function WorkspaceFiles({
               <Loader2 size={16} className="spin" aria-hidden="true" />
               <p className="files-state-title">Loading files…</p>
             </div>
-          ) : tree.length === 0 ? (
+          ) : tree.length === 0 && !truncated ? (
             <div className="files-state files-empty" role="status">
               <Folder size={18} strokeWidth={1.6} aria-hidden="true" />
               <p className="files-state-title">{FILES_EMPTY_LABEL}</p>
@@ -925,8 +1083,25 @@ function WorkspaceFiles({
           ) : (
             <>
               {truncated && (
-                <div className="files-notice" role="status" data-files-truncated="true">
-                  {truncatedTreeNotice(limit)}
+                <div className="files-notice" data-files-truncated="true">
+                  <span role="status">
+                    {pending ? 'Loading folder…' : problem ? 'Folder unavailable. Refresh Files or try again.'
+                      : !listed ? 'Updating Files…' : !listingTicket ? 'Refresh Files to browse folders.'
+                      : !pages.size ? truncatedTreeNotice(files.length)
+                      : !tree.length ? 'No visible entries.' : more?.next ? 'More items available.'
+                      : 'Open a folder to see its contents.'}
+                  </span>{' '}
+                  {folderAction && <button type="button" ref={directoryButton} className="button button-quiet"
+                    data-directory-root={folderAction === 'root' ? '' : undefined}
+                    data-directory-more={folderAction === 'more' ? more?.folder : undefined}
+                    data-directory-retry={folderAction === 'retry' ? '' : undefined}
+                    aria-label={folderAction === 'more' ? 'Load more in ' + (more?.folder || 'project root') : undefined}
+                    onClick={event => browse(event, folderAction)}>
+                    {folderAction === 'cancel' ? 'Cancel' : folderAction === 'retry' ? 'Retry'
+                      : folderAction === 'more' ? 'Load more' : 'Browse folders'}
+                  </button>}
+                  {folderAction === 'more' && !pages.has('') && <> <button type="button" className="button button-quiet"
+                    data-directory-root="" onClick={event => browse(event, 'root')}>Browse folders</button></>}
                 </div>
               )}
               <span className="sr-only" aria-live="polite" aria-atomic="true">

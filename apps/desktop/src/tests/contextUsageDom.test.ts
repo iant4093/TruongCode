@@ -612,3 +612,58 @@ it('separates reasoning, shell, skills, web and resource tokens without changing
   }
   expect(JSON.stringify(localStorage)).not.toContain('shell_results');
 });
+
+it('opens visible step text only by choice and returns to the selected chart without a send', async () => {
+  await mount();
+  await inspect();
+  expect(dialog()?.querySelector('[data-step-excerpt]')).toBeNull();
+  const messages = bridge.invoke.mock.calls.length;
+  await click(named('Inspect step'));
+  const excerpt = () => dialog()!.querySelector<HTMLElement>('[data-step-excerpt]')!;
+  const item = (label: string) => dialog()!.querySelector<HTMLButtonElement>('[aria-label="' + label + '"]')!;
+  expect(document.activeElement).toBe(named('Back to chart'));
+  expect(excerpt().textContent).toBe('prompt');
+  await click(item('Previous item'));
+  expect(excerpt().textContent).toBe('prompt');
+  await click(item('Next item'));
+  expect(excerpt().textContent).toBe('reply');
+  await click(named('Prompt1'));
+  expect(excerpt().textContent).toBe('prompt');
+  await click(named('Reply1'));
+  expect(excerpt().textContent).toBe('reply');
+  expect(item('Next item').getAttribute('aria-disabled')).toBe('true');
+  excerpt().focus();
+  await pressed('Tab');
+  expect(document.activeElement).toBe(named('Jump to message 1'));
+  await pressed('Tab', { shiftKey: true });
+  expect(document.activeElement).toBe(excerpt());
+  await click(named('Back to chart'));
+  expect(document.activeElement).toBe(chart());
+  expect(chart().getAttribute('aria-valuenow')).toBe('1');
+  expect(bridge.invoke.mock.calls.slice(messages)).toEqual([]);
+  await click(named('Inspect step'));
+  await pressed('Escape');
+  expect(dialog()).toBeNull();
+});
+
+it('does not replace the open detail as readings arrive or when the selected one retires', async () => {
+  await mount({ busy: true, running_session_id: SESSION_ID, running_session_ids: [SESSION_ID] });
+  await inspect();
+  await click(named('Inspect step'));
+  const next = (step: number): AgentEvent => ({
+    type: 'step_finished', step, model_id: route.id, session_id: SESSION_ID, message_id: 'elsewhere' + step,
+    usage: { input_tokens: step, output_tokens: 10, cache_read_tokens: 0, cache_write_tokens: 0 },
+    cost_usd: 0,
+  });
+  await pulse(next(2));
+  expect(dialog()?.querySelector('[data-step-excerpt]')?.textContent).toBe('prompt');
+  await act(async () => {
+    for (let step = 3; step < 110; step += 1) bridge.event?.({ payload: next(step) });
+  });
+  expect(dialog()?.querySelector('[role="alert"]')?.textContent).toContain('no longer available');
+  expect(dialog()?.querySelector('[data-step-excerpt]')).toBeNull();
+  expect(named('Jump to message 1')).toBeUndefined();
+  await click(named('Back to chart'));
+  expect(named('Inspect step')).toBeUndefined();
+  expect(document.activeElement).toBe(chart());
+});

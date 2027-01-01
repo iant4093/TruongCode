@@ -707,6 +707,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             workspace_file_stat,
             workspace_watch_status,
             list_workspace_tree,
+            commands::list_workspace_directory,
             open_in_editors,
             open_in_editor,
             commands::open_file_in_project,

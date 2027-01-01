@@ -55,24 +55,44 @@ function page(raw: unknown) {
   return { key, host: url.host, destination: candidate?.ok ? candidate.url : null };
 }
 
-/** One visible turn only. Live and reloaded rows share the ledger projection. */
-export function turnSources(turn: Pick<TurnView, 'status' | 'request' | 'tools'>) {
-  const pages = new Map<string, TurnSource>();
-  if (turn.status !== 'completed' || !turn.request) return { pages: [], limited: false };
+type WebTurn = Pick<TurnView, 'status' | 'request' | 'tools'>;
+
+export interface WebStep {
+  kind: 'Search' | 'Page request';
+  outcome: 'Completed' | 'Failed' | 'Cancelled' | 'Unconfirmed';
+  /** One-based positions in this report. No search strings or raw result data. */
+  references: number[];
+}
+
+/** One settled turn only. Never attach a failed attempt to a successful page,
+ * even if the same URL also appears elsewhere in this turn. */
+export function turnSourceReport(turn: WebTurn) {
+  const pages: TurnSource[] = [];
+  const steps: WebStep[] = [];
+  if (turn.status !== 'completed' || !turn.request?.id || turn.request.report) {
+    return { pages, steps, limited: false };
+  }
+  const positions = new Map<string, number>();
   let limited = turn.tools.length > TOOL_LIMIT;
   for (const tool of turn.tools.slice(0, TOOL_LIMIT)) {
-    if (tool.status !== 'completed' || tool.isError || !tool.messageId || !tool.callId ||
-        (tool.name !== 'webfetch' && tool.name !== 'websearch')) continue;
+    if (!tool.messageId || !tool.callId || (tool.name !== 'webfetch' && tool.name !== 'websearch')) continue;
+    const opened = tool.name === 'webfetch';
+    const outcome = tool.status === 'cancelled' ? 'Cancelled'
+      : tool.status === 'error' || tool.isError ? 'Failed'
+      : tool.status === 'completed' ? 'Completed' : 'Unconfirmed';
+    const references: number[] = [];
+    steps.push({ kind: opened ? 'Page request' : 'Search', outcome, references });
+    if (outcome !== 'Completed') continue;
     const args = tool.arguments;
     if (!args || typeof args !== 'object' || Array.isArray(args)) continue;
-    const opened = tool.name === 'webfetch';
     const fields = args as Record<string, unknown>;
     const urls = opened ? [fields.url] : searchUrls(tool.output, fields.query);
     for (const raw of urls) {
       const target = page(raw);
       if (!target) continue;
-      const current = pages.get(target.key);
-      if (current) {
+      let position = positions.get(target.key);
+      if (position !== undefined) {
+        const current = pages[position - 1];
         if (opened && !current.opened) {
           // Prefer the address actually fetched when site aliases coincide.
           current.host = target.host;
@@ -80,14 +100,22 @@ export function turnSources(turn: Pick<TurnView, 'status' | 'request' | 'tools'>
         }
         current.opened ||= opened;
         current.found ||= !opened;
-      } else if (pages.size < SOURCE_LIMIT) {
-        pages.set(target.key, {
+      } else if (pages.length < SOURCE_LIMIT) {
+        position = pages.push({
           host: target.host, destination: target.destination, found: !opened, opened,
         });
+        positions.set(target.key, position);
       } else {
         limited = true;
+        continue;
       }
+      if (!references.includes(position)) references.push(position);
     }
   }
-  return { pages: Array.from(pages.values()), limited };
+  return { pages, steps, limited };
+}
+
+export function turnSources(turn: WebTurn) {
+  const { pages, limited } = turnSourceReport(turn);
+  return { pages, limited };
 }
