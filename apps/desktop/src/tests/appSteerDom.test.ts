@@ -1778,6 +1778,58 @@ const editRow = async (text: string, index = 0) => {
   return textarea;
 };
 
+async function tryQueueMove(id: string) {
+  await act(async () => {
+    get('.session-row[data-session-id="' + id + '"]')
+      .dispatchEvent(new MouseEvent('contextmenu', { button: 2, bubbles: true }));
+  });
+  const move = document.querySelector<HTMLButtonElement>('[data-session-action="move"]')!;
+  await act(async () => { move.focus(); move.click(); });
+  await act(async () => { await new Promise(requestAnimationFrame); });
+}
+
+it.each(['save', 'cancel', 'parked', 'unrelated'])(
+  'protects a queued prompt edit before Move and permits %s', async mode => {
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    const chats = [session(), session({ id: SESSION_ID_2, title: 'Other' })];
+    await mount(busy({ sessions: chats }));
+    await take('First prompt');
+    await take('Second prompt');
+    const text = 'Private unfinished revision';
+    const editing = await editRow(text, 1);
+    editing.setSelectionRange(2, 9, 'backward');
+    displayed = { ...idle(), sessions: chats };
+    await emit({ type: 'turn_finished', session_id: SESSION_ID, reason: 'completed', steps: 1 });
+    const select = async (row: typeof chats[number]) => {
+      displayed = { ...displayed, session: row };
+      await act(async () => get('.session-row[data-session-id="' + row.id + '"]').click());
+    };
+    const targets = () => bridge.invoke.mock.calls.filter(([command]) => command === 'move_session_targets');
+    if (mode === 'parked') await select(chats[1]);
+    const id = mode === 'unrelated' ? SESSION_ID_2 : SESSION_ID;
+    if (mode !== 'unrelated') {
+      await tryQueueMove(id);
+      expect(targets()).toEqual([]);
+      expect(host.textContent).toContain('queued prompt edit before moving');
+      expect(host.querySelector('.toast-stack')?.textContent).not.toContain(text);
+      if (mode === 'parked') {
+        expect(queueText()).toBeNull();
+        await select(chats[0]);
+      } else expect(document.activeElement).toBe(queueText());
+      expect(queueText().value).toBe(text);
+      expect([queueText().selectionStart, queueText().selectionEnd, queueText().selectionDirection])
+        .toEqual([2, 9, 'backward']);
+      expect(queued().map(item => item.text)).toEqual(['First prompt', 'Second prompt']);
+      await act(async () => get(mode === 'save' ? '.followup-queue-edit-save' : '.followup-queue-edit-cancel').click());
+      expect(queueText()).toBeNull();
+    }
+    await tryQueueMove(id);
+    expect(targets()).toEqual([['move_session_targets', { sessionId: id }]]);
+    expect(queued().map(item => item.text)).toEqual(['First prompt', mode === 'save' ? text : 'Second prompt']);
+    expect(sends()).toEqual([]);
+  },
+);
+
 it.each(['keyboard', 'button'])('saves exactly one edit for separate steering review by %s', async method => {
   await mount();
   await take('Before');

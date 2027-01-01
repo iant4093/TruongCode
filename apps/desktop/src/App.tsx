@@ -13262,7 +13262,37 @@ export function App() {
   }
 
   // --- T89: move session to another project workspace / worktree -----------
+  // A queue edit can outlive its tab. A move would invalidate its owner
+  // and silently drop the editor, even though the saved row still exists.
+  function queuedEditBlocksMove(s: AppState, sessionId: string) {
+    const edit = queueEdits.editing(allSessionPrompts(queuesRef.current, sessionId));
+    if (edit?.owner.kind !== 'chat' || edit.owner.sessionId !== sessionId) return false;
+    const source = closedOwner(s, sessionId);
+    if (source && (source.workspace !== edit.owner.workspace || source.createdAt !== edit.owner.createdAt)) return false;
+    const shown = sameQueueTarget(edit.owner, displayedQueueTarget(s.board));
+    pushToast('warning', shown ? 'Save or cancel the queued prompt edit before moving this chat.'
+      : 'Open this chat and save or cancel its queued prompt edit before moving.');
+    if (shown) {
+      const origin = document.activeElement;
+      const scope = workspacePanelOwner(s);
+      requestAnimationFrame(() => {
+        const now = ref.current;
+        if (!windowVisible() || !document.hasFocus() || workspacePanelOwner(now) !== scope ||
+            (document.activeElement !== origin && document.activeElement !== document.body) ||
+            !primaryComposerAvailable(now) || !queueEdits.matches(edit,
+              allSessionPrompts(queuesRef.current, sessionId), displayedQueueTarget(now.board))) return;
+        const field = document.querySelector<HTMLTextAreaElement>('.followup-queue-edit-input');
+        if (!field || field.readOnly || field.dataset.composing || field.value !== edit.draft.text ||
+            field.closest('[data-queue-item]')?.getAttribute('data-queue-item') !== edit.item.id ||
+            field.closest('[hidden],[inert],[aria-hidden="true"]')) return;
+        field.focus({ preventScroll: true });
+        field.scrollIntoView({ block: 'nearest' });
+      });
+    }
+    return true;
+  }
   function blockedByUnsentMove(s: AppState, sessionId: string) {
+    if (queuedEditBlocksMove(s, sessionId)) return true;
     if (!s.rejected.length) return false;
     const reason = moveRecoveryBlock(sessionId, closedOwner(s, sessionId),
       s.board.activeSessionId, s.board.workspacePath, s.rejected);
