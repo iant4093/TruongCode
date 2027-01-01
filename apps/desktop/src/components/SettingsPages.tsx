@@ -10,6 +10,7 @@ import { ProjectIcon } from './ProjectIcon';
 import { ProviderProfiles } from './ProviderProfiles';
 import { providerRowTab, PublicProviderModels } from './ProviderModels';
 import { publicCatalogOrigin, type ProviderModelControl } from '../lib/providerModels';
+import { FormatterStatusPanel } from './FormatterStatus';
 import { memo, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { PROVIDER_SEARCH_LIMIT, providerBlurb, type ProviderAction } from '../lib/onboarding';
 import { environmentOnly, missingEnvironment } from '../lib/setupValidation';
@@ -1107,6 +1108,14 @@ export function PreferencesPanel({
             onChange={(enabled) => onSetFormatOnEdit?.(enabled)}
           />
         </Row>
+        {formatOnEdit && formatterCount !== undefined && formatterCount > 0 &&
+          board.workspacePath && !formatPending && !locked && (
+            <FormatterStatusPanel
+              key={JSON.stringify([board.workspacePath, formatterCount])}
+              workspace={board.workspacePath}
+              count={formatterCount}
+            />
+          )}
         {languageServers && <LanguageServers key={languageServers.workspace} controls={languageServers} locked={locked} />}
         <Row
           className="settings-classification"

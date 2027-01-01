@@ -1806,12 +1806,10 @@ async fn run_command(
     } else if let Some(session) = existing.as_ref() {
         // A removed model falls back within this snapshot. Never build a
         // second runtime or reload agent definitions for that fallback.
-        match loaded.resolve_model(&session.model_id) {
-            Ok(_) => options = options.with_model(session.model_id.clone()),
-            Err(ConfigError::UnknownModel { .. } | ConfigError::UnknownProvider { .. }) => {
-                missing_model = true;
-            }
-            Err(error) => return Err(error.into()),
+        if let Some(id) = saved_launch_model(&loaded, &session.model_id)? {
+            options = options.with_model(id);
+        } else {
+            missing_model = true;
         }
     }
     // Check the selected route, including a configured default, before
@@ -2045,6 +2043,20 @@ fn resolve_requested_agent(runtime: &Runtime, requested: &str) -> Result<Option<
         requested,
         &runtime.loaded.paths,
     )
+}
+
+/// Old chats can outlive retired model IDs. If the catalog still declares
+/// a model, its provider is part of the selection. An incomplete entry is
+/// not permission to route this chat through the workspace default.
+fn saved_launch_model(loaded: &LoadedConfig, id: &str) -> Result<Option<String>, CliError> {
+    match loaded.resolve_model(id) {
+        Ok(route) => Ok(Some(route.model.id.clone())),
+        Err(ConfigError::UnknownModel { .. }) => Ok(None),
+        Err(ConfigError::UnknownProvider { .. }) => Err(CliError::Message(
+            "The saved model's provider is missing. Restore it or choose another model with --model.".into(),
+        )),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Apply a trusted preference only to a fresh direct launch. A saved

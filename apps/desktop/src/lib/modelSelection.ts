@@ -1,4 +1,4 @@
-import type { AgentMode, EffortTarget, NewThreadSelection, SessionDto, WorkspaceSnapshot } from '../contract';
+import type { AgentMode, EffortTarget, ModelFallbackInput, NewThreadSelection, SessionDetail, SessionDto, WorkspaceSnapshot } from '../contract';
 import { agentAvailable } from './agents';
 import { offersEffort, selectableVariants, type ModelEffort, type ModelPreset } from './modelPresets';
 import { sessionDescendants } from './sessionTree';
@@ -52,7 +52,9 @@ export type SelectionRequest =
 
 export interface ModelSelection {
   request: SelectionRequest;
+  fallback?: ModelFallbackInput;
   target: EffortTarget;
+  sessionCreatedAt: number | null;
   mode: AgentMode;
   baseModel: string;
   restoring: boolean;
@@ -67,6 +69,7 @@ export function baseModel(board: WorkbenchState): string {
 export function sameSelectionOwner(before: WorkbenchState, after: WorkbenchState): boolean {
   return before.workspacePath === after.workspacePath && before.activeSessionId === after.activeSessionId &&
     before.activeSession?.id === after.activeSession?.id &&
+    before.activeSession?.created_at === after.activeSession?.created_at &&
     before.activeSession?.parent_id === after.activeSession?.parent_id &&
     before.agent === after.agent && before.modelId === after.modelId && before.mode === after.mode &&
     before.reasoningEffort === after.reasoningEffort && baseModel(before) === baseModel(after);
@@ -88,16 +91,88 @@ export function draftSelection(board: WorkbenchState, choice: DraftChoice | unde
   const pending: ModelSelection = {
     request: { kind: 'restore', selection },
     target: { session_id: null, workspace: board.workspacePath, agent: board.agent, model: board.modelId },
-    mode: board.mode, baseModel: baseModel(board), restoring: true,
+    sessionCreatedAt: null, mode: board.mode, baseModel: baseModel(board), restoring: true,
   };
   return ownsSelection(board, pending) ? pending : null;
 }
 
+export function uniqueModel(models: WorkbenchState['models'], id: string) {
+  const matches = models.filter((row) => row.id === id);
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+/** The open session may be outside the sidebar page, but a listed row
+ * cannot contradict it or claim the same id twice. */
+export function consistentSessionRow(snapshot: WorkspaceSnapshot): boolean {
+  const session = snapshot.session;
+  if (!session) return true;
+  const listed = snapshot.sessions.filter((row) => row.id === session.id);
+  return listed.length <= 1 && listed.every((row) => row.created_at === session.created_at &&
+    row.parent_id === session.parent_id && row.model_id === session.model_id);
+}
+
+export interface ModelFallback {
+  workspace: string;
+  session: string;
+  createdAt: number;
+  saved: string;
+  displayed: string;
+  provider: string;
+}
+
+/** Capture only explicit Build replies. Hydration supplies Build on older
+ * hosts and loses the snapshot's pre-override model, so check those here. */
+export function captureModelFallback(
+  workspace: string, source: WorkspaceSnapshot | SessionDetail, models: WorkbenchState['models'],
+): ModelFallback | undefined {
+  const { session, model_id: displayed } = source;
+  if (!session || session.parent_id !== null || !Number.isSafeInteger(session.created_at) ||
+      session.created_at <= 0 || source.agent !== 'build' || session.mode !== source.mode ||
+      source.mode === 'explore' || source.busy !== false || session.model_id === displayed ||
+      !session.model_id?.trim() || session.model_id !== session.model_id.trim() ||
+      !displayed?.trim() || displayed !== displayed.trim() || models.some((row) => row.id === session.model_id)) return;
+  if ('workspace_path' in source && (source.base_model_id !== displayed || !consistentSessionRow(source))) return;
+  const route = uniqueModel(models, displayed);
+  if (!route?.provider?.trim()) return;
+  return {
+    workspace, session: session.id, createdAt: session.created_at,
+    saved: session.model_id, displayed, provider: route.provider,
+  };
+}
+
+export function hasModelFallback(board: WorkbenchState): boolean {
+  const fallback = board.modelFallback;
+  if (!fallback || board.workspacePath !== fallback.workspace || board.activeSessionId !== fallback.session ||
+      board.activeSession?.created_at !== fallback.createdAt || board.activeSession.model_id !== fallback.saved ||
+      board.agent !== 'build' || board.modelId !== fallback.displayed || board.streamingTurnId ||
+      selectionDisabledReason(board)) return false;
+  return !board.models.some((row) => row.id === fallback.saved) &&
+    uniqueModel(board.models, fallback.displayed)?.provider === fallback.provider;
+}
+
+/** Only a deliberate pick of the displayed Build route can save it in
+ * place of an unavailable model. Never infer this from a legacy reply. */
+export function fallbackSelection(
+  board: WorkbenchState, request: SelectionRequest,
+): ModelFallbackInput | undefined {
+  const shown = board.modelFallback;
+  if (!shown || request.kind !== 'model' || request.preset || request.model !== shown.displayed ||
+      request.provider !== shown.provider || !hasModelFallback(board)) return;
+  return { created_at: shown.createdAt, saved_model: shown.saved, provider: shown.provider };
+}
+
 export function ownsSelection(board: WorkbenchState, pending: ModelSelection): boolean {
-  const { target, mode, request } = pending;
+  const { target, mode, request, sessionCreatedAt } = pending;
+  if ((board.activeSession?.created_at ?? null) !== sessionCreatedAt ||
+      (target.session_id !== null && !Number.isSafeInteger(sessionCreatedAt))) return false;
   if (board.activeSessionId !== target.session_id || board.workspacePath !== target.workspace ||
       board.modelId !== target.model || board.agent !== target.agent || board.mode !== mode ||
       baseModel(board) !== pending.baseModel || selectionDisabledReason(board)) return false;
+  if (pending.fallback) {
+    const current = fallbackSelection(board, request);
+    if (!current || pending.restoring || pending.fallback.created_at !== current.created_at ||
+        pending.fallback.saved_model !== current.saved_model || pending.fallback.provider !== current.provider) return false;
+  }
   if (request.kind === 'restore') {
     return pending.restoring && target.session_id === null &&
       board.models.some((row) => row.id === request.selection.model_id) &&
@@ -110,12 +185,12 @@ export function ownsSelection(board: WorkbenchState, pending: ModelSelection): b
   }
   const { model, preset } = request;
   // Picking the shown model explicitly resets a custom primary to Build.
-  if (board.agent === 'build' && board.modelId === model &&
+  if (!pending.fallback && board.agent === 'build' && board.modelId === model &&
       (!preset || board.reasoningEffort === preset.effort)) return false;
   if (preset && !preset.slot && (request.provider !== preset.provider ||
       !offersEffort(board.models, model, preset.provider, preset.effort ?? 'default'))) return false;
-  const row = board.models.find((entry) => entry.id === model);
-  return !!row && (request.provider === undefined || row.provider === request.provider) &&
+  const row = uniqueModel(board.models, model);
+  return !!row?.provider && (request.provider === undefined || row.provider === request.provider) &&
     (!preset || (preset.modelId === model && row.provider === preset.provider));
 }
 
@@ -127,7 +202,8 @@ export function applySelection(
   snapshot: WorkspaceSnapshot,
 ): WorkbenchState {
   const { request, target, mode } = pending;
-  if (!ownsSelection(board, pending) || !matchesReply(snapshot, target, mode)) return board;
+  if (!ownsSelection(board, pending) || !matchesReply(snapshot, target, mode) ||
+      (snapshot.session?.created_at ?? null) !== pending.sessionCreatedAt) return board;
   const restored = request.kind === 'restore' ? request.selection : undefined;
   if (restored?.effective_model_id && snapshot.model_id !== restored.effective_model_id) return board;
   const base = request.kind === 'model' ? request.model : restored?.model_id ?? pending.baseModel;
@@ -139,12 +215,15 @@ export function applySelection(
       (snapshot.model_id !== base && snapshot.model_id !== override) ||
       (snapshot.session && snapshot.session.model_id !== base) ||
       (snapshot.base_model_id !== undefined && snapshot.base_model_id !== base)) return board;
-  if (request.kind === 'model' && request.provider !== undefined &&
-      snapshot.models.find((row) => row.id === base)?.provider !== request.provider) return board;
+  if (pending.fallback && (snapshot.agent !== 'build' || snapshot.base_model_id !== base ||
+      !consistentSessionRow(snapshot))) return board;
+  if (request.kind === 'model') {
+    const provider = request.provider ?? request.preset?.provider ?? uniqueModel(board.models, base)?.provider;
+    if (!provider || uniqueModel(snapshot.models, base)?.provider !== provider) return board;
+  }
   if (request.kind === 'model' && request.preset) {
     const { effort, provider } = request.preset;
-    if (snapshot.reasoning_effort !== effort ||
-        !snapshot.models.some((row) => row.id === base && row.provider === provider)) return board;
+    if (snapshot.reasoning_effort !== effort) return board;
     if (!request.preset.slot && (!offersEffort(snapshot.models, base, provider, effort ?? 'default') ||
         !selectableVariants(snapshot.reasoning_variants) ||
         !snapshot.reasoning_variants.some((v) => v.id === (effort ?? 'default')))) return board;
@@ -155,11 +234,13 @@ export function applySelection(
   return {
     ...board,
     modelId: snapshot.model_id,
+    modelFallback: undefined,
     draftModelId: changed ? undefined : base,
     agent,
     activeSession: changed,
     sessions: changed && changed !== original
-      ? board.sessions.map((row) => row.id === changed.id ? { ...row, model_id: base } : row)
+      ? board.sessions.map((row) => row.id === changed.id && row.created_at === changed.created_at &&
+        row.parent_id === changed.parent_id ? { ...row, model_id: base } : row)
       : board.sessions,
     models: snapshot.models,
     // An ID is still needed for a later explicit switch. Only this reply's

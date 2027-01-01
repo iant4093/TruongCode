@@ -6,6 +6,7 @@ import { getContextMenuRequest, hideContextMenu } from '../components/ContextMen
 import { QuickOpen } from '../components/QuickOpen';
 import type { WorkspaceFileMatch } from '../contract';
 import type { FileTabs } from '../lib/fileTabs';
+import { effectiveKeymap, type EffectiveKeymap } from '../lib/keymap';
 import type { QuickOpenScope } from '../lib/quickOpen';
 
 const search = vi.hoisted(() => vi.fn());
@@ -29,10 +30,13 @@ const oldScroll = Element.prototype.scrollIntoView;
 let host: HTMLDivElement;
 let root: Root;
 const tick = (time = 0) => act(async () => { await vi.advanceTimersByTimeAsync(time); });
-const render = (initialScope: QuickOpenScope = 'workspace', watchTick = 0, files = tabs, recentFiles: WorkspaceFileMatch[] = []) =>
+const render = (
+  initialScope: QuickOpenScope = 'workspace', watchTick = 0, files = tabs, recentFiles: WorkspaceFileMatch[] = [],
+  getKeymap?: () => EffectiveKeymap,
+) =>
   act(async () => root.render(createElement(QuickOpen, {
     initialScope, watchTick, tabs: files, onChoose: choose, onReopen: reopen,
-    recentFiles, onInsertPath: insert,
+    recentFiles, getKeymap, onInsertPath: insert,
     matchesReopen: (e) => e.ctrlKey && e.shiftKey && e.key === 'T',
     reopenPath: files.closed[0], onDismiss: dismiss, editors: [], revealLabel: 'Reveal',
     onOpenInEditor: open, onReveal: reveal,
@@ -352,6 +356,49 @@ it('clears a prior project query, menu and action on A → B → A without leaki
   expect(choose).not.toHaveBeenCalled();
 });
 
+it.each(['resize', 'wheel', 'new scope'] as const)(
+  'preserves the Quick Open row only for a list resize: %s', async reason => {
+    let update!: () => void;
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(readonly notify: () => void) {}
+      observe(node: Element) { if (node.matches('[role=listbox]')) update = this.notify; }
+      disconnect() {}
+    });
+    await render('open');
+    const panel = selected().parentElement!;
+    let height = 120;
+    Object.defineProperty(panel, 'clientHeight', { get: () => height });
+    panel.getBoundingClientRect = () => new DOMRect(0, 90, 320, height);
+    const last = panel.lastElementChild as HTMLElement;
+    last.getBoundingClientRect = () => new DOMRect(0, 90 + 180 - panel.scrollTop, 320, 30);
+    panel.scrollTop = 90;
+    await key('ArrowUp');
+    expect(selected()).toBe(last);
+    const previous = update;
+    if (reason === 'new scope') await key('Tab', { ctrlKey: true });
+    if (reason === 'wheel') panel.scrollTop = 0;
+    height = 90;
+    act(() => { previous(); });
+    expect(choose).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(input());
+    if (reason === 'new scope') {
+      expect(scope()).toBe('closed');
+      expect(selected().dataset.path).toBe(tabs.closed[0]);
+      expect(panel.scrollTop).toBe(90);
+    } else {
+      await key('Enter');
+      if (reason === 'wheel') {
+        expect(selected()).toBeNull();
+        expect(choose).not.toHaveBeenCalled();
+        expect(panel.scrollTop).toBe(0);
+      } else {
+        expect(panel.scrollTop).toBe(120);
+        expect(choose).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ path: tabs.paths.at(-1) }), undefined, 'open');
+      }
+    }
+  },
+);
+
 it('blocks a wheel-hidden target before scroll delivery and preserves pointer selection', async () => {
   await render('open');
   const first = selected();
@@ -509,4 +556,105 @@ it('rejects missing, duplicate, oversize and mislabeled full-path answers as fil
   expect(insert).not.toHaveBeenCalled();
   expect(open).not.toHaveBeenCalled();
   expect(reveal).not.toHaveBeenCalled();
+});
+
+it.each([false, true])('dismisses with the live Quick Open shortcut only in the focused picker (Mac %s)', async isMac => {
+  let current = effectiveKeymap({}, isMac);
+  await render('closed', 0, tabs, [], () => current);
+  await type('archive');
+  const mod = { code: 'KeyP', ctrlKey: !isMac, metaKey: isMac };
+  expect(await key('p', { ...mod, repeat: true })).toBe(true);
+  expect(await key('Escape', { repeat: true })).toBe(true);
+  expect(await key('p', { ...mod, isComposing: true })).toBe(false);
+  expect(await key('p', { ...mod, ctrlKey: isMac, metaKey: !isMac })).toBe(false);
+  expect(await key('Dead', mod)).toBe(false);
+  await act(async () => { input().dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+  expect(await key('p', mod)).toBe(false);
+  await act(async () => { input().dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+  await key('ContextMenu');
+  expect(getContextMenuRequest()).not.toBeNull();
+  expect(await key('p', mod)).toBe(false);
+  act(() => { hideContextMenu(); });
+  const foreign = document.createElement('div');
+  foreign.setAttribute('aria-modal', 'true');
+  host.append(foreign);
+  expect(await key('p', mod)).toBe(false);
+  foreign.remove();
+  host.setAttribute('inert', '');
+  expect(await key('p', mod)).toBe(false);
+  host.removeAttribute('inert');
+  const stale = new KeyboardEvent('keydown', { key: 'p', ...mod, cancelable: true, bubbles: true });
+  await act(async () => { selected().dispatchEvent(stale); });
+  expect(stale.defaultPrevented).toBe(false);
+  expect(dismiss).not.toHaveBeenCalled();
+  expect(await key('p', mod)).toBe(true);
+  expect(dismiss).toHaveBeenCalledOnce();
+  current = effectiveKeymap({ quickOpen: [] }, isMac);
+  expect(await key('p', mod)).toBe(false);
+  current = effectiveKeymap({ quickOpen: ['F2', 'F8'] }, isMac);
+  expect(await key('p', mod)).toBe(false);
+  expect(await key('F2', { repeat: true })).toBe(true);
+  expect(dismiss).toHaveBeenCalledOnce();
+  expect(await key('F8')).toBe(true);
+  expect(dismiss).toHaveBeenCalledTimes(2);
+  expect(input().value).toBe('archive');
+  expect(scope()).toBe('closed');
+  expect(choose).not.toHaveBeenCalled();
+  expect(reopen).not.toHaveBeenCalled();
+  expect(search).not.toHaveBeenCalled();
+});
+
+it('limits sequence continuations to the original Quick Open field, query, scope, workspace and bindings', async () => {
+  const map = effectiveKeymap({ quickOpen: ['F2 F3 F4'], commandPalette: ['F2 F8', 'F7 F9'] }, false);
+  let current = map;
+  const mount = (watch = 0, files = tabs) => render('open', watch, files, [], () => current);
+  const hint = () => host.querySelector('.shortcut-sequence-hint');
+  await mount();
+  await type('app');
+  input().setSelectionRange(0, 2, 'backward');
+  expect(await key('F7')).toBe(false);
+  expect(hint()).toBeNull();
+  expect(await key('F2')).toBe(true);
+  expect(await key('F2', { repeat: true })).toBe(true);
+  expect(hint()?.textContent).toContain('F3');
+  expect(hint()?.textContent).not.toContain('F8');
+  expect(await key('F8')).toBe(false);
+  expect(hint()).toBeNull();
+  for (const cancel of [
+    () => key('Escape'),
+    () => key('F3', { isComposing: true }),
+    () => key('Tab', { ctrlKey: true }),
+    () => type('app.ts'),
+    () => mount(1),
+    () => mount(1, { ...tabs, workspace: '/next' }),
+    () => mount(1, { ...tabs, workspace: '/next', root: 'second' }),
+    () => act(async () => { input().blur(); }),
+    () => { current = effectiveKeymap({ quickOpen: [] }, false); },
+  ]) {
+    await act(async () => { input().focus(); });
+    expect(await key('F2')).toBe(true);
+    expect(hint()).not.toBeNull();
+    await cancel();
+    expect(await key('F3')).toBe(false);
+    expect(await key('F4')).toBe(false);
+    expect(hint()).toBeNull();
+    expect(dismiss).not.toHaveBeenCalled();
+  }
+  current = map;
+  await mount();
+  expect(input().value).toBe('');
+  await type('app.ts');
+  input().setSelectionRange(0, 2, 'backward');
+  expect(await key('F2')).toBe(true);
+  expect(hint()?.textContent).toContain('F3');
+  expect(await key('Escape')).toBe(true);
+  expect(hint()).toBeNull();
+  expect(dismiss).not.toHaveBeenCalled();
+  for (const stroke of ['F2', 'F3', 'Backspace', 'F3', 'F4']) expect(await key(stroke), stroke).toBe(true);
+  expect(hint()).toBeNull();
+  expect(dismiss).toHaveBeenCalledOnce();
+  expect([input().value, input().selectionStart, input().selectionEnd, input().selectionDirection])
+    .toEqual(['app.ts', 0, 2, 'backward']);
+  expect(choose).not.toHaveBeenCalled();
+  expect(reopen).not.toHaveBeenCalled();
 });

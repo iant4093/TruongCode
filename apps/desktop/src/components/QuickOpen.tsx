@@ -31,6 +31,9 @@ import { filePathMenu, filePaths, matchesFileLabel } from '../lib/filePathCopy';
 import { exactFileRows, fullFileQuery } from '../lib/fileQueryPath';
 import { fileActionKeys, fileActionsKey } from '../lib/fileTreeGit';
 import { matchFileTabs, nextQuickOpenScope, quickMentionPath, type QuickOpenScope, type TabScope } from '../lib/quickOpen';
+import { effectiveKeymap, producesLayoutText, resolveKeymapAction, type EffectiveKeymap } from '../lib/keymap';
+import { blockedOverlay } from '../lib/shortcutSequence';
+import { useShortcutSequence } from './ShortcutSequence';
 import { SegmentedControl } from './ui';
 import { quickOpenMenuSections, terminalMenuHandlers } from '../lib/openIn';
 import {
@@ -62,6 +65,7 @@ export function QuickOpen({
   recentFiles = [],
   reopenPath,
   onReopen,
+  getKeymap,
   matchesReopen,
   onDismiss,
   onChoose,
@@ -85,6 +89,7 @@ export function QuickOpen({
   recentFiles?: readonly WorkspaceFileMatch[];
   reopenPath?: string;
   onReopen?: () => void;
+  getKeymap?: () => EffectiveKeymap;
   matchesReopen?: (event: KeyboardEvent) => boolean;
   /** Installed editors for the row context menu's Open in editor action. */
   editors: readonly OpenInEditor[];
@@ -159,10 +164,56 @@ export function QuickOpen({
     inputRef.current?.focus({ preventScroll: true });
   }
 
+  // The shell deliberately yields to dialogs. Arm only Quick Open's own
+  // routes here, using the same prefix, cancellation and repeat handling.
+  const keymap = getKeymap?.();
+  const shortcuts = useMemo(() => {
+    const map = keymap ?? effectiveKeymap({}, false);
+    const entries = Object.entries(map.byChord).filter(([, action]) => action === 'quickOpen');
+    return { ...map, byChord: Object.fromEntries(entries) };
+  }, [keymap]);
+
+  function shortcutAnchor(event?: KeyboardEvent) {
+    const focus = document.activeElement;
+    const panel = panelRef.current;
+    if (!(focus instanceof HTMLElement) || !panel?.contains(focus) || !focus.isConnected ||
+        (event?.target instanceof Element && event.target !== focus) ||
+        focus.closest('[inert],[hidden],[aria-hidden="true"],:disabled,[readonly]') ||
+        getContextMenuRequest() || document.hidden || composing.current) return null;
+    // A suspended file viewer under this picker is itself an inert dialog.
+    const blocked = [...document.querySelectorAll(blockedOverlay + ',dialog[open]')].some(node =>
+      node !== panel && !node.closest('[inert],[hidden],[aria-hidden="true"]'));
+    return blocked ? null : focus;
+  }
+
+  function shortcutOwner() {
+    return keymap && keymap === getKeymap?.() && canAct()
+      ? JSON.stringify([tabs?.workspace, tabs?.root, scope, watchTick, query]) : null;
+  }
+
+  const sequence = useShortcutSequence(shortcuts, shortcutOwner, (event, action) => {
+    if (action === 'quickOpen' && !event.repeat) onDismiss();
+  }, shortcutAnchor);
+
+  function dismissShortcut(event: KeyboardEvent): boolean {
+    const live = getKeymap?.();
+    if (!live || event.getModifierState?.('AltGraph') || /^(Dead|Process|Unidentified|Compose|AltGraph)$/.test(event.key) ||
+        producesLayoutText(event, live.isMac)) return false;
+    if (resolveKeymapAction(event, live) === 'quickOpen' && shortcutAnchor(event)) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat && canAct()) onDismiss();
+      return true;
+    }
+    if (live !== keymap || !sequence.begin(event, shortcuts)) return false;
+    event.stopPropagation();
+    return true;
+  }
+
   // The capture handler and menu callbacks must use the last committed
   // rows. A stale render cannot transfer Enter to an unrelated file.
   const view = { action, navigation, choose, canAct, results, ready, onDismiss, mention, onInsertPath,
-    scope: tabs ? scope : null, reopenPath, onReopen, matchesReopen };
+    scope: tabs ? scope : null, reopenPath, onReopen, matchesReopen, dismissShortcut };
   const latest = useRef(view);
   useLayoutEffect(() => { latest.current = view; });
 
@@ -187,6 +238,7 @@ export function QuickOpen({
       if (getContextMenuRequest() !== null) return;
       const live = latest.current;
       if (document.activeElement !== document.body && !panelRef.current?.contains(document.activeElement)) return;
+      if (live.dismissShortcut(event)) return;
       if (live.reopenPath && live.matchesReopen?.(event)) {
         event.stopPropagation();
         event.preventDefault();
@@ -196,7 +248,7 @@ export function QuickOpen({
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
-        live.onDismiss();
+        if (!event.repeat) live.onDismiss();
         return;
       }
       if (event.key === 'Tab') {
@@ -239,9 +291,11 @@ export function QuickOpen({
         if (!event.repeat && live.navigation.target()) live.choose(live.results[live.navigation.index]);
       }
     };
+    // Reattach after the sequence capture listener when bindings change.
+    // A prefix must not reach its own continuation handler.
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, []);
+  }, [shortcuts]);
 
   // Debounced workspace search: 120ms after typing; empty query fetches the
   // bounded index immediately. Stale responses are ignored. T105: a debounced
@@ -513,6 +567,7 @@ export function QuickOpen({
           <span className="palette-footer-brand">TruongCode</span>
         </div>
       </div>
+      {sequence.hint}
     </div>
   );
 }

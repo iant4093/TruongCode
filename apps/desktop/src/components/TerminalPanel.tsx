@@ -90,7 +90,8 @@ import {
 import { Terminal, type IViewportRange } from '@xterm/xterm';
 import { terminalDirectories, type TerminalDirectories } from '../lib/terminalDirectories';
 import {
-  terminalFileProvider, terminalLinkGestures, terminalMouseTracking, terminalEncodedWebCells, terminalWebCells, type TerminalLocation,
+  terminalFileProvider, terminalLinkGestures, terminalLinkRows, terminalMouseTracking,
+  terminalEncodedWebCells, terminalWebCells, type TerminalLocation,
 } from '../lib/terminalLinks';
 import { publicTerminalAddress, terminalBrowserDestination, type TerminalWebLink } from '../lib/browserTerminalLink';
 import { FitAddon } from '@xterm/addon-fit';
@@ -394,6 +395,7 @@ interface TerminalRuntime {
   match?: MatchAnchor | null;
   fileLinks?: { dispose(): void };
   linkGestures: ReturnType<typeof terminalLinkGestures>;
+  linkRows: ReturnType<typeof terminalLinkRows>;
   prompts?: TerminalPrompts;
   bell?: ReturnType<typeof terminalBell>;
   directories?: TerminalDirectories;
@@ -419,6 +421,7 @@ function reportsMouse(tab: TerminalTab, runtime: TerminalRuntime | undefined) {
 }
 
 function stopTerminalOutput(runtime: TerminalRuntime) {
+  runtime.linkRows.reset();
   runtime.prompts?.stop();
   runtime.directories?.stop();
   runtime.bell?.dispose();
@@ -1330,7 +1333,7 @@ function TerminalPanelImpl({
         const { launch, outputRevision } = runtime;
         const cells = id && (encoded
           ? terminalBrowserDestination(uri) && terminalEncodedWebCells(term, uri, range)
-          : publicTerminalAddress(uri) && terminalWebCells(term, uri, range));
+          : publicTerminalAddress(uri) && terminalWebCells(term, uri, range, runtime.linkRows));
         hovered = id && cells ? {
           id, uri, range: encoded ? range : undefined,
           current: () => running() === id && launch === runtime.launch && owner === ownerRef.current &&
@@ -1377,6 +1380,7 @@ function TerminalPanelImpl({
       });
       const fit = new FitAddon();
       term.loadAddon(fit);
+      const linkRows = terminalLinkRows(term);
       term.loadAddon(new WebLinksAddon((event, uri) => activateWeb(event, uri), {
         hover: (_event, uri, range) => hoverWeb(uri, range, false),
         leave: () => { hovered = null; },
@@ -1397,6 +1401,7 @@ function TerminalPanelImpl({
         selectionRevision: 0,
         outputRevision: 0,
         nativePasteFallback: false,
+        linkRows,
         linkGestures: terminalLinkGestures(term, container, isMacPlatform(), () => {
           const id = running();
           const owner = ownerRef.current;
@@ -1404,6 +1409,7 @@ function TerminalPanelImpl({
           pressed = hovered;
           if (!id || activeKeyRef.current !== key || menuValueRef.current ||
               pendingPaste.current || pasteBlockedRef.current) return null;
+          linkRows.hold();
           return () => running() === id && runtime.launch === launch && owner === ownerRef.current &&
             activeKeyRef.current === key && !menuValueRef.current && !pendingPaste.current && !pasteBlockedRef.current;
         }),
@@ -1429,7 +1435,7 @@ function TerminalPanelImpl({
             const link: TerminalFileLink = { id, workspace: owner.workspace };
             if (directory?.directoryHint) link.directoryHint = directory.directoryHint;
             openFileRef.current?.(location, link, current);
-          }, runtime.directories, runtime.linkGestures,
+          }, runtime.directories, runtime.linkGestures, runtime.linkRows,
         ));
       }
 
@@ -1797,6 +1803,7 @@ function TerminalPanelImpl({
   const disposeRuntime = useCallback((runtime: TerminalRuntime) => {
     try {
       runtime.linkGestures.dispose();
+      runtime.linkRows.dispose();
       runtime.textInput?.dispose();
       runtime.bell?.dispose();
       runtime.prompts?.dispose();
@@ -2230,6 +2237,7 @@ function TerminalPanelImpl({
             focusRuntime(current.key);
             return;
           }
+          runtime.linkRows.clear();
           runtime.term.clear();
           runtime.prompts?.start();
           runtime.directories?.clear();

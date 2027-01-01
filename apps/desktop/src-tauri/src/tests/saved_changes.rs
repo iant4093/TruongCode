@@ -49,6 +49,21 @@ async fn reopened_native_changes_stay_with_their_own_result_and_never_enter_expo
     assert!(found[0].contains("-before first\n+changed one"));
     assert!(found[1].contains("-before second\n+changed two"));
     assert!(!format!("{:?}", detail.messages).contains("before first"));
+    let paired = crate::remote::RemoteBackend::snapshot(runtime.as_ref())
+        .await
+        .unwrap();
+    let phone = paired["messages"].as_array().unwrap();
+    assert_eq!(phone.len(), messages.len());
+    for (local, row) in messages.iter().zip(phone) {
+        assert_eq!(row["id"], local["id"]);
+        assert_eq!(row["parts"], local["parts"]);
+    }
+    assert!(!paired.to_string().contains("before first"));
+    assert!(!paired.to_string().contains("before second"));
+    assert!(phone.iter().all(|row| row.get("tool_changes").is_none()));
+    // Projecting the phone view must not remove anything from the desktop.
+    let local = runtime.bootstrap().await.unwrap();
+    assert_eq!(serde_json::to_value(&local.messages).unwrap(), rows);
     let exported = runtime
         .export_session_json(Some(&id.to_string()))
         .await

@@ -1,8 +1,8 @@
-import { useLayoutEffect, useRef, type MouseEvent as ReactMouseEvent, type RefObject } from 'react';
+import { useLayoutEffect, useRef, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type RefObject } from 'react';
 import { getContextMenuRequest } from '../components/ContextMenu';
-import type { FileTabs } from './fileTabs';
+import { fileTabDropIndex, type FileTabAction, type FileTabs } from './fileTabs';
 
-export function watchFileTabPress(cancel: () => void) {
+function watchFileTabPress(cancel: () => void) {
   const listeners = new AbortController();
   const options = { capture: true, signal: listeners.signal };
   const timeout = window.setTimeout(cancel, 30_000);
@@ -33,11 +33,76 @@ function plainMiddle(event: MouseEvent | ReactMouseEvent) {
     !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey;
 }
 
-function middleAvailable(cell: Element) {
+function fileTabAvailable(cell: Element) {
   return cell.isConnected && !cell.closest('[hidden],[inert],[aria-hidden="true"]') &&
     !document.hidden && !getContextMenuRequest() &&
     !Array.from(document.querySelectorAll('[aria-modal="true"],dialog[open],[role="menu"]'))
       .some(overlay => !overlay.contains(cell));
+}
+
+/**
+ * A narrower strip may displace the viewer's selected file or the dock's
+ * keyboard cursor. Follow that label only while it is still in view. Move
+ * this strip alone so neither the source selection nor the chat moves.
+ */
+export function useFileTabReveal(
+  strip: RefObject<HTMLDivElement | null>, { root, workspace }: FileTabs,
+  index: number, path: string | undefined, suspended = false,
+) {
+  const paused = useRef(false);
+  const fit = useRef<((focus?: HTMLElement) => void) | null>(null);
+
+  useLayoutEffect(() => {
+    paused.current = suspended;
+    if (!suspended) fit.current?.();
+  }, [suspended]);
+
+  useLayoutEffect(() => {
+    const list = strip.current;
+    const cell = list?.children[index];
+    if (!list || !path || !(cell instanceof HTMLElement)) return;
+    let following = true;
+    let offset = list.scrollLeft;
+
+    const adjust = (focus?: HTMLElement) => {
+      if (fit.current !== adjust || paused.current || list.children[index] !== cell ||
+          (focus && focus.parentElement !== cell) || !list.clientWidth || !list.isConnected ||
+          list.closest('[hidden],[inert],[aria-hidden="true"]')) return;
+      const view = list.getBoundingClientRect();
+      let tab = cell.getBoundingClientRect();
+      if (!tab.width || tab.width > view.width) return;
+
+      // A wheel can beat its scroll event. Compare the offset synchronously
+      // and never undo a manual scroll, even on the first resize notification.
+      if (focus || (following && list.scrollLeft === offset)) {
+        const overflow = Math.min(0, tab.left - view.left) + Math.max(0, tab.right - view.right);
+        if (overflow) {
+          if (list.querySelector('[data-moving]') || !fileTabAvailable(cell)) return;
+          const scale = list.currentCSSZoom || view.width / list.clientWidth;
+          // Leave room for rounding at fractional zoom. A clipped label's
+          // next Enter must still reveal it before it may open a file.
+          list.scrollLeft += Math.sign(overflow) * Math.ceil((Math.abs(overflow) + 1) / scale);
+          tab = cell.getBoundingClientRect();
+        }
+      }
+      following = tab.left >= view.left - 1 && tab.right <= view.right + 1;
+      offset = list.scrollLeft;
+    };
+    fit.current = adjust;
+    adjust();
+    const refresh = () => adjust();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(refresh);
+    observer?.observe(list);
+    observer?.observe(cell);
+    list.addEventListener('scroll', refresh, { passive: true });
+    return () => {
+      fit.current = null;
+      observer?.disconnect();
+      list.removeEventListener('scroll', refresh);
+    };
+  }, [strip, root, workspace, index, path]);
+
+  return (button: HTMLElement) => fit.current?.(button);
 }
 
 interface StripOwner {
@@ -51,7 +116,7 @@ interface StripOwner {
 
 /** Shared by the viewer's tab cells and the Files dock's labels. Each strip
  * owns its own close and focus policy. Only a complete gesture can invoke it. */
-export function useFileTabPress(
+function useFileTabPress(
   strip: RefObject<HTMLDivElement | null>, { tabs, available, suspended, current, compact }: StripOwner,
 ) {
   const cancelPress = useRef<(() => void) | null>(null);
@@ -65,7 +130,7 @@ export function useFileTabPress(
       if (event.button !== 1 || suspended || !event.isPrimary || event.pointerType !== 'mouse' ||
           event.buttons !== 4 || !plainMiddle(event) || !(event.target instanceof Element)) return;
       const cell = event.target.closest('.file-tab, .dock-file-label');
-      if (!cell || !strip.current?.contains(cell) || !middleAvailable(cell)) return;
+      if (!cell || !strip.current?.contains(cell) || !fileTabAvailable(cell)) return;
       cancelPress.current?.();
       const press: MiddlePress = { cell, down: event, armed: false };
       middle.current = press;
@@ -112,7 +177,7 @@ export function useFileTabPress(
     if (event.button !== 1) return;
     const press = middle.current;
     const valid = press && press.cell === event.currentTarget && plainMiddle(press.down) &&
-      plainMiddle(event) && middleAvailable(press.cell) && available?.() !== false;
+      plainMiddle(event) && fileTabAvailable(press.cell) && available?.() !== false;
     event.preventDefault();
     event.stopPropagation();
     if (!press) return;
@@ -131,7 +196,13 @@ export function useFileTabPress(
   useLayoutEffect(() => {
     function key(event: KeyboardEvent) {
       if (!cancelPress.current || event.isComposing || event.keyCode === 229) return;
+      const moving = strip.current?.querySelector('[data-moving]');
       cancelPress.current();
+      // A modifier used during a drag is not a bare tap for the Windows
+      // menu bar. Keep native Alt behavior and allow fresh taps afterward.
+      if (moving && event.key === 'Alt' && event.code === 'AltLeft' && !event.getModifierState('AltGraph')) {
+        event.stopPropagation();
+      }
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
@@ -139,7 +210,123 @@ export function useFileTabPress(
     }
     window.addEventListener('keydown', key, true);
     return () => window.removeEventListener('keydown', key, true);
-  }, []);
+  }, [strip]);
 
   return { cancelPress, middleButton };
+}
+
+/** Mouse and pen rearrange only live file labels. Touch and horizontal
+ * scrolling stay native. No document drag payload or path leaves this strip. */
+export function useFileTabGestures(
+  strip: RefObject<HTMLDivElement | null>, owner: StripOwner,
+  onMove?: (action: Extract<FileTabAction, { type: 'move' }>, anchor: HTMLButtonElement) => void,
+) {
+  const { tabs, suspended, available } = owner;
+  const { cancelPress, middleButton } = useFileTabPress(strip, owner);
+  const suppressClick = useRef(false);
+
+  function arm(event: ReactPointerEvent<HTMLButtonElement>, path: string, index: number) {
+    if (event.button === 1) return;
+    cancelPress.current?.();
+    suppressClick.current = false;
+    const anchor = event.currentTarget;
+    if (!strip.current || !onMove || suspended || tabs.paths.length < 2 || tabs.paths[index] !== path ||
+        event.defaultPrevented || !event.isPrimary ||
+        (event.pointerType !== 'mouse' && event.pointerType !== 'pen') || event.button !== 0 ||
+        event.altKey || event.ctrlKey || event.shiftKey || event.metaKey) return;
+    const list = strip.current;
+    const items = Array.from(list.querySelectorAll<HTMLElement>('.file-tab, .dock-file-tab:not([data-temporary])'));
+    if (items.length !== tabs.paths.length || !items[index]?.contains(anchor)) return;
+    const initial = list.getBoundingClientRect();
+    const { innerWidth, innerHeight } = window;
+    // A dock resize need not resize the window, and pointerup can arrive
+    // ahead of a resize event. Never drop against another strip's geometry.
+    const current = () => {
+      if (!list.contains(anchor) || !fileTabAvailable(anchor) || available?.() === false ||
+          innerWidth !== window.innerWidth || innerHeight !== window.innerHeight) return false;
+      const rect = list.getBoundingClientRect();
+      return rect.left === initial.left && rect.top === initial.top &&
+        rect.width === initial.width && rect.height === initial.height;
+    };
+    if (!current()) return;
+
+    const { pointerId, clientX, clientY } = event;
+    const { options, stop } = watchFileTabPress(cancel);
+    let dragging = false;
+    let marker: HTMLElement | undefined;
+    let frame = 0;
+    let x = clientX;
+    let y = clientY;
+
+    function finish(cancelled: boolean) {
+      stop();
+      if (frame) window.cancelAnimationFrame(frame);
+      cancelPress.current = null;
+      suppressClick.current = cancelled || dragging;
+      delete anchor.dataset.moving;
+      if (marker) delete marker.dataset.drop;
+      if (anchor.hasPointerCapture?.(pointerId)) anchor.releasePointerCapture(pointerId);
+    }
+    function cancel() { finish(true); }
+    function mark(to: number | null) {
+      const next = to === null ? undefined : items[to];
+      if (marker !== next) {
+        if (marker) delete marker.dataset.drop;
+        marker = next;
+        if (marker && to !== null) marker.dataset.drop = to < index ? 'before' : 'after';
+      }
+      return to;
+    }
+    function locate(scroll: boolean): number | null {
+      const rect = list.getBoundingClientRect();
+      if (x < rect.left || x >= rect.right || y < rect.top || y >= rect.bottom) return mark(null);
+      const hit = document.elementFromPoint(x, y);
+      if (!hit || !list.contains(hit) || hit.closest('[data-temporary]')) return mark(null);
+      const edge = Math.min(28, rect.width / 4);
+      // Fine positioning near the boundary, faster travel at the very edge.
+      const dx = Math.round(Math.min(x - rect.left - edge, 0) + Math.max(x - rect.right + edge, 0));
+      if (scroll && dx && !frame && (dx < 0 ? list.scrollLeft > 0 :
+        list.scrollLeft < list.scrollWidth - list.clientWidth - 1)) {
+        frame = window.requestAnimationFrame(() => {
+          if (cancelPress.current !== cancel) return;
+          frame = 0;
+          if (!current()) return cancel();
+          const offset = list.scrollLeft;
+          list.scrollLeft += dx;
+          locate(offset !== list.scrollLeft);
+        });
+      }
+      return mark(fileTabDropIndex(items.map((el) => el.getBoundingClientRect()), x, index));
+    }
+    function move(e: PointerEvent) {
+      if (e.pointerId !== pointerId) return;
+      const up = e.type === 'pointerup';
+      if (!e.isPrimary || e.pointerType !== event.pointerType || !current() ||
+          e.altKey || e.ctrlKey || e.shiftKey || e.metaKey ||
+          (up ? e.button !== 0 || e.buttons !== 0 : e.buttons !== 1)) return cancel();
+      x = e.clientX;
+      y = e.clientY;
+      if (!dragging && Math.hypot(x - clientX, y - clientY) >= 4) {
+        dragging = true;
+        anchor.dataset.moving = 'true';
+        if (!up) {
+          try { anchor.setPointerCapture?.(pointerId); } catch { return cancel(); }
+        }
+      }
+      if (frame) { window.cancelAnimationFrame(frame); frame = 0; }
+      const to = dragging ? locate(!up) : null;
+      if (!up) return;
+      finish(false);
+      if (to !== null) onMove?.({ type: 'move', path, to }, anchor);
+    }
+
+    const lost = (e: PointerEvent) => { if (e.pointerId === pointerId) cancel(); };
+    cancelPress.current = cancel;
+    window.addEventListener('pointermove', move, options);
+    window.addEventListener('pointerup', move, options);
+    window.addEventListener('pointercancel', lost, options);
+    anchor.addEventListener('lostpointercapture', lost, options);
+  }
+
+  return { arm, cancelPress, suppressClick, middleButton };
 }

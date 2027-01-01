@@ -104,6 +104,57 @@ it('does not transfer commands on withdrawal or resurrect selection when the old
   expect(selected()).toBe(first.path);
 });
 
+it.each(['resize', 'early key', 'manual', 'hidden', 'replacement'] as const)(
+  'keeps only the visible, current filter choice when the viewport shrinks: %s', async reason => {
+    const active = new Set<() => void>();
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(readonly update: () => void) {}
+      observe(node: Element) { if (node.matches('.files-filter-results')) active.add(this.update); }
+      disconnect() { active.delete(this.update); }
+    });
+    const files = [first, second, other, row('last')];
+    await render(0, files);
+    const panel = host.querySelector<HTMLElement>('[role=listbox]')!;
+    let height = 90;
+    Object.defineProperty(panel, 'clientHeight', { get: () => height });
+    panel.getBoundingClientRect = () => new DOMRect(0, 40, 300, height * 1.25);
+    options().forEach((item, i) => {
+      item.getBoundingClientRect = () => new DOMRect(0, 40 + (i * 30 - panel.scrollTop) * 1.25, 300, 37.5);
+    });
+    panel.scrollTop = 30;
+    key('ArrowUp');
+    expect(selected()).toBe(files[3].path);
+    expect(active.size).toBe(1);
+    const notify = [...active][0];
+    if (reason === 'replacement') {
+      await render(1, [first, second]);
+      expect(active.size).toBe(0);
+      expect(selected()).toBeUndefined();
+    }
+    if (reason === 'manual') panel.scrollTop = 0;
+    if (reason === 'hidden') {
+      panel.hidden = true;
+      act(() => { notify(); });
+      panel.hidden = false;
+    }
+    height = 60;
+    if (reason !== 'early key') act(() => { notify(); });
+    safe();
+    if (reason === 'resize' || reason === 'early key') {
+      key('Enter');
+      expect(open).toHaveBeenCalledExactlyOnceWith(files[3].path);
+      expect(panel.scrollTop).toBe(60);
+      expect(selected()).toBe(files[3].path);
+      expect(document.activeElement).toBe(field.current);
+    } else {
+      actions();
+      expect(panel.scrollTop).toBe(reason === 'manual' ? 0 : 30);
+      expect(selected()).toBeUndefined();
+      safe();
+    }
+  },
+);
+
 it('keeps a stationary pointer inert after wheel scrolling, then selects a visible row and pages', async () => {
   const files = Array.from({ length: 10 }, (_, i) => row('app-' + i));
   await render(0, files);

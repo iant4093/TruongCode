@@ -183,6 +183,19 @@ export function changeFileTabs(tabs: FileTabs, action: FileTabAction): FileTabs 
   }
 }
 
+/**
+ * Editing the Files strip never opens the active neighbor. A temporary
+ * preview lives outside the saved set, so a group close cannot put it in
+ * history or retire it as a side effect of changing the saved active path.
+ */
+export function editDockFileTabs(tabs: FileTabs, current: string | null, action: FileTabAction) {
+  if (action.type === 'open' || action.type === 'step' || action.type === 'reopen') return null;
+  const next = changeFileTabs(tabs, action);
+  const retire = current !== null && ((action.type === 'close' && current === action.path) ||
+    (tabs.paths.includes(current) && !next.paths.includes(current)));
+  return next === tabs && !retire ? null : { next, retire };
+}
+
 export function activeFilePaths(tabs: FileTabs): string[] {
   const { paths, active } = tabs;
   if (!active || paths.length > FILE_TAB_LIMIT || !paths.includes(active)) return [];

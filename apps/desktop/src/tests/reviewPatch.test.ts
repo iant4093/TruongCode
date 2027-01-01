@@ -262,6 +262,14 @@ describe('single-file patch, truncation counters and per-file toasts', () => {
     expect(patch.text).not.toContain('src/omitted.ts');
   });
 
+  it('distinguishes omitted paths from warnings about the returned sections', () => {
+    const summary = { binary: 1, truncated: 2, skipped: 3 };
+    const warnings = ' (1 binary file marked, 2 truncated, 3 skipped).';
+    expect(reviewPatchCopiedToast(summary, true)).toBe('Partial patch copied' + warnings);
+    expect(reviewPatchSavedToast('/out/a.patch', summary, true)).toBe('Partial patch saved to a.patch' + warnings);
+    expect(reviewPatchCopiedToast(summary)).toBe('Patch copied' + warnings);
+  });
+
   it('warns honestly in copy/saved toasts when binary/truncated/skipped exist', () => {
     const clean = { binary: 0, truncated: 0, skipped: 0 };
     expect(reviewPatchCopiedToast(clean)).toBe('Patch copied.');

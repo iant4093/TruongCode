@@ -76,6 +76,7 @@ enum Stall {
     ToolStart,
     ExcessiveRetry(&'static str),
     VetoRetry(&'static str, u64),
+    Gateway(&'static str, Option<u64>),
 }
 
 async fn exercise(adapter: Adapter, stall: Stall) {
@@ -112,6 +113,9 @@ async fn exercise_mode(adapter: Adapter, stall: Stall, observed: bool) {
             Stall::ToolStart => format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{}",
                 adapter.tool_start()
+            ),
+            Stall::Gateway(fields, _) => format!(
+                "HTTP/1.1 503 Unavailable\r\n{fields}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             ),
             Stall::VetoRetry(millis, _) => format!(
                 "HTTP/1.1 503 Unavailable\r\nX-Should-Retry: False\r\nRetry-After-Ms: {millis}\r\nRetry-After: 2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -164,6 +168,10 @@ async fn exercise_mode(adapter: Adapter, stall: Stall, observed: bool) {
             Stall::ErrorBody => assert!(
                 matches!(error, ProviderError::Http { status: 400, message, .. } if message.contains("Timed out"))
             ),
+            Stall::Gateway(_, expected) => {
+                assert_eq!(error.status(), Some(503));
+                assert_eq!(error.retry_after(), expected.map(Duration::from_millis));
+            }
             Stall::VetoRetry(_, expected) => {
                 assert_eq!(error.status(), Some(503));
                 assert_eq!(error.retry_after(), Some(Duration::from_millis(expected)));
@@ -223,6 +231,23 @@ async fn retry_veto_preserves_status_and_preferred_bounded_delay_without_replay(
             ("1e200", 900_000),
         ] {
             exercise(adapter, Stall::VetoRetry(raw, millis)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn proxy_combined_vetoes_and_longest_repeated_limits_never_replay() {
+    for adapter in [Adapter::Anthropic, Adapter::Chat] {
+        for (fields, expected) in [
+            ("X-Should-Retry: true, FaLsE\r\nRetry-After: 0", Some(0)),
+            ("X-Should-Retry: true\r\nX-Should-Retry: false, true", None),
+            ("Retry-After: 0\r\nRetry-After: 1000", Some(900_000)),
+            ("Retry-After-Ms: 0\r\nRetry-After-Ms: 900000", Some(900_000)),
+            ("Retry-After-Ms: 0, 900000", Some(900_000)),
+            ("Retry-After: 0, 900", Some(900_000)),
+            ("Retry-After: 0, Sun, 06 Nov 1994 08:49:37 GMT", None),
+        ] {
+            exercise_mode(adapter, Stall::Gateway(fields, expected), true).await;
         }
     }
 }

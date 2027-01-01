@@ -3345,6 +3345,20 @@ export function setAutoResume(enabled: boolean): Promise<SettingsOverview> {
   return invoke<SettingsOverview>('set_auto_resume', { enabled });
 }
 
+export interface FormatterStatus {
+  total: number;
+  entries: Array<{
+    name: string;
+    found: boolean;
+    extensions: string[];
+    extension_count: number;
+  }>;
+}
+
+export function getFormatterStatus(workspacePath: string): Promise<FormatterStatus> {
+  return invoke<FormatterStatus>('get_formatter_status', { workspacePath });
+}
+
 export function setFormatOnEdit(enabled: boolean): Promise<SettingsOverview> {
   return invoke<SettingsOverview>('set_format_on_edit', { enabled });
 }
@@ -4208,14 +4222,23 @@ export function loadForkRelative(sessionId: string, fromSessionId: string, works
   return invoke<SessionDetail>('load_fork_relative', { sessionId, fromSessionId, workspace });
 }
 
+/** Confirm a missing saved model for this exact chat, without changing defaults. */
+export interface ModelFallbackInput {
+  created_at: number;
+  saved_model: string;
+  provider: string;
+}
+
 /** Rebuild the runtime for another catalog model; keeps the workspace and active session. */
 export function setModel(
   modelId: string,
   preset?: { session_id: string | null; workspace: string; provider: string; effort: ReasoningVariantId },
   target?: EffortTarget,
+  fallback?: ModelFallbackInput,
 ): Promise<WorkspaceSnapshot> {
   return invoke<WorkspaceSnapshot>('set_model', {
     modelId, ...(preset ? { preset } : {}), ...(target ? { target } : {}),
+    ...(fallback ? { fallback } : {}),
   });
 }
 

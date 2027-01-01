@@ -9,6 +9,12 @@ export function validFileResults(rows: WorkspaceFileMatch[], limit: number) {
     new Set(rows.map(row => row.path)).size === rows.length;
 }
 
+function current(item: HTMLElement, path: string) {
+  return item.isConnected && !document.hidden &&
+    !item.closest('[hidden],[inert],[aria-disabled="true"],[aria-busy="true"]') &&
+    item.getAttribute('aria-selected') === 'true' && (item.dataset.filterPath ?? item.dataset.path) === path;
+}
+
 function visible(list: HTMLElement, row: HTMLElement) {
   const view = list.getBoundingClientRect();
   const box = row.getBoundingClientRect();
@@ -22,6 +28,7 @@ function visible(list: HTMLElement, row: HTMLElement) {
  */
 export function useFileFilterNavigation(owner: object, files: readonly WorkspaceFileMatch[], ready: boolean) {
   const list = useRef<HTMLDivElement>(null);
+  const fit = useRef<(() => boolean) | null>(null);
   const pointer = useRef<{ x: number; y: number } | null>(null);
   const [choice, setChoice] = useState<{ owner: object; path: string | null }>();
   const prior = choice?.owner === owner ? choice.path : undefined;
@@ -35,7 +42,43 @@ export function useFileFilterNavigation(owner: object, files: readonly Workspace
   }, [owner, prior, path, ready]);
 
   useLayoutEffect(() => {
-    if (path) list.current?.children[index]?.scrollIntoView?.({ block: 'nearest' });
+    const view = list.current;
+    const item = view?.children[index];
+    if (!path || !view || !(item instanceof HTMLElement)) return;
+    item.scrollIntoView?.({ block: 'nearest' });
+
+    // The first saved tab can shorten the list while its viewer has focus.
+    // Keep a previously visible choice only if the scroll position is still
+    // ours. A wheel can move it before React receives the scroll event.
+    let height = 0;
+    let top = 0;
+    const adjust = () => {
+      if (fit.current !== adjust || view.children[index] !== item) return false;
+      const next = view.clientHeight;
+      const shrink = next > 0 && next < height && view.scrollTop === top;
+      height = 0;
+      if (!current(item, path)) return false;
+      if (shrink) {
+        const bounds = view.getBoundingClientRect();
+        const row = item.getBoundingClientRect();
+        if (row.height > 0 && row.height <= bounds.height && row.bottom > bounds.bottom + 1) {
+          const scale = view.currentCSSZoom || bounds.height / next;
+          view.scrollTop += Math.ceil((row.bottom - bounds.bottom) / scale);
+        }
+      }
+      if (!visible(view, item)) return false;
+      height = next;
+      top = view.scrollTop;
+      return true;
+    };
+    fit.current = adjust;
+    adjust();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(adjust);
+    observer?.observe(view);
+    return () => {
+      fit.current = null;
+      observer?.disconnect();
+    };
   }, [index, path, owner]);
 
   function select(i: number) {
@@ -83,11 +126,9 @@ export function useFileFilterNavigation(owner: object, files: readonly Workspace
   function target() {
     const view = list.current;
     const item = view?.children[index];
-    if (!view || !path || !(item instanceof HTMLElement) || !item.isConnected || document.hidden ||
-        item.closest('[hidden],[inert],[aria-disabled="true"],[aria-busy="true"]') ||
-        item.getAttribute('aria-selected') !== 'true' ||
-        (item.dataset.filterPath ?? item.dataset.path) !== path) return null;
-    if (visible(view, item)) return item;
+    if (!view || !path || !(item instanceof HTMLElement) || !current(item, path)) return null;
+    // A keyboard activation can also beat the resize notification.
+    if (fit.current ? fit.current() : visible(view, item)) return item;
     setChoice({ owner, path: null });
     return null;
   }

@@ -10,9 +10,23 @@ use opencode_storage::repository::SessionRecord;
 use opencode_tui::runtime::Runtime;
 use serde_json::{json, Value};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Audience {
+    Desktop,
+    Paired,
+}
+
 pub(super) fn visible(
     runtime: &Runtime,
     expected: &SessionRecord,
+) -> Result<Option<PreparedDisplay>, String> {
+    project(runtime, expected, Audience::Desktop)
+}
+
+pub(super) fn project(
+    runtime: &Runtime,
+    expected: &SessionRecord,
+    audience: Audience,
 ) -> Result<Option<PreparedDisplay>, String> {
     if expected.workspace_path != runtime.workspace_key {
         return Ok(None);
@@ -29,8 +43,13 @@ pub(super) fn visible(
     // Only primary display responses receive these previews. Session
     // transfer and drafts always use the original, metadata-free rows.
     let mut changes = std::collections::HashMap::<_, Vec<_>>::new();
-    for change in runtime.saved_tool_changes(&projection.session, messages) {
-        changes.entry(change.result_id).or_default().push(change);
+    // The phone does not render local before/after previews. Don't look
+    // them up or serialize original workspace text on its polling path.
+    let with_changes = audience == Audience::Desktop && projection.session.parent_id.is_none();
+    if with_changes {
+        for change in runtime.saved_tool_changes(&projection.session, messages) {
+            changes.entry(change.result_id).or_default().push(change);
+        }
     }
     // An older database or an unreadable optional table still has a
     // perfectly usable transcript. Never propagate SQLite details here.
@@ -75,10 +94,30 @@ pub(super) fn visible(
             if let Some(failure) = failures.remove(&message.id) {
                 message.display_failure(failure);
             }
-            if session.parent_id.is_none() && message.role == opencode_core::Role::Tool {
+            if with_changes && message.role == opencode_core::Role::Tool {
                 message.display_changes(changes.remove(&message.id).unwrap_or_default());
             }
             for (part_index, part) in message.parts.iter_mut().enumerate() {
+                // Release the large bodies before the paired JSON conversion.
+                // The final projection still emits the same readable labels.
+                if audience == Audience::Paired {
+                    match part {
+                        MessagePart::Image { data, .. }
+                        | MessagePart::Document { data, .. }
+                        | MessagePart::Recording { data, .. } => *data = String::new(),
+                        MessagePart::ToolResult {
+                            images,
+                            documents,
+                            recordings,
+                            ..
+                        } => {
+                            images.clear();
+                            documents.clear();
+                            recordings.clear();
+                        }
+                        _ => {}
+                    }
+                }
                 match part {
                     MessagePart::ToolCall {
                         name, arguments, ..

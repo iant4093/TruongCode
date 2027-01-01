@@ -1114,6 +1114,9 @@ export function ReviewPanel({
     [selected, exactPatches],
   );
   const patchAvailable = canOpenFile && patchBuild.text.length > 0;
+  const partialPatch = patchAvailable && !fileRequest && incomplete;
+  const patchDescription = [partialPatch && 'review-truncation', exactPatches && 'review-line-endings']
+    .filter(Boolean).join(' ') || undefined;
   const filePatchAvailable = canOpenFile && filePatchBuild !== null && filePatchBuild.text.length > 0;
   const exportReady = canOpenFile && !fileRequest && !!review && (!native || !!review.review_ticket);
   const exportOwner = useRef<object | null>(null);
@@ -1981,7 +1984,7 @@ export function ReviewPanel({
     });
   };
 
-  const copyPatchText = (button: HTMLButtonElement, build: ReturnType<typeof buildReviewPatch>) => {
+  const copyPatchText = (button: HTMLButtonElement, build: ReturnType<typeof buildReviewPatch>, partial = false) => {
     if (!canOpenFile || native !== isTauri()) return;
     if (build.text.length === 0) {
       emitToast('info', 'No patch content to copy.');
@@ -1992,7 +1995,7 @@ export function ReviewPanel({
       loadedFor.current?.view === view && loadedFor.current?.refreshKey === refreshKey &&
       loadedFor.current?.reloadKey === reloadKey;
     void copyReview(button, build.text, current, copied => {
-      if (copied) emitToast('success', reviewPatchCopiedToast(build));
+      if (copied) emitToast('success', reviewPatchCopiedToast(build, partial));
       else emitToast('error', 'Couldn’t copy the patch.');
     });
   };
@@ -2044,7 +2047,9 @@ export function ReviewPanel({
           ...(whitespaceActive ? { ignoreWhitespace: true } : {}),
         });
       }
-      if (saved && current()) emitToast('success', reviewPatchSavedToast(saved.path, saved));
+      if (saved && current()) {
+        emitToast('success', reviewPatchSavedToast(saved.path, saved, target === 'all' && partialPatch));
+      }
     } catch (reason: unknown) {
       if (current()) emitToast('error', `Could not export the patch: ${describeReviewError(reason)}`);
     } finally {
@@ -3046,28 +3051,27 @@ export function ReviewPanel({
               <button
                 type="button"
                 className="icon-button review-action review-copy-patch-action"
-                aria-label="Copy patch"
-                title={
-                  patchAvailable
-                    ? fileRequest ? 'Copy this file’s unified patch' : 'Copy the unified patch for all changed files'
-                    : 'No patch content to copy'
-                }
+                aria-label={partialPatch ? 'Copy partial patch' : 'Copy patch'}
+                title={!patchAvailable ? 'No patch content to copy'
+                  : fileRequest ? 'Copy this file’s unified patch'
+                  : partialPatch ? 'Copy a partial patch from the loaded changes'
+                  : 'Copy the unified patch for all changed files'}
                 data-testid="review-copy-patch"
-                aria-describedby={exactPatches ? 'review-line-endings' : undefined}
+                aria-describedby={patchDescription}
                 disabled={!patchAvailable}
-                onClick={event => copyPatchText(event.currentTarget, patchBuild)}
+                onClick={event => copyPatchText(event.currentTarget, patchBuild, partialPatch)}
               >
                 <ClipboardCopy size={14} strokeWidth={1.9} aria-hidden="true" />
               </button>
               <button
                 type="button"
                 className="icon-button review-action review-export-patch-action"
-                aria-label="Export patch"
-                title={exportHint ?? (patchAvailable
-                  ? 'Save the unified patch for all changed files…'
-                  : 'No patch content to export')}
+                aria-label={partialPatch ? 'Export partial patch' : 'Export patch'}
+                title={exportHint ?? (!patchAvailable ? 'No patch content to export'
+                  : partialPatch ? 'Save a partial patch from the loaded changes…'
+                  : 'Save the unified patch for all changed files…')}
                 data-testid="review-export-patch"
-                aria-describedby={exactPatches ? 'review-line-endings' : undefined}
+                aria-describedby={patchDescription}
                 aria-busy={patchBusy}
                 disabled={!exportReady || !patchAvailable || patchBusy}
                 onClick={() => {
@@ -3305,9 +3309,10 @@ export function ReviewPanel({
               </div>
             )}
             {incomplete && (
-              <div className="review-truncated" role="status">
+              <div className="review-truncated" role="status" id="review-truncation">
                 <AlertTriangle size={13} aria-hidden="true" />
-                <span>Some changes aren’t shown.{byFolder && ' Folders include only loaded files.'}</span>
+                <span>Some changes aren’t shown.{partialPatch && ' The patch covers only loaded changes.'}
+                  {byFolder && ' Folders include only loaded files.'}</span>
               </div>
             )}
             {showFilter && (

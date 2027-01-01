@@ -13,13 +13,14 @@ export function useShortcutSequence(
   keymap: EffectiveKeymap,
   owner: () => string | null,
   dispatch: (event: KeyboardEvent, action: KeymapActionId) => void,
+  anchorFor: typeof sequenceAnchor = sequenceAnchor,
 ) {
   const index = useMemo(() => indexSequences(keymap), [keymap]);
   const [shown, show] = useState<PendingSequence | null>(null);
   const active = useRef<PendingSequence | null>(null);
   const composing = useRef(false);
   const passed = useMemo(() => new WeakSet<KeyboardEvent>(), []);
-  const host = useRef({ owner, dispatch });
+  const host = useRef({ owner, dispatch, anchorFor });
   const change = (next: PendingSequence | null) => {
     active.current = next;
     show(next);
@@ -29,7 +30,7 @@ export function useShortcutSequence(
   }
 
   useLayoutEffect(() => {
-    host.current = { owner, dispatch };
+    host.current = { owner, dispatch, anchorFor };
     const pending = active.current;
     if (pending && (owner() !== pending.owner || document.activeElement !== pending.anchor)) cancel();
   });
@@ -70,7 +71,7 @@ export function useShortcutSequence(
       held = null;
       if (!current) return;
       passed.add(event);
-      if (host.current.owner() !== current.owner || sequenceAnchor(event) !== current.anchor) return cancel();
+      if (host.current.owner() !== current.owner || host.current.anchorFor(event) !== current.anchor) return cancel();
       if (stroke === 'Escape' || stroke === 'Backspace') {
         stop(event);
         held = stroke;
@@ -137,7 +138,7 @@ export function useShortcutSequence(
     const routes = stroke && index.get(stroke);
     if (!routes) return false;
     const scope = owner();
-    const anchor = scope && sequenceAnchor(event);
+    const anchor = scope && anchorFor(event);
     if (!scope || !anchor) return false;
     const pending = beginSequence(routes, scope, anchor);
     if (!pending) return false;

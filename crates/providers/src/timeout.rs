@@ -209,26 +209,42 @@ fn response_retry_after_at(
     headers: &reqwest::header::HeaderMap,
     now: SystemTime,
 ) -> Option<Duration> {
-    if let Some(millis) = headers
-        .get("retry-after-ms")
-        .and_then(|header| header.to_str().ok())
-        .and_then(|value| value.trim().parse::<f64>().ok())
+    // A gateway can add its own field or fold multiple occurrences into
+    // a comma-separated list. Do not shorten another hop's wait.
+    let millis = headers
+        .get_all("retry-after-ms")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|values| values.split(','))
+        .filter_map(|raw| raw.trim().parse::<f64>().ok())
         .filter(|value| value.is_finite() && *value >= 0.0)
-    {
-        return Some(Duration::from_millis(millis.ceil() as u64).min(MAX_RETRY_AFTER));
-    }
-    let raw = headers
-        .get(reqwest::header::RETRY_AFTER)?
-        .to_str()
-        .ok()?
-        .trim();
-    parse_retry_after(raw).or_else(|| {
-        let at = httpdate::parse_http_date(raw).ok()?;
-        Some(
-            at.duration_since(now)
-                .unwrap_or_default()
-                .min(MAX_RETRY_AFTER),
-        )
+        .map(|value| Duration::from_millis(value.ceil() as u64).min(MAX_RETRY_AFTER))
+        .max();
+    millis.or_else(|| {
+        headers
+            .get_all(reqwest::header::RETRY_AFTER)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .filter_map(|raw| {
+                let raw = raw.trim();
+                seconds_list(raw).or_else(|| {
+                    let at = httpdate::parse_http_date(raw).ok()?;
+                    Some(
+                        at.duration_since(now)
+                            .unwrap_or_default()
+                            .min(MAX_RETRY_AFTER),
+                    )
+                })
+            })
+            .max()
+    })
+}
+
+// Only interpret a list as numeric if every item is numeric. A single
+// HTTP date can itself contain a comma.
+fn seconds_list(raw: &str) -> Option<Duration> {
+    raw.split(',').try_fold(Duration::ZERO, |longest, value| {
+        Some(longest.max(parse_retry_after(value)?))
     })
 }
 
@@ -239,7 +255,15 @@ pub(crate) fn retry_veto(headers: &reqwest::header::HeaderMap) -> bool {
         .get_all("x-should-retry")
         .iter()
         .filter_map(|value| value.to_str().ok())
+        .flat_map(|values| values.split(','))
         .any(|value| value.trim().eq_ignore_ascii_case("false"))
+        // A date mixed with other delays cannot safely be split at
+        // commas. Surface the rejection instead of guessing a deadline.
+        || headers.get_all(reqwest::header::RETRY_AFTER).iter()
+            .filter_map(|value| value.to_str().ok())
+            .map(str::trim)
+            .any(|raw| raw.contains(',') && seconds_list(raw).is_none()
+                && httpdate::parse_http_date(raw).is_err())
 }
 
 /// A veto must also prevent the runner from immediately resubmitting a
@@ -411,6 +435,38 @@ mod tests {
                 Some(Duration::from_millis(expected))
             );
         }
+    }
+
+    #[test]
+    fn merged_gateway_hints_preserve_dates_priority_and_slowest_valid_delay() {
+        use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(784111770);
+        let mut headers = HeaderMap::new();
+        headers.append(RETRY_AFTER, HeaderValue::from_static("0, 2.5, 1"));
+        assert_eq!(
+            response_retry_after_at(&headers, now),
+            Some(Duration::from_millis(2500))
+        );
+        headers.append(
+            RETRY_AFTER,
+            HeaderValue::from_static("Sun, 06 Nov 1994 08:49:37 GMT"),
+        );
+        headers.append(RETRY_AFTER, HeaderValue::from_static("0"));
+        assert_eq!(
+            response_retry_after_at(&headers, now),
+            Some(Duration::from_secs(7))
+        );
+        assert!(!retry_veto(&headers));
+        headers.append("retry-after-ms", HeaderValue::from_static("0, 9.3, 4"));
+        headers.append("retry-after-ms", HeaderValue::from_static("8"));
+        assert_eq!(
+            response_retry_after_at(&headers, now),
+            Some(Duration::from_millis(10))
+        );
+        headers.append("x-should-retry", HeaderValue::from_static(" true, True "));
+        assert!(!retry_veto(&headers));
+        headers.append("x-should-retry", HeaderValue::from_static(" TRUE , false "));
+        assert!(retry_veto(&headers));
     }
 
     #[test]

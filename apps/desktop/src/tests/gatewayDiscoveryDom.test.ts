@@ -997,6 +997,7 @@ async function openSavedGateway(save: (custom: Record<string, unknown>) => Promi
   };
   invoke.mockImplementation(async (command: string, args) => {
     if (command === 'get_setup_info') return structuredClone({ ...info, providers: [...info.providers, saved] });
+    if (command === 'discover_custom_models') return discover();
     if (command === 'complete_setup') return save(args.customProvider);
     throw Error('Unexpected setup command');
   });
@@ -1026,6 +1027,71 @@ it('offers omitted names and restores gateway aliases only on explicit inclusion
   } }]);
   expect(calls('complete_setup')[0].customProvider).not.toHaveProperty('confirmReplace');
   expect(onReady).toHaveBeenCalledTimes(1);
+});
+
+it('repairs a pasted alias next to discovery without consenting to metadata or adding omitted models', async () => {
+  await openSavedGateway(async () => { throw { ...receipt, removedIds: ['basic'] }; });
+  fill(field('models'), 'my-gateway/shared\nextra');
+  const result = preview('models', 1);
+  discover.mockResolvedValueOnce({ ...result, models: [{ ...result.models[0], id: 'shared' }] });
+  await click('Find models');
+  act(() => option(0).click());
+  await click('Add selected');
+  expect(field('models').value).toBe('my-gateway/shared\nextra\nshared');
+  expect(field('models').getAttribute('aria-invalid')).toBe('true');
+  expect(field('models').getAttribute('aria-describedby')).toContain('onboarding-models-error');
+  expect(host.querySelector('[aria-label="Duplicate local IDs"]')?.textContent).toContain('Gateway name shared');
+  act(() => setting(0).click());
+  expect(setting(0).checked).toBe(true);
+  await click('Continue to workspace');
+  expect(document.activeElement).toBe(field('models'));
+  expect(calls('complete_setup')).toEqual([]);
+  await click('Use gateway names');
+  expect(document.activeElement).toBe(field('models'));
+  expect(field('models').value).toBe('shared\nextra');
+  expect(field('models').hasAttribute('aria-invalid')).toBe(false);
+  expect(setting(0).checked).toBe(false);
+  expect(field('key').value).toBe(placeholder);
+  await click('Continue to workspace');
+  await click('Start');
+  expect(calls('complete_setup')).toMatchObject([{ model: 'shared', customProvider: { modelIds: ['shared', 'extra'] } }]);
+  expect(calls('complete_setup')[0].customProvider).not.toHaveProperty('modelSettings');
+  expect(calls('complete_setup')[0].customProvider).not.toHaveProperty('confirmReplace');
+  expect(approval().checked).toBe(false);
+  expect(onReady).not.toHaveBeenCalled();
+});
+
+it('deduplicates when including all saved models and also when none are missing', async () => {
+  await openSavedGateway(async () => ({}));
+  fill(field('models'), 'my-gateway/shared, extra, shared');
+  await click('Include saved models');
+  expect(field('models').value).toBe('shared\nextra\nbasic');
+  fill(field('models'), 'basic\nshared\nextra\nmy-gateway/shared');
+  expect(button('Include saved models')).toBeUndefined();
+  await click('Use gateway names');
+  expect(field('models').value).toBe('basic\nshared\nextra');
+  await click('Continue to workspace');
+  await click('Start');
+  expect(calls('complete_setup')).toMatchObject([{ model: 'basic', customProvider: { modelIds: ['basic', 'shared', 'extra'] } }]);
+  expect(onReady).toHaveBeenCalledOnce();
+});
+
+it('preserves deliberate literals, clears stale conflicts on provider edits and requires replacement review', async () => {
+  await openSavedGateway(async () => { throw receipt; });
+  fill(field('models'), 'my-gateway/shared, shared');
+  await click('Continue to workspace');
+  expect(field('models').getAttribute('aria-invalid')).toBe('true');
+  fill(field('id'), 'another');
+  expect(field('models').hasAttribute('aria-invalid')).toBe(false);
+  expect(button('Use gateway names')).toBeUndefined();
+  expect(field('key').value).toBe('');
+  fill(field('id'), 'my-gateway');
+  fill(field('models'), 'my-gateway/shared, basic');
+  await click('Continue to workspace');
+  await click('Start');
+  expect(calls('complete_setup')).toMatchObject([{ model: 'my-gateway/shared',
+    customProvider: { modelIds: ['my-gateway/shared', 'basic'] } }]);
+  expect(approval().checked).toBe(false);
 });
 
 it('requires a separate checked action for a typed replacement and never exposes its token', async () => {

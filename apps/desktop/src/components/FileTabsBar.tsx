@@ -1,8 +1,8 @@
-import { useLayoutEffect, useMemo, useRef } from 'react';
-import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, RefObject } from 'react';
+import { useMemo, useRef } from 'react';
+import type { MouseEvent as ReactMouseEvent } from 'react';
 import { ArrowLeft, ArrowRight, Plus, RotateCcw, Search, X } from 'lucide-react';
 import {
-  fileNumberShortcuts, fileTabDropIndex, fileTabFocus, fileTabNavigation, guardFileTabAction,
+  fileNumberShortcuts, fileTabFocus, fileTabNavigation, guardFileTabAction,
   type FileTabAction, type FileTabs,
 } from '../lib/fileTabs';
 import {
@@ -10,7 +10,7 @@ import {
   type EffectiveKeymap, type KeymapOverrides,
 } from '../lib/keymap';
 import { pointFromElement } from '../lib/fieldEdit';
-import { useFileTabPress, watchFileTabPress } from '../lib/fileTabGesture';
+import { useFileTabGestures, useFileTabReveal } from '../lib/fileTabGesture';
 import type { TabScope } from '../lib/quickOpen';
 import { getContextMenuRequest, showContextMenu } from './ContextMenu';
 
@@ -73,121 +73,50 @@ export function handleFileTabKey(event: KeyboardEvent, controls: FileTabControls
   return true;
 }
 
-/** Mouse and pen rearrange only live file labels. Touch and horizontal
- * scrolling stay native. No document drag payload or path leaves this strip. */
-function useFileTabGestures(
-  strip: RefObject<HTMLDivElement | null>, { tabs, onAction, shortcutsCurrent }: FileTabControls,
-  suspended: boolean,
+export function showFileTabMenu(
+  path: string, index: number, anchor: HTMLElement, point: { x: number; y: number },
+  { tabs: { paths, closed }, onAction, onTabSearch, closeHint, reopenHint, focusActive, restoreFocus }:
+    Pick<FileTabControls, 'tabs' | 'onAction' | 'onTabSearch'> & {
+      closeHint: string;
+      reopenHint: string;
+      focusActive?: () => void;
+      restoreFocus?: () => void;
+    },
 ) {
-  const { cancelPress, middleButton: middle } = useFileTabPress(strip,
-    { tabs, suspended, available: shortcutsCurrent });
-  const suppressClick = useRef(false);
-
-  function middleButton(event: ReactMouseEvent<HTMLDivElement>, path: string) {
-    middle(event, cell => {
-      if (path !== tabs.active && cell.contains(document.activeElement)) {
-        strip.current?.querySelector<HTMLElement>('[aria-selected=true]')?.focus({ preventScroll: true });
-      }
-      onAction({ type: 'close', path });
-    });
-  }
-
-  function arm(event: ReactPointerEvent<HTMLButtonElement>, path: string, index: number) {
-    if (event.button === 1) return;
-    cancelPress.current?.();
-    suppressClick.current = false;
-    const anchor = event.currentTarget;
-    if (!strip.current || suspended || tabs.paths.length < 2 || event.defaultPrevented || !event.isPrimary ||
-        (event.pointerType !== 'mouse' && event.pointerType !== 'pen') || event.button !== 0 ||
-        event.altKey || event.ctrlKey || event.shiftKey || event.metaKey) return;
-    const list = strip.current;
-    const items = Array.from(list.querySelectorAll<HTMLElement>('.file-tab'));
-    const current = () => anchor.isConnected && list.contains(anchor) && !list.closest('[inert], [hidden]') &&
-      !getContextMenuRequest() && shortcutsCurrent?.() !== false;
-    if (!items[index]?.contains(anchor) || !current()) return;
-
-    const { pointerId, clientX, clientY } = event;
-    const { options, stop } = watchFileTabPress(cancel);
-    let dragging = false;
-    let marker: HTMLElement | undefined;
-    let frame = 0;
-    let x = clientX;
-    let y = clientY;
-
-    function finish(cancelled: boolean) {
-      stop();
-      if (frame) window.cancelAnimationFrame(frame);
-      cancelPress.current = null;
-      suppressClick.current = cancelled || dragging;
-      delete anchor.dataset.moving;
-      if (marker) delete marker.dataset.drop;
-      if (anchor.hasPointerCapture?.(pointerId)) anchor.releasePointerCapture(pointerId);
-    }
-    function cancel() { finish(true); }
-    function mark(to: number | null) {
-      const next = to === null ? undefined : items[to];
-      if (marker !== next) {
-        if (marker) delete marker.dataset.drop;
-        marker = next;
-        if (marker && to !== null) marker.dataset.drop = to < index ? 'before' : 'after';
-      }
-      return to;
-    }
-    function locate(scroll: boolean): number | null {
-      const rect = list.getBoundingClientRect();
-      if (x < rect.left || x >= rect.right || y < rect.top || y >= rect.bottom ||
-          !list.contains(document.elementFromPoint(x, y))) return mark(null);
-      const edge = Math.min(28, rect.width / 4);
-      // Fine positioning near the boundary, faster travel at the very edge.
-      const dx = Math.round(Math.min(x - rect.left - edge, 0) + Math.max(x - rect.right + edge, 0));
-      if (scroll && dx && !frame && (dx < 0 ? list.scrollLeft > 0 :
-        list.scrollLeft < list.scrollWidth - list.clientWidth - 1)) {
-        frame = window.requestAnimationFrame(() => {
-          frame = 0;
-          if (!current()) return cancel();
-          const offset = list.scrollLeft;
-          list.scrollLeft += dx;
-          locate(offset !== list.scrollLeft);
-        });
-      }
-      return mark(fileTabDropIndex(items.map((el) => el.getBoundingClientRect()), x, index));
-    }
-    function move(e: PointerEvent) {
-      if (e.pointerId !== pointerId) return;
-      const up = e.type === 'pointerup';
-      if (!current() || e.altKey || e.ctrlKey || e.shiftKey || e.metaKey ||
-          (up ? e.button !== 0 : e.buttons !== 1)) return cancel();
-      x = e.clientX;
-      y = e.clientY;
-      if (!dragging && Math.hypot(x - clientX, y - clientY) >= 4) {
-        dragging = true;
-        anchor.dataset.moving = 'true';
-        if (!up) {
-          try { anchor.setPointerCapture?.(pointerId); } catch { return cancel(); }
-        }
-      }
-      if (frame) { window.cancelAnimationFrame(frame); frame = 0; }
-      const to = dragging ? locate(!up) : null;
-      if (!up) return;
-      finish(false);
-      if (to !== null) onAction({ type: 'move', path, to });
-    }
-
-    const lost = (e: PointerEvent) => { if (e.pointerId === pointerId) cancel(); };
-    cancelPress.current = cancel;
-    window.addEventListener('pointermove', move, options);
-    window.addEventListener('pointerup', move, options);
-    window.addEventListener('pointercancel', lost, options);
-    anchor.addEventListener('lostpointercapture', lost, options);
-  }
-
-  return { arm, cancelPress, suppressClick, middleButton };
+  return showContextMenu({
+    ...point, anchor, restoreFocus, label: 'File tab actions', header: { title: path },
+    sections: [
+      ...(onTabSearch ? [{ id: 'search', items: [
+        { id: 'open-list', label: 'Find open file…', icon: Search,
+          onSelect: () => onTabSearch('open', anchor) },
+        { id: 'closed-list', label: 'Recently closed files…', icon: RotateCcw,
+          enabled: closed.length > 0, onSelect: () => onTabSearch('closed', anchor) },
+      ] }] : []),
+      { id: 'position', items: [
+        { id: 'left', label: 'Move left', icon: ArrowLeft, enabled: index > 0,
+          restoreFocusOnSelect: true, onSelect: () => onAction({ type: 'move', path, to: index - 1 }) },
+        { id: 'right', label: 'Move right', icon: ArrowRight, enabled: index < paths.length - 1,
+          restoreFocusOnSelect: true, onSelect: () => onAction({ type: 'move', path, to: index + 1 }) },
+      ] },
+      { id: 'close', items: [
+        { id: 'close', label: 'Close file', icon: X, shortcut: closeHint,
+          onSelect: () => { onAction({ type: 'close', path }); focusActive?.(); } },
+        { id: 'others', label: 'Close other files', enabled: paths.length > 1,
+          onSelect: () => { onAction({ type: 'keep', path }); focusActive?.(); } },
+        { id: 'close-right', label: 'Close files to the right', enabled: index < paths.length - 1,
+          onSelect: () => { onAction({ type: 'closeRight', path }); focusActive?.(); } },
+        { id: 'reopen', label: 'Reopen closed file', icon: RotateCcw, shortcut: reopenHint,
+          enabled: closed.length > 0, onSelect: () => onAction({ type: 'reopen' }) },
+      ] },
+    ],
+  });
 }
 
 export function FileTabsBar(controls: FileTabControls & { suspended?: boolean }) {
   const { tabs, isMac, overrides, keymap, onAction, onNew, onTabSearch, suspended } = controls;
   const strip = useRef<HTMLDivElement>(null);
-  const drag = useFileTabGestures(strip, controls, !!suspended);
+  const drag = useFileTabGestures(strip, { tabs, suspended, available: controls.shortcutsCurrent },
+    action => onAction(action));
   const { paths, active, closed } = tabs;
   const effective = useMemo(() => keymap?.isMac === isMac ? keymap : effectiveKeymap(overrides, isMac),
     [keymap, overrides, isMac]);
@@ -198,10 +127,16 @@ export function FileTabsBar(controls: FileTabControls & { suspended?: boolean })
     : keys.quickOpen.find(key => !key.includes(' ') && effective.byChord[key] === 'quickOpen');
   const focusActive = () => strip.current?.querySelector<HTMLElement>('[aria-selected=true]')?.focus();
 
-  useLayoutEffect(() => {
-    const current = strip.current?.querySelector<HTMLElement>('[aria-selected=true]');
-    current?.parentElement?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
-  }, [paths, active]);
+  useFileTabReveal(strip, tabs, active ? paths.indexOf(active) : -1, active ?? undefined, suspended);
+
+  function middleButton(event: ReactMouseEvent<HTMLDivElement>, path: string) {
+    drag.middleButton(event, cell => {
+      if (path !== tabs.active && cell.contains(document.activeElement)) {
+        strip.current?.querySelector<HTMLElement>('[aria-selected=true]')?.focus({ preventScroll: true });
+      }
+      onAction({ type: 'close', path });
+    });
+  }
 
   // WebKit can leave focus on the body after a mouse click. Establish
   // the return target before Quick Open or the reopen read takes over.
@@ -216,33 +151,7 @@ export function FileTabsBar(controls: FileTabControls & { suspended?: boolean })
   }
 
   function menu(path: string, index: number, anchor: HTMLElement, point: { x: number; y: number }) {
-    showContextMenu({
-      ...point, anchor, label: 'File tab actions', header: { title: path },
-      sections: [
-        ...(onTabSearch ? [{ id: 'search', items: [
-          { id: 'open-list', label: 'Find open file…', icon: Search,
-            onSelect: () => onTabSearch('open', anchor) },
-          { id: 'closed-list', label: 'Recently closed files…', icon: RotateCcw,
-            enabled: closed.length > 0, onSelect: () => onTabSearch('closed', anchor) },
-        ] }] : []),
-        { id: 'position', items: [
-          { id: 'left', label: 'Move left', icon: ArrowLeft, enabled: index > 0,
-            restoreFocusOnSelect: true, onSelect: () => onAction({ type: 'move', path, to: index - 1 }) },
-          { id: 'right', label: 'Move right', icon: ArrowRight, enabled: index < paths.length - 1,
-            restoreFocusOnSelect: true, onSelect: () => onAction({ type: 'move', path, to: index + 1 }) },
-        ] },
-        { id: 'close', items: [
-          { id: 'close', label: 'Close file', icon: X, shortcut: closeHint,
-            onSelect: () => { onAction({ type: 'close', path }); focusActive(); } },
-          { id: 'others', label: 'Close other files', enabled: paths.length > 1,
-            onSelect: () => { onAction({ type: 'keep', path }); focusActive(); } },
-          { id: 'close-right', label: 'Close files to the right', enabled: index < paths.length - 1,
-            onSelect: () => { onAction({ type: 'closeRight', path }); focusActive(); } },
-          { id: 'reopen', label: 'Reopen closed file', icon: RotateCcw, shortcut: reopenHint,
-            enabled: closed.length > 0, onSelect: () => onAction({ type: 'reopen' }) },
-        ] },
-      ],
-    });
+    showFileTabMenu(path, index, anchor, point, { tabs, onAction, onTabSearch, closeHint, reopenHint, focusActive });
   }
 
   return (
@@ -255,8 +164,8 @@ export function FileTabsBar(controls: FileTabControls & { suspended?: boolean })
           const duplicated = paths.some((other) => other !== path && other.split('/').pop() === name);
           return (
             <div className="file-tab" key={path} data-selected={selected || undefined}
-              onMouseDown={event => drag.middleButton(event, path)}
-              onAuxClick={event => drag.middleButton(event, path)}
+              onMouseDown={event => middleButton(event, path)}
+              onAuxClick={event => middleButton(event, path)}
               onContextMenu={(event) => {
                 event.preventDefault();
                 event.stopPropagation();

@@ -1,7 +1,7 @@
-import type { IViewportRange, Terminal } from '@xterm/xterm';
+import type { ILinkProvider, IViewportRange, Terminal } from '@xterm/xterm';
 import { expect, it } from 'vitest';
 import { publicTerminalAddress, terminalBrowserDestination } from '../lib/browserTerminalLink';
-import { terminalEncodedWebCells, terminalWebCells } from '../lib/terminalLinks';
+import { terminalEncodedWebCells, terminalLinkRows, terminalWebCells } from '../lib/terminalLinks';
 
 it('offers an unmodified public HTTPS documentation URL and displays only the host', () => {
   expect(terminalBrowserDestination('HTTPS://Docs.Example.Com')).toEqual({
@@ -88,6 +88,19 @@ it('binds the initial soft-wrapped cells and invalidates replacements, selection
   }
 });
 
+it('refuses concealed web addresses and rechecks wrapped cells at approval', () => {
+  const { review, styles } = cells();
+  const current = review();
+  expect(current?.()).toBe(true);
+  for (let i = 0; i < uri.length; i++) {
+    styles.concealed = i + 3;
+    expect(review(), 'concealed at ' + i).toBeNull();
+    expect(current?.()).toBe(false);
+  }
+  styles.concealed = uri.length + 4;
+  expect(review()?.()).toBe(true);
+});
+
 it('does not accept a truncated or embedded token, but supports a link ending at the margin', () => {
   const right = uri.slice(0, -1);
   const { review } = cells(right);
@@ -99,6 +112,27 @@ it('does not accept a truncated or embedded token, but supports a link ending at
   const embedded = cells();
   embedded.chars[2] = '@';
   expect(embedded.review()).toBeNull();
+});
+
+it('rejects a cached ordinary URL after the same label acquires an OSC 8 owner', () => {
+  const { term, range } = cells();
+  let lookup!: ILinkProvider;
+  let osc!: (data: string) => boolean;
+  const terminal = Object.assign(term, {
+    registerLinkProvider(provider: ILinkProvider) { lookup = provider; return { dispose() {} }; },
+    parser: { registerOscHandler(_code: number, fn: typeof osc) { osc = fn; return { dispose() {} }; } },
+  }) as unknown as Terminal;
+  const rows = terminalLinkRows(terminal);
+  const active = () => terminalWebCells(terminal, uri, range, rows);
+  lookup.provideLinks(2, () => {});
+  const held = active();
+  expect(held?.()).toBe(true);
+  rows.hold();
+  Object.assign(term.buffer.active, { cursorY: 0, baseY: 0 });
+  expect(osc(';https://docs.example.com/other')).toBe(false);
+  expect(held?.()).toBe(false);
+  expect(active()).toBeNull();
+  rows.dispose();
 });
 
 it('requires a complete identical OSC 8 label with visible cells on the same physical line', () => {

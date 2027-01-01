@@ -79,10 +79,38 @@ impl fmt::Debug for Formatters {
     }
 }
 
+// A report may be returned to the model. Do not include paths, commands,
+// arguments, environment, child output or operating system errors here.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Skip {
+    Unavailable,
+    Input,
+    Permission,
+    Changed,
+    TimedOut,
+    Failed,
+    InvalidOutput,
+}
+
+impl Skip {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Unavailable => "No eligible formatter executable was found.",
+            Self::Input => "The input was too large or contained binary data.",
+            Self::Permission => "Formatting was not authorized.",
+            Self::Changed => "The formatter changed after approval.",
+            Self::TimedOut => "The formatter timed out.",
+            Self::Failed => "The formatter failed.",
+            Self::InvalidOutput => "The formatter returned unusable output.",
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Report {
     successes: BTreeMap<String, usize>,
-    skipped: usize,
+    unchanged: BTreeMap<String, usize>,
+    skipped: BTreeMap<Skip, usize>,
 }
 
 impl Report {
@@ -91,11 +119,15 @@ impl Report {
             let plural = if *count == 1 { "" } else { "s" };
             text.push_str(&format!("\nFormatted {count} file{plural} with {name}."));
         }
-        if self.skipped > 0 {
+        for (name, count) in &self.unchanged {
+            let plural = if *count == 1 { "" } else { "s" };
+            text.push_str(&format!("\n{name} left {count} file{plural} unchanged."));
+        }
+        for (reason, count) in &self.skipped {
+            let plural = if *count == 1 { "" } else { "s" };
             text.push_str(&format!(
-                "\nFormatting skipped for {} file{}. Kept the proposed changes.",
-                self.skipped,
-                if self.skipped == 1 { "" } else { "s" }
+                "\nFormatting skipped for {count} file{plural}. {} Kept the proposed changes.",
+                reason.reason()
             ));
         }
         text
@@ -129,14 +161,18 @@ impl Formatters {
             return Ok(());
         }
         let candidates = self.0.iter().filter(|f| f.extensions.contains(&ext));
-        let mut attempted = false;
+        // A missing fallback must not mask the last attempted formatter's
+        // result. Publish one outcome per file, only after trying alternatives.
+        let mut skipped = None;
         for item in candidates {
             ctx.ensure_writable()?;
-            attempted = true;
-            if proposal.len() > MAX_BYTES
-                || proposal.contains('\0')
-                || DenyFilter::new(ctx, PermissionAction::Read)?.blocked(path)
-            {
+            skipped.get_or_insert(Skip::Unavailable);
+            if proposal.len() > MAX_BYTES || proposal.contains('\0') {
+                skipped = Some(Skip::Input);
+                break;
+            }
+            if DenyFilter::new(ctx, PermissionAction::Read)?.blocked(path) {
+                skipped = Some(Skip::Permission);
                 break;
             }
             let Some(program) = item.executable(&ctx.workspace_root) else {
@@ -154,6 +190,7 @@ impl Formatters {
                         .is_explicitly_denied(PermissionAction::Shell, target)
                 })
             {
+                skipped = Some(Skip::Permission);
                 break;
             }
             let target = format!("{} [formatter {} on .{}]", resolved[0], item.name, ext);
@@ -165,10 +202,14 @@ impl Formatters {
             match decision {
                 Ok(()) => {}
                 Err(ToolError::Cancelled) => return Err(ToolError::Cancelled),
-                Err(_) => break,
+                Err(_) => {
+                    skipped = Some(Skip::Permission);
+                    break;
+                }
             }
             // Never switch to a different executable after an approval.
             if item.executable(&ctx.workspace_root).as_ref() != Some(&program) {
+                skipped = Some(Skip::Changed);
                 break;
             }
             let body = proposal.strip_prefix('\u{feff}').unwrap_or(proposal);
@@ -178,21 +219,41 @@ impl Formatters {
                 _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
                 output = tokio::time::timeout(item.timeout, operation) => output,
             };
-            if let Ok(Ok(text)) = value {
-                let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-                if text.contains('\0') || (!body.trim().is_empty() && text.trim().is_empty()) {
+            let text = match value {
+                Err(_) => {
+                    skipped = Some(Skip::TimedOut);
                     continue;
                 }
+                Ok(Err(error)) => {
+                    skipped = Some(if error.kind() == io::ErrorKind::InvalidData {
+                        Skip::InvalidOutput
+                    } else {
+                        Skip::Failed
+                    });
+                    continue;
+                }
+                Ok(Ok(text)) => text,
+            };
+            let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+            if text.contains('\0') || (!body.trim().is_empty() && text.trim().is_empty()) {
+                skipped = Some(Skip::InvalidOutput);
+                continue;
+            }
+            if text == body {
+                *report.unchanged.entry(item.name.clone()).or_default() += 1;
+            } else {
                 let mut formatted = text.to_owned();
                 if proposal.starts_with('\u{feff}') {
                     formatted.insert(0, '\u{feff}');
                 }
                 *proposal = formatted;
                 *report.successes.entry(item.name.clone()).or_default() += 1;
-                return Ok(());
             }
+            return Ok(());
         }
-        report.skipped += usize::from(attempted);
+        if let Some(reason) = skipped {
+            *report.skipped.entry(reason).or_default() += 1;
+        }
         Ok(())
     }
 }
@@ -204,12 +265,17 @@ struct Program {
     search_path: OsString,
 }
 
-impl Formatter {
-    // Ignore relative PATH entries and executables from the workspace. Keep
-    // the symlink name at launch (rustup selects its tool using argv[0]).
-    fn executable(&self, workspace: &Path) -> Option<Program> {
+/// A snapshot of eligible search directories for a single check. Looks up
+/// executable files without spawning a child or invoking a shell.
+pub struct FormatterSearch {
+    root: PathBuf,
+    dirs: Vec<PathBuf>,
+    search_path: OsString,
+}
+
+impl FormatterSearch {
+    pub fn new(workspace: &Path) -> Option<Self> {
         let root = workspace.canonicalize().ok()?;
-        let program = PathBuf::from(self.command.first()?);
         let path = std::env::var_os("PATH").unwrap_or_default();
         let search = std::env::split_paths(&path);
         // Finder-launched apps often have only the system PATH.
@@ -225,11 +291,28 @@ impl Formatter {
             .filter_map(|dir| dir.canonicalize().ok())
             .filter(|dir| !dir.starts_with(&root))
             .collect();
+        let search_path = std::env::join_paths(&dirs).ok()?;
+        Some(Self {
+            root,
+            dirs,
+            search_path,
+        })
+    }
+
+    /// Presence only. Execution still needs a fresh lookup and shell permission.
+    pub fn available(&self, command: &str) -> bool {
+        self.resolve(command).is_some()
+    }
+
+    // Ignore relative PATH entries and executables from the workspace. Keep
+    // the symlink name at launch (rustup selects its tool using argv[0]).
+    fn resolve(&self, command: &str) -> Option<Program> {
+        let program = PathBuf::from(command);
         let usable = |path: &Path| {
             let Ok(canonical) = path.canonicalize() else {
                 return false;
             };
-            if canonical.starts_with(&root) || !canonical.is_file() {
+            if canonical.starts_with(&self.root) || !canonical.is_file() {
                 return false;
             }
             #[cfg(unix)]
@@ -265,15 +348,23 @@ impl Formatter {
             if program.components().count() != 1 {
                 return None;
             }
-            dirs.iter()
+            self.dirs
+                .iter()
                 .map(|dir| dir.join(&program))
                 .find(|p| usable(p))?
         };
         Some(Program {
             physical: selected.canonicalize().ok()?,
             path: selected,
-            search_path: std::env::join_paths(dirs).ok()?,
+            search_path: self.search_path.clone(),
         })
+    }
+}
+
+impl Formatter {
+    fn executable(&self, workspace: &Path) -> Option<Program> {
+        // Never reuse a status snapshot for approval or launch.
+        FormatterSearch::new(workspace)?.resolve(self.command.first()?)
     }
 
     async fn run(
@@ -378,7 +469,10 @@ impl Formatter {
                     .read_to_end(&mut bytes)
                     .await?;
                 if bytes.len() > MAX_BYTES {
-                    return Err(io::Error::other("formatter output too large"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "formatter output too large",
+                    ));
                 }
             }
             Ok::<_, io::Error>(())
@@ -390,7 +484,10 @@ impl Formatter {
         if in_place {
             let meta = std::fs::symlink_metadata(&file)?;
             if !meta.is_file() || meta.len() > MAX_BYTES as u64 {
-                return Err(io::Error::other("invalid formatter output"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid formatter output",
+                ));
             }
             let mut options = tokio::fs::OpenOptions::new();
             options.read(true);
@@ -404,9 +501,13 @@ impl Formatter {
                 .await?;
         }
         if bytes.len() > MAX_BYTES {
-            return Err(io::Error::other("formatter output too large"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "formatter output too large",
+            ));
         }
-        String::from_utf8(bytes).map_err(|_| io::Error::other("invalid formatter output"))
+        String::from_utf8(bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid formatter output"))
     }
 }
 
@@ -423,5 +524,43 @@ impl Drop for Group {
                 libc::killpg(id, libc::SIGKILL);
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn formatter_presence_uses_the_execution_filters_and_ignores_the_workspace() {
+    let root = tempfile::tempdir().unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let search = FormatterSearch::new(root.path()).unwrap();
+    assert!(search.available(exe.to_str().unwrap()));
+    assert!(!search.available("./formatter"));
+    assert!(!search.available(""));
+    assert!(!search.available(root.path().to_str().unwrap()));
+    assert!(!FormatterSearch::new(exe.parent().unwrap())
+        .unwrap()
+        .available(exe.to_str().unwrap()));
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir().unwrap();
+        let local = root.path().join("local-formatter");
+        let alias = outside.path().join("outside");
+        std::fs::write(&local, "tool").unwrap();
+        std::os::unix::fs::symlink(&local, &alias).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!search.available(alias.to_str().unwrap()));
+        let plain = outside.path().join("not-executable");
+        std::fs::write(&plain, "tool").unwrap();
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!search.available(plain.to_str().unwrap()));
+    }
+    #[cfg(windows)]
+    {
+        assert!(search.available(exe.with_extension("").to_str().unwrap()));
+        let outside = tempfile::tempdir().unwrap();
+        let script = outside.path().join("formatter.cmd");
+        std::fs::write(&script, "@echo off").unwrap();
+        assert!(!search.available(script.to_str().unwrap()));
     }
 }

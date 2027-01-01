@@ -2,9 +2,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { setAgent, setModel } from '../contract';
 import { effortOwner } from '../lib/effortSelection';
 import {
-  applySelection, baseModel, ownsSelection, sameSelectionOwner, type ModelSelection,
+  applySelection, baseModel, fallbackSelection, hasModelFallback, ownsSelection, sameSelectionOwner, type ModelSelection,
 } from '../lib/modelSelection';
-import { stateFromSnapshot } from '../lib/workbench';
+import { stateFromSessionDetail, stateFromSnapshot } from '../lib/workbench';
 import { CHILD_SESSION_ID, model, session, SESSION_ID_2, snapshot, userMessage } from './fixtures';
 
 const invoke = vi.hoisted(() => vi.fn());
@@ -24,6 +24,7 @@ const board = stateFromSnapshot(custom);
 const { target, mode } = effortOwner(board);
 const choice: ModelSelection = {
   request: { kind: 'model', model: 'override' }, target, mode, baseModel: baseModel(board), restoring: false,
+  sessionCreatedAt: parent.created_at,
 };
 const changed = { ...custom, agent: 'build', base_model_id: 'override', session: { ...parent, model_id: 'override' } };
 
@@ -78,6 +79,36 @@ describe('model and primary selection', () => {
       { session: null }, { workspace_path: '/other' }, { base_model_id: parent.model_id },
       { busy: true }, { running_session_ids: [child.id] },
     ]) expect(applySelection(board, choice, { ...changed, ...patch })).toBe(board);
+  });
+
+  it('binds the switch to the original session even if the same ID is reused', () => {
+    const reused = { ...parent, created_at: parent.created_at + 1 };
+    const live = { ...board, activeSession: reused };
+    const stale = { ...changed, session: { ...reused, model_id: 'override' } };
+    expect(sameSelectionOwner(board, live)).toBe(false);
+    expect(ownsSelection(live, choice)).toBe(false);
+    expect(applySelection(board, choice, stale)).toBe(board);
+    expect(applySelection(live, choice, stale)).toBe(live);
+    expect(ownsSelection(board, { ...choice, sessionCreatedAt: null })).toBe(false);
+    const mixed = { ...board, sessions: [reused, other] };
+    expect(applySelection(mixed, choice, changed).sessions[0]).toBe(reused);
+  });
+
+  it('checks the unique route on both sides of ordinary choices and saved presets', () => {
+    const selected = changed.models[1];
+    const provider = selected.provider;
+    const substitute = { ...selected, provider: 'replacement' };
+    const preset = { slot: 2 as const, modelId: selected.id, provider, effort: null };
+    for (const pending of [choice, { ...choice, request: { ...choice.request, provider } },
+      { ...choice, request: { kind: 'model' as const, model: selected.id, preset } }]) {
+      for (const models of [[selected, selected], [selected, substitute], [substitute, selected]]) {
+        expect(ownsSelection({ ...board, models }, pending)).toBe(false);
+        expect(applySelection(board, pending, { ...changed, models })).toBe(board);
+      }
+      expect(applySelection(board, pending, { ...changed, models: [substitute] })).toBe(board);
+      const refreshed = { ...selected, context_window: 8192 };
+      expect(applySelection(board, pending, { ...changed, models: [refreshed] }).models).toEqual([refreshed]);
+    }
   });
 
   it('locks model, agent and effort changes across multiple worker levels on send and reply', () => {
@@ -149,4 +180,81 @@ it('binds a picker selection to its displayed provider across catalog changes an
   expect(applySelection(board, pending, { ...changed, models: [replacement] })).toBe(board);
   expect(applySelection(board, pending, { ...changed, models: [] })).toBe(board);
   expect(applySelection(board, pending, changed).agent).toBe('build');
+});
+
+describe('resuming a chat with an unavailable saved model', () => {
+  const saved = session({ model_id: 'gateway/removed-model' });
+  const displayed = model();
+  const source = snapshot({
+    agent: 'build', model_id: displayed.id, base_model_id: displayed.id,
+    session: saved, sessions: [saved, other], models: [displayed],
+  });
+  const live = stateFromSnapshot(source);
+  const detail = {
+    session: saved, model_id: displayed.id, mode: saved.mode, agent: 'build', messages: [],
+    busy: false, running_session_id: null, reasoning_effort: null, reasoning_variants: [],
+  };
+
+  it('requires a known base model on snapshots and an explicit Build choice on session details', () => {
+    expect(hasModelFallback(live)).toBe(true);
+    expect(hasModelFallback(stateFromSessionDetail(live, detail))).toBe(true);
+    for (const agent of [undefined, 'coach']) {
+      expect(hasModelFallback(stateFromSessionDetail(live, { ...detail, agent }))).toBe(false);
+    }
+    for (const patch of [
+      { agent: undefined }, { agent: 'coach' }, { base_model_id: undefined }, { base_model_id: 'another' },
+      { session: null }, { session: { ...saved, parent_id: other.id } }, { session: { ...saved, created_at: 0 } },
+      { session: { ...saved, model_id: ' ' } }, { session: { ...saved, model_id: displayed.id } },
+      { sessions: [saved, saved] }, { sessions: [{ ...saved, created_at: saved.created_at - 1 }] },
+      { models: [] }, { models: [displayed, model({ id: saved.model_id })] }, { models: [displayed, displayed] },
+      { models: [displayed, { ...displayed, provider: 'duplicate' }] }, { models: [{ ...displayed, provider: '' }] },
+      { busy: true }, { running_session_ids: [saved.id] },
+    ]) expect(hasModelFallback(stateFromSnapshot({ ...source, ...patch }))).toBe(false);
+  });
+
+  it('requires a fresh explicit receipt to save a displayed fallback', () => {
+    const request = { kind: 'model' as const, model: displayed.id, provider: displayed.provider };
+    const fallback = fallbackSelection(live, request);
+    const proof = { created_at: saved.created_at, saved_model: saved.model_id, provider: displayed.provider };
+    expect(fallback).toEqual(proof);
+    const pending: ModelSelection = {
+      request, fallback, target: effortOwner(live).target, mode: live.mode,
+      baseModel: saved.model_id, sessionCreatedAt: saved.created_at, restoring: false,
+    };
+    expect(ownsSelection(live, pending)).toBe(true);
+    const preset = { provider: displayed.provider, modelId: displayed.id, effort: null };
+    for (const stale of [
+      { fallback: undefined }, { restoring: true }, { fallback: { ...proof, saved_model: 'elsewhere' } },
+      { fallback: { ...proof, provider: 'other' } }, { fallback: { ...proof, created_at: saved.created_at + 1 } },
+      { request: { ...request, model: saved.model_id } }, { request: { ...request, preset } },
+      { request: { ...request, provider: undefined } }, { request: { kind: 'agent' as const, agent: 'build' } },
+    ]) expect(ownsSelection(live, { ...pending, ...stale })).toBe(false);
+    const reply = snapshot({ base_model_id: displayed.id });
+    for (const stale of [
+      { session: saved }, { sessions: [saved] }, { sessions: [parent, parent] }, { agent: undefined },
+      { session: { ...parent, created_at: saved.created_at + 1 } }, { base_model_id: undefined },
+      { models: [{ ...displayed, provider: 'other' }] },
+    ]) expect(applySelection(live, pending, { ...reply, ...stale })).toBe(live);
+    for (const stale of [
+      { modelFallback: undefined }, { models: [displayed, model({ id: saved.model_id })] },
+      { activeSession: { ...saved, created_at: saved.created_at + 1 } }, { streamingTurnId: 'sent' },
+    ]) expect(ownsSelection({ ...live, ...stale }, pending)).toBe(false);
+    const confirmed = applySelection(live, pending, reply);
+    expect(confirmed.activeSession?.model_id).toBe(displayed.id);
+    expect(confirmed.sessions.map((row) => row.model_id)).toEqual([displayed.id, other.model_id]);
+    expect(hasModelFallback(confirmed)).toBe(false);
+    expect(fallbackSelection(confirmed, request)).toBeUndefined();
+  });
+
+  it('drops the notice when the displayed chat, catalog, agent or turn changes', () => {
+    for (const patch of [
+      { activeSession: { ...saved, created_at: 42 } }, { activeSessionId: other.id }, { workspacePath: '/elsewhere' },
+      { modelId: 'another' }, { agent: 'coach' }, { activeSession: { ...saved, model_id: 'other' } },
+      { models: [displayed, displayed] }, { models: [displayed, model({ id: saved.model_id })] },
+      { models: [{ ...displayed, provider: 'another' }] }, { busy: true }, { cancelling: true },
+      { runningSessionIds: [child.id], sessions: [saved, child] }, { streamingTurnId: 'started' },
+    ]) expect(hasModelFallback({ ...live, ...patch })).toBe(false);
+    expect(hasModelFallback({ ...live, runningSessionIds: [other.id] })).toBe(true);
+    expect(hasModelFallback({ ...live, activeSession: { ...saved, title: 'Same chat renamed' } })).toBe(true);
+  });
 });

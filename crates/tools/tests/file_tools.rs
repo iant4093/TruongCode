@@ -6595,6 +6595,8 @@ async fn formatter_failures_never_commit_partial_output_and_approval_denial_stop
         .await
         .unwrap();
     assert!(output.content.contains("Formatting skipped"));
+    assert!(output.content.contains("The formatter timed out."));
+    assert_eq!(output.content.matches("Formatting skipped").count(), 1);
     assert!(!output.content.contains("private"));
     assert_eq!(h.read_fixture("safe.txt"), "original");
     assert_eq!(h.permissions.requests().len(), 6);
@@ -6602,17 +6604,21 @@ async fn formatter_failures_never_commit_partial_output_and_approval_denial_stop
         test_formatter("fail"),
         test_formatter("uppercase"),
     ]));
-    write
+    let result = write
         .execute(json!({"path":"fallback.txt","content":"fallback"}), &h.ctx)
         .await
         .unwrap();
+    assert!(result.content.contains("Formatted 1 file with uppercase."));
+    assert!(!result.content.contains("skipped") && !result.content.contains("failed"));
     assert_eq!(h.read_fixture("fallback.txt"), "FALLBACK");
     h.permissions.deny_target_containing("[formatter ");
     let before = h.permissions.requests().len();
-    write
+    let result = write
         .execute(json!({"path":"denied.txt","content":"original"}), &h.ctx)
         .await
         .unwrap();
+    assert!(result.content.contains("Formatting was not authorized."));
+    assert!(!result.content.contains("fail"));
     assert_eq!(h.permissions.requests().len(), before + 2);
     let prompts = h.permissions.requests();
     let (action, target) = prompts.last().unwrap();
@@ -6620,6 +6626,78 @@ async fn formatter_failures_never_commit_partial_output_and_approval_denial_stop
     assert!(target.contains("[formatter fail on .txt]"));
     assert!(!target.contains("formatter_child_process"));
     assert_eq!(h.read_fixture("denied.txt"), "original");
+}
+
+#[tokio::test]
+async fn formatter_reports_only_the_final_safe_reason_for_each_file() {
+    use opencode_tools::formatter::Formatters;
+    let h = Harness::new(AgentMode::Build);
+    let mut missing = test_formatter("private");
+    missing.command[0] = h
+        .resolve("private-missing.exe")
+        .to_string_lossy()
+        .into_owned();
+    for (index, (mode, reason)) in [
+        (None, "No eligible formatter executable was found."),
+        (Some("fail"), "The formatter failed."),
+        (Some("empty"), "The formatter returned unusable output."),
+        (Some("large"), "The formatter returned unusable output."),
+        (Some("binary"), "The formatter returned unusable output."),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = format!("safe-{index}.txt");
+        let mut commands: Vec<_> = mode.into_iter().map(test_formatter).collect();
+        commands.push(missing.clone());
+        let result = WriteTool::new()
+            .with_formatters(Formatters::new(commands))
+            .execute(json!({"path":path,"content":"keep"}), &h.ctx)
+            .await
+            .unwrap();
+        assert_eq!(h.read_fixture(&path), "keep");
+        assert!(result.content.contains(reason), "{}", result.content);
+        assert_eq!(result.content.matches("Formatting skipped").count(), 1);
+        assert!(!result.content.contains("private"));
+        assert!(!result.content.contains("formatter_child_process"));
+    }
+    assert_eq!(
+        h.permissions
+            .requests()
+            .iter()
+            .filter(|(a, _)| *a == PermissionAction::Shell)
+            .count(),
+        4
+    );
+}
+
+#[tokio::test]
+async fn formatter_patch_groups_changed_unchanged_and_unavailable_files() {
+    use opencode_tools::formatter::Formatters;
+    let h = Harness::new(AgentMode::Build);
+    let mut missing = test_formatter("private");
+    missing.extensions = vec!["xyz".into()];
+    missing.command[0] = h
+        .resolve("private-missing.exe")
+        .to_string_lossy()
+        .into_owned();
+    let result = ApplyPatchTool::new()
+        .with_formatters(Formatters::new(vec![test_formatter("uppercase"),missing]))
+        .execute(json!({"patch":"*** Begin Patch\n*** Add File: a.txt\n+hello\n*** Add File: b.txt\n+HELLO\n*** Add File: c.xyz\n+one\n*** Add File: d.xyz\n+two\n*** Add File: e.md\n+skip\n*** End Patch"}), &h.ctx)
+        .await
+        .unwrap();
+    assert!(result.content.contains("Formatted 1 file with uppercase."));
+    assert!(result.content.contains("uppercase left 1 file unchanged."));
+    assert!(result
+        .content
+        .contains("Formatting skipped for 2 files. No eligible formatter executable was found."));
+    assert_eq!(result.content.matches("Formatting skipped").count(), 1);
+    assert!(!result.content.contains("private"));
+    assert_eq!(h.read_fixture("a.txt"), "HELLO\n");
+    assert_eq!(h.read_fixture("b.txt"), "HELLO\n");
+    assert_eq!(h.read_fixture("c.xyz"), "one\n");
+    assert_eq!(h.read_fixture("d.xyz"), "two\n");
+    assert_eq!(h.read_fixture("e.md"), "skip\n");
 }
 
 #[tokio::test]

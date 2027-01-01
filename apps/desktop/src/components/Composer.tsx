@@ -517,6 +517,7 @@ function ComposerImpl({
   workspaceAccessBlocked,
   onWorkspaceAccess,
   modelId,
+  modelFallback,
   models,
   modelBusy,
   modelPickerOpen,
@@ -644,6 +645,7 @@ function ComposerImpl({
   workspaceAccessBlocked?: string;
   onWorkspaceAccess?: () => void;
   modelId: string;
+  modelFallback?: boolean;
   models: readonly ModelDto[];
   /** True while `set_model` is rebuilding the runtime. */
   modelBusy: boolean;
@@ -1182,6 +1184,7 @@ function ComposerImpl({
   const local = !!setup || !!review;
   const draftInfo = useMemo(() => local ? null : longDraft(value), [value, local]);
   const sizeId = useId();
+  const fallbackId = modelFallback ? sizeId + '-model-fallback' : undefined;
   const pasteOwner = useMemo(() => ({}), [fileMentionOwner, workspacePath, sessionId]);
   const pasteShortcut = useMemo(() => !Object.keys(keymap.byChord).some(
     chord => chord === 'Mod+Shift+V' || chord.startsWith('Mod+Shift+V '),
@@ -3797,6 +3800,7 @@ function ComposerImpl({
           data-native-size={nativeSize || undefined}
           aria-describedby={[
             draftInfo ? sizeId : null,
+            fallbackId,
             media?.blocked || media?.warning ? mediaId : null,
             changeHint ? listId + '-changed' : null,
             mentionEmpty ? listId + '-empty' : null,
@@ -3975,6 +3979,12 @@ function ComposerImpl({
             <Undo2 size={13} aria-hidden="true" />
             Undo dictation
           </button>
+        )}
+        {fallbackId && (
+          <div id={fallbackId} className="composer-mcp-hint" role="status">
+            <Cpu size={14} aria-hidden="true" />
+            <span className="composer-media-warning">Saved model unavailable. Check the model below before sending.</span>
+          </div>
         )}
         {agentMissing && (
           <div className="composer-mcp-hint" role="status">
@@ -4155,6 +4165,7 @@ function ComposerImpl({
               aria-expanded={modelPickerOpen}
               aria-label={`Model: ${modelLabel}`}
               aria-description={modelId || undefined}
+              aria-describedby={fallbackId}
               aria-keyshortcuts={ariaShortcuts?.pickModel}
               title={modelId ? modelLabel + ' · ' + modelId : 'No model selected'}
               data-testid="composer-model-button"

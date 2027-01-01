@@ -219,15 +219,18 @@ export function reviewPatchWarningSuffix(summary: ReviewPatchSummary): string {
   return parts.length > 0 ? ` (${parts.join(', ')})` : '';
 }
 
-/** Success toast after copying: `Patch copied.` (plus honest warnings). */
-export function reviewPatchCopiedToast(summary: ReviewPatchSummary): string {
-  return `Patch copied${reviewPatchWarningSuffix(summary)}.`;
+// A review can omit entire paths even when every loaded section is complete.
+// Its scope is separate from the counters for the sections actually returned.
+export function reviewPatchCopiedToast(summary: ReviewPatchSummary, partial = false): string {
+  return `${partial ? 'Partial patch' : 'Patch'} copied${reviewPatchWarningSuffix(summary)}.`;
 }
 
 /** Success toast after export: `Patch saved to <basename>.` (+ warnings). */
 export function reviewPatchSavedToast(
   savedPath: string,
   summary: ReviewPatchSummary,
+  partial = false,
 ): string {
-  return `Patch saved to ${exportPathBasename(savedPath)}${reviewPatchWarningSuffix(summary)}.`;
+  const label = partial ? 'Partial patch' : 'Patch';
+  return `${label} saved to ${exportPathBasename(savedPath)}${reviewPatchWarningSuffix(summary)}.`;
 }

@@ -642,6 +642,51 @@ it('shows line ending only paths but copies and exports complete original patche
   } finally { copy.mockRestore(); }
 });
 
+it.each([
+  { omission: 'review limit', count: 2, truncated: true },
+  { omission: 'missing path', count: 3, truncated: false },
+])('identifies a partial patch after a $omission without relabeling a complete file', async ({ count, truncated }) => {
+  const exact = 'diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-prior\r\n+reviewed a.txt\n';
+  const copy = vi.spyOn(clipboard, 'copyToClipboard').mockResolvedValue(true);
+  const receipts: string[] = [];
+  const stop = subscribeToasts((_, text) => receipts.push(text));
+  native.invoke.mockResolvedValueOnce({ ...source, line_ending_patches: { 'a.txt': exact },
+    totals: { ...source.totals, files: count, truncated } });
+  try {
+    await render();
+    const allCopy = '[data-testid="review-copy-patch"]';
+    const fileCopy = '.review-copy-file-patch';
+    for (const [selector, verb] of [[allCopy, 'Copy'], [allExport, 'Export']] as const) {
+      const action = container.querySelector<HTMLButtonElement>(selector)!;
+      expect(action.getAttribute('aria-label')).toBe(verb + ' partial patch');
+      expect(action.title).toContain('partial patch from the loaded changes');
+      expect(action.getAttribute('aria-describedby')).toBe('review-truncation review-line-endings');
+    }
+    expect(container.querySelector('#review-truncation')?.textContent).toContain('The patch covers only loaded changes.');
+    await click(allCopy);
+    expect(copy.mock.calls[0]?.[0]).toBe(exact + 'diff --git a/b.txt b/b.txt\n' + files[1]!.diff);
+    native.invoke.mockResolvedValueOnce(saveTicket).mockResolvedValueOnce({ ...saved, files: 2 });
+    await click(allExport);
+    await click(fileCopy);
+    expect(copy.mock.calls[1]?.[0]).toBe(exact);
+    await click(fileExport);
+    expect(approvals()).toEqual([
+      ['prepare_review_export', { reviewTicket, scope: { kind: 'all' } }],
+      ['prepare_review_export', { reviewTicket, scope: { kind: 'file', path: 'a.txt' } }],
+    ]);
+    expect(receipts).toEqual([
+      'Partial patch copied.', 'Partial patch saved to review.patch.', 'Patch copied.', 'Patch saved to review.patch.',
+    ]);
+    await render({ refreshKey: 1 });
+    expect(container.querySelector('#review-truncation')).toBeNull();
+    expect(container.querySelector(allCopy)?.getAttribute('aria-label')).toBe('Copy patch');
+    expect(container.querySelector(allExport)?.getAttribute('aria-describedby')).toBeNull();
+  } finally {
+    stop();
+    copy.mockRestore();
+  }
+});
+
 it('keeps an omitted exact patch unavailable while the smaller content diff stays readable', async () => {
   native.invoke.mockResolvedValueOnce({ ...source,
     files: [{ ...files[0], truncated: true }],

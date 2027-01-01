@@ -210,6 +210,16 @@ pub struct EffortTarget {
     pub model: String,
 }
 
+/// Explicitly adopt the displayed fallback for this chat only. An older
+/// picker sending the same model without this receipt remains a no-op.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelFallback {
+    pub created_at: i64,
+    pub saved_model: String,
+    pub provider: String,
+}
+
 /// A manual summary may send the entire transcript to a provider. Match
 /// both the underlying session and any effective primary agent override.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
@@ -425,6 +435,16 @@ impl EffortTarget {
         let model = runtime.effective_model_for_agent(&state.agent);
         if Self::current(state, runtime, model.id) != *self {
             return Err("The chat changed. Choose the model or agent again.".to_owned());
+        }
+        Ok(())
+    }
+
+    /// A second window can change the stored mode, model or primary while
+    /// this window still displays the old selector. Drafts have no stored row.
+    fn check_picker(&self, state: &Inner, runtime: &Runtime) -> Result<(), String> {
+        self.check(state, runtime)?;
+        if self.session_id.is_some() && state.reviewed_primary(runtime).is_none() {
+            return Err(DISPLAY_CHANGED.to_owned());
         }
         Ok(())
     }
@@ -1554,6 +1574,23 @@ fn runtime_fits_session(runtime: &Runtime, session: &SessionRecord, agent: &str)
     }
     session.model_id == runtime.model.id
         || runtime.loaded.catalog.model(&session.model_id).is_none()
+}
+
+const MISSING_PROVIDER: &str =
+    "The saved model's provider is missing. Choose a model in this chat before sending.";
+
+/// Broken routes can be inspected and repaired from the transcript. Do not
+/// treat viewing the chat as permission to send it to another provider.
+fn check_saved_provider(runtime: &Runtime, session: &SessionRecord) -> Result<(), String> {
+    if session.workspace_path == runtime.workspace_key
+        && matches!(
+            runtime.loaded.resolve_model(&session.model_id),
+            Err(ConfigError::UnknownProvider { .. })
+        )
+    {
+        return Err(MISSING_PROVIDER.to_owned());
+    }
+    Ok(())
 }
 
 const DISPLAY_CHANGED: &str = "The chat changed. Open it again.";
@@ -3627,6 +3664,9 @@ impl AppRuntime {
                 return Err(goal::STALE.into());
             }
             require_primary(existing.as_ref())?;
+            if let Some(row) = existing.as_ref().filter(|_| command_route.is_none()) {
+                check_saved_provider(&runtime, row)?;
+            }
             // A target id can refer to the visible chat. In that case
             // selected_target has already read a newer row than the user saw.
             if ordinary
@@ -3793,7 +3833,11 @@ impl AppRuntime {
             }
         }
         let built = match self
-            .build_preferred(&workspace, Some(plan.model_id.clone()), plan.mode)
+            .build_preferred(
+                &workspace,
+                Some(plan.model_id.clone()),
+                ChatStart::Turn(plan.mode),
+            )
             .await
         {
             Ok(runtime) => runtime,
@@ -6087,6 +6131,7 @@ impl AppRuntime {
                 .map_err(|_| changed())?
                 .ok_or_else(changed)?;
             let before = target.check(&state)?;
+            check_saved_provider(&runtime, &before)?;
             let runner = state.runner.clone().ok_or("No active chat.")?;
             (runner, runtime, before, revision)
         };
@@ -8064,6 +8109,60 @@ impl AppRuntime {
         .await
     }
 
+    /// One user-requested executable lookup. Never run a formatter as a
+    /// probe or hold the state lock across filesystem operations.
+    pub async fn formatter_status(
+        &self,
+        workspace_path: &str,
+    ) -> Result<crate::dto::FormatterStatus, String> {
+        use crate::dto::{FormatterPresence, FormatterStatus};
+        const STALE: &str = "The workspace or its settings changed. Check again.";
+        const UNAVAILABLE: &str = "Could not check formatters. Try again.";
+        let runtime = self.require_runtime().await?;
+        if runtime.workspace_key != workspace_path {
+            return Err(STALE.to_owned());
+        }
+        let root = runtime.workspace_root.clone();
+        let settings = &runtime.loaded.config.formatters;
+        let total = settings.len();
+        let rules = settings
+            .iter()
+            .take(128)
+            .map(|rule| {
+                (
+                    rule.command.first().cloned(),
+                    FormatterPresence {
+                        name: rule.name.clone(),
+                        extensions: rule.extensions.iter().take(48).cloned().collect(),
+                        extension_count: rule.extensions.len(),
+                        found: false,
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let probe = tokio::task::spawn_blocking(move || {
+            let search = opencode_tools::formatter::FormatterSearch::new(&root)?;
+            let entries = rules
+                .into_iter()
+                .map(|(command, mut entry)| {
+                    entry.found = command.is_some_and(|name| search.available(&name));
+                    entry
+                })
+                .collect();
+            Some(FormatterStatus { total, entries })
+        });
+        let result = tokio::time::timeout(std::time::Duration::from_secs(8), probe)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+            .ok_or_else(|| UNAVAILABLE.to_owned())?;
+        if !Arc::ptr_eq(&runtime, &self.require_runtime().await?) {
+            return Err(STALE.to_owned());
+        }
+        Ok(result)
+    }
+
     /// Toggle the global post-edit formatter selection without discarding
     /// custom entries. A project may opt out but cannot enable a program.
     pub async fn set_format_on_edit(&self, enabled: bool) -> Result<SettingsOverview, String> {
@@ -8712,7 +8811,7 @@ impl AppRuntime {
         target: Option<EffortTarget>,
     ) -> Result<WorkspaceSnapshot, String> {
         let requested = parse_reasoning_effort_arg(effort)?;
-        let expected = {
+        let (expected, review) = {
             let state = self.inner.lock().await;
             require_primary(state.session.as_ref())?;
             let runtime = match &state.runtime {
@@ -8730,11 +8829,24 @@ impl AppRuntime {
             if state.retired
                 || state.transitioning
                 || state.display_switching
-                || target.as_ref().is_some_and(|expected| *expected != current)
+                || target
+                    .as_ref()
+                    .is_some_and(|owner| owner.check_picker(&state, &runtime).is_err())
             {
                 return Err(EFFORT_CHANGED.to_owned());
             }
             current.ensure_idle(&state)?;
+            let review = target
+                .as_ref()
+                .map(|_| {
+                    agent_model::Review::capture(
+                        &runtime,
+                        state.session.as_ref(),
+                        Some(&state.agent),
+                        &CommandOverrides::default(),
+                    )
+                })
+                .transpose()?;
             if let Some(value) = requested {
                 if !effective_model.reasoning_efforts().contains(&value) {
                     return Err(format!(
@@ -8762,7 +8874,7 @@ impl AppRuntime {
                 drop(state);
                 return self.snapshot().await;
             }
-            current
+            (current, review)
         };
         self.begin_scoped_idle_transition(&[], EFFORT_BUSY).await?;
         let mut rollback = None;
@@ -8772,7 +8884,9 @@ impl AppRuntime {
             let (mode, agent) = {
                 let state = self.inner.lock().await;
                 let model = runtime.effective_model_for_agent(&state.agent);
-                if EffortTarget::current(&state, &runtime, model.id) != expected {
+                if EffortTarget::current(&state, &runtime, model.id) != expected
+                    || review.is_some() && expected.check_picker(&state, &runtime).is_err()
+                {
                     return Err(EFFORT_CHANGED.to_owned());
                 }
                 expected.ensure_idle(&state)?;
@@ -8811,6 +8925,19 @@ impl AppRuntime {
                     drop(state);
                     retire_runtime(Some(new_bridge), Some(new_runtime)).await;
                     return Err("the TruongCode runtime has been shut down".to_owned());
+                }
+                if let Some(review) = &review {
+                    // The rebuild rereads both the catalog and agent definitions.
+                    // A matching model ID alone does not identify the same route.
+                    if expected.check_picker(&state, &runtime).is_err()
+                        || !review.confirm(
+                            &new_runtime, state.session.as_ref(), Some(&agent), None, false,
+                        ).is_ok_and(|selected| selected == agent)
+                    {
+                        drop(state);
+                        retire_runtime(Some(new_bridge), Some(new_runtime)).await;
+                        return Err(EFFORT_CHANGED.to_owned());
+                    }
                 }
                 if let Some(session) = state.session.as_ref()
                     .filter(|_| !new_runtime.loaded.config.project_effort)
@@ -8902,7 +9029,7 @@ impl AppRuntime {
                 None => return Err(state.unavailable_error()),
             };
             if let Some(expected) = &target {
-                expected.check(&state, &runtime)?;
+                expected.check_picker(&state, &runtime)?;
                 expected
                     .ensure_idle(&state)
                     .map_err(|_| AGENT_BUSY_ERROR.to_owned())?;
@@ -9018,6 +9145,83 @@ impl AppRuntime {
         self.switch_model(model_id, preset, target, None).await
     }
 
+    /// Pin the already active route only for the reviewed chat. Keep the
+    /// working runtime, global defaults and visible reasoning choice.
+    pub(crate) async fn confirm_model_fallback(
+        &self,
+        model_id: &str,
+        target: &EffortTarget,
+        fallback: &ModelFallback,
+    ) -> Result<WorkspaceSnapshot, String> {
+        const STALE: &str = "The chat or model changed. Reopen Models and choose again.";
+        {
+            let mut state = self.inner.lock().await;
+            if state.retired
+                || state.transitioning
+                || state.display_switching
+                || state.agent != DEFAULT_AGENT_ID
+                || state.mode == AgentMode::Explore
+            {
+                return Err(STALE.to_owned());
+            }
+            state.check_worktree_removal()?;
+            let runtime = state
+                .runtime
+                .as_ref()
+                .cloned()
+                .ok_or_else(|| state.unavailable_error())?;
+            target.check(&state, &runtime)?;
+            target
+                .ensure_idle(&state)
+                .map_err(|_| "Finish the running turn before switching models.".to_owned())?;
+            let session = state
+                .reviewed_primary(&runtime)
+                .ok_or_else(|| STALE.to_owned())?;
+            if fallback.created_at <= 0
+                || session.created_at != fallback.created_at
+                || session.model_id != fallback.saved_model
+                || session.model_id == model_id
+                || runtime.model.id != model_id
+                || runtime.model.provider != fallback.provider
+            {
+                return Err(STALE.to_owned());
+            }
+            let chosen = runtime
+                .loaded
+                .resolve_model(model_id)
+                .map_err(|_| STALE.to_owned())?;
+            if chosen.model != &runtime.model
+                || !opencode_tui::runtime::catalog_fallback_current(
+                    &runtime.loaded,
+                    chosen,
+                    &session.model_id,
+                )
+            {
+                return Err(ROUTE_CHANGED.to_owned());
+            }
+            if let Some(message) = chosen.model.retirement_notice() {
+                return Err(message);
+            }
+
+            // No await between ownership validation and installation. The
+            // repository rechecks the saved model, owner and primary agent
+            // in the same transaction as the change.
+            let effort = runtime.chat_effort(Some(&session), &state.agent, &runtime.model);
+            let updated = runtime
+                .repository
+                .select_session_model_for(&session, model_id, effort, Some(&state.agent))
+                .map_err(|_| STALE.to_owned())?;
+            state.runner = Some(Arc::new(build_runner(
+                &runtime,
+                &updated,
+                &state.agent,
+                state.mode,
+            )));
+            state.session = Some(updated);
+        }
+        self.snapshot().await
+    }
+
     async fn switch_model(
         &self,
         model_id: &str,
@@ -9040,7 +9244,7 @@ impl AppRuntime {
                     .runtime
                     .as_ref()
                     .ok_or_else(|| state.unavailable_error())?;
-                expected.check(&state, runtime)?;
+                expected.check_picker(&state, runtime)?;
                 expected
                     .ensure_idle(&state)
                     .map_err(|_| "Finish the running turn before switching models.".to_owned())?;
@@ -9092,7 +9296,7 @@ impl AppRuntime {
                 require_primary(state.session.as_ref())?;
                 state.check_display_owner(&runtime)?;
                 if let Some(expected) = &target {
-                    expected.check(&state, &runtime)?;
+                    expected.check_picker(&state, &runtime)?;
                     expected.ensure_idle(&state)
                         .map_err(|_| "Finish the running turn before switching models.".to_owned())?;
                 }
@@ -9175,6 +9379,11 @@ impl AppRuntime {
             }
             let active_session = {
                 let state = self.inner.lock().await;
+                if target.as_ref().is_some_and(|owner| owner.check_picker(&state, &runtime).is_err()) {
+                    drop(state);
+                    new_runtime.shutdown().await;
+                    return Err(DISPLAY_CHANGED.to_owned());
+                }
                 if approval.is_some_and(|setup| setup.check(self, &state).is_err()) {
                     drop(state);
                     new_runtime.shutdown().await;
@@ -10440,6 +10649,7 @@ impl AppRuntime {
             if !target.matches(&state, &runtime, &session) {
                 return Err(changed());
             }
+            check_saved_provider(&runtime, &session)?;
             let runner = match state.runner.clone().filter(|runner| !runner.is_cancelled()) {
                 Some(runner) => runner,
                 None => {
@@ -10783,6 +10993,19 @@ impl AppRuntime {
     pub(crate) async fn snapshot_with_turn(
         &self,
     ) -> Result<(WorkspaceSnapshot, Option<Uuid>), String> {
+        self.project_snapshot(task_replay::Audience::Desktop).await
+    }
+
+    pub(crate) async fn paired_snapshot_with_turn(
+        &self,
+    ) -> Result<(WorkspaceSnapshot, Option<Uuid>), String> {
+        self.project_snapshot(task_replay::Audience::Paired).await
+    }
+
+    async fn project_snapshot(
+        &self,
+        audience: task_replay::Audience,
+    ) -> Result<(WorkspaceSnapshot, Option<Uuid>), String> {
         let (
             runtime,
             session,
@@ -10822,7 +11045,7 @@ impl AppRuntime {
             )
         };
         let (session, messages, stale) = match session {
-            Some(expected) => match task_replay::visible(&runtime, &expected)? {
+            Some(expected) => match task_replay::project(&runtime, &expected, audience)? {
                 Some(mut prepared) => {
                     // Keep this runner's mode on refresh even if another
                     // client has changed the saved mode in the meantime.
@@ -11057,6 +11280,13 @@ impl AppRuntime {
         .await
         {
             Ok(runtime) => Ok(runtime),
+            // A hidden chat may be in another workspace. Its own loaded
+            // catalog is authoritative even if the display looks current.
+            Err(RuntimeError::Config(ConfigError::UnknownProvider { .. }))
+                if matches!(mode, ChatStart::Turn(_)) =>
+            {
+                Err(MISSING_PROVIDER.to_owned())
+            }
             Err(RuntimeError::Config(
                 ConfigError::UnknownModel { .. } | ConfigError::UnknownProvider { .. },
             )) => build_runtime(
@@ -11939,6 +12169,7 @@ fn windows_launcher_directory(current: &Path, exe: Option<&Path>, system: Option
 #[derive(Clone, Copy)]
 enum ChatStart {
     Selected(AgentMode),
+    Turn(AgentMode),
     Fresh(AgentMode),
 }
 
@@ -11958,7 +12189,7 @@ async fn build_runtime(
 ) -> Result<Runtime, RuntimeError> {
     let start = start.into();
     let mode = match start {
-        ChatStart::Selected(mode) | ChatStart::Fresh(mode) => mode,
+        ChatStart::Selected(mode) | ChatStart::Fresh(mode) | ChatStart::Turn(mode) => mode,
     };
     let mut runtime_options = RuntimeOptions::new(workspace_root)
         .with_mode(mode)
@@ -11986,7 +12217,7 @@ async fn build_runtime(
         runtime_options = runtime_options.with_state_root(state_root.clone());
     }
     let mut runtime = match start {
-        ChatStart::Selected(_) => Runtime::build(runtime_options).await?,
+        ChatStart::Selected(_) | ChatStart::Turn(_) => Runtime::build(runtime_options).await?,
         ChatStart::Fresh(_) => Runtime::build_fresh_chat(runtime_options).await?,
     };
     runtime.enable_context_estimates();

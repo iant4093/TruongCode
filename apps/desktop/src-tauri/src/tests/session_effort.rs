@@ -278,6 +278,169 @@ fn picker_target(snapshot: &crate::dto::WorkspaceSnapshot) -> crate::app::Effort
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirmed_single_model_fallback_repairs_only_the_reviewed_session_and_survives_restart() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let path = fixture.paths.model_catalog.as_ref().unwrap();
+    let both = std::fs::read_to_string(path).unwrap();
+    let single = both.rsplit_once("[[models]]").unwrap().0;
+    std::fs::write(path, single).unwrap();
+    let project = std::fs::read_to_string(&fixture.paths.project_config)
+        .unwrap()
+        .replace(CHEAP_MODEL, TEST_MODEL);
+    std::fs::write(&fixture.paths.project_config, &project).unwrap();
+    let global = std::fs::read(&fixture.paths.global_config).ok();
+    let (app, _) = start_runtime(&fixture).await;
+    let prior = app.new_session().await.unwrap().session;
+    let workspace = app.bootstrap().await.unwrap().workspace_path;
+    let repo = SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    let saved = repo
+        .create_session(&opencode_storage::repository::NewSession::new(
+            workspace,
+            CHEAP_MODEL,
+        ))
+        .unwrap();
+    app.load_session(&saved.id.to_string()).await.unwrap();
+    let snapshot = app.bootstrap().await.unwrap();
+    assert_eq!(snapshot.model_id, TEST_MODEL);
+    assert_eq!(snapshot.base_model_id, TEST_MODEL);
+    assert_eq!(snapshot.models.len(), 1);
+    assert_eq!(snapshot.session.as_ref().unwrap().model_id, CHEAP_MODEL);
+
+    let host = crate::with_commands(mock_builder())
+        .build(mock_context_with_updater_plugin())
+        .unwrap();
+    host.manage(Arc::clone(&app));
+    let view = WebviewWindowBuilder::new(&host, "main", Default::default())
+        .build()
+        .unwrap();
+    let mut args = json!({"modelId": TEST_MODEL, "target": {
+        "session_id": saved.id, "workspace": saved.workspace_path,
+        "agent": "build", "model": TEST_MODEL
+    }});
+    let old = invoke_ipc(&view, "set_model", args.clone()).unwrap();
+    assert_eq!(old["session"]["model_id"], CHEAP_MODEL);
+    args["fallback"] = json!({
+        "saved_model": CHEAP_MODEL, "created_at": saved.created_at, "provider": "anthropic"
+    });
+    for (field, value) in [
+        ("saved_model", json!("another")),
+        ("created_at", json!(saved.created_at + 1)),
+        ("provider", json!("other-provider")),
+    ] {
+        let mut stale = args.clone();
+        stale["fallback"][field] = value;
+        assert!(invoke_ipc(&view, "set_model", stale).is_err());
+    }
+    let mut missing = args.clone();
+    missing.as_object_mut().unwrap().remove("target");
+    assert!(invoke_ipc(&view, "set_model", missing).is_err());
+    let mut preset = args.clone();
+    preset["preset"] = json!({"workspace": saved.workspace_path, "session_id":saved.id, "provider":"anthropic", "effort":"default"});
+    assert!(invoke_ipc(&view, "set_model", preset).is_err());
+
+    // A catalog refresh may restore the original target, or change the
+    // destination without changing the ID. Both require a fresh decision.
+    for changed in [
+        both.clone(),
+        single.replace(&provider.base_url, "http://127.0.0.1:1"),
+    ] {
+        std::fs::write(path, changed).unwrap();
+        assert!(invoke_ipc(&view, "set_model", args.clone()).is_err());
+    }
+    assert_eq!(
+        repo.get_session(saved.id).unwrap().unwrap().model_id,
+        CHEAP_MODEL
+    );
+    std::fs::write(path, single).unwrap();
+    let fixed = invoke_ipc(&view, "set_model", args.clone()).unwrap();
+    assert_eq!(fixed["session"]["model_id"], TEST_MODEL);
+    assert_eq!(fixed["session"]["created_at"], saved.created_at);
+    assert_eq!(fixed["model_id"], TEST_MODEL);
+    assert_eq!(fixed["base_model_id"], TEST_MODEL);
+    assert_eq!(fixed["agent"], "build");
+    assert!(invoke_ipc(&view, "set_model", args).is_err());
+    assert_eq!(
+        repo.get_session(prior.id).unwrap().unwrap().model_id,
+        TEST_MODEL
+    );
+    assert_eq!(std::fs::read(&fixture.paths.global_config).ok(), global);
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.project_config).unwrap(),
+        project
+    );
+    app.shutdown().await;
+    let (restarted, _) = start_runtime(&fixture).await;
+    let restored = restarted.load_session(&saved.id.to_string()).await.unwrap();
+    assert_eq!(restored.session.model_id, TEST_MODEL);
+    assert_eq!(restored.model_id, TEST_MODEL);
+    assert_eq!(provider.request_count(), 0);
+    restarted.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_fallback_expires_if_another_window_changes_the_chat_before_confirmation() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let (app, _) = start_runtime(&fixture).await;
+    let first = app.new_session().await.unwrap();
+    let workspace = app.bootstrap().await.unwrap().workspace_path;
+    let repo = SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    let saved = repo
+        .create_session(&opencode_storage::repository::NewSession::new(
+            workspace,
+            "missing-model",
+        ))
+        .unwrap();
+    app.load_session(&saved.id.to_string()).await.unwrap();
+    let before = app.bootstrap().await.unwrap();
+    assert_eq!(before.model_id, TEST_MODEL);
+    let target = picker_target(&before);
+    let fallback = crate::app::ModelFallback {
+        created_at: saved.created_at,
+        saved_model: saved.model_id.clone(),
+        provider: "anthropic".into(),
+    };
+    repo.set_session_agent(saved.id, Some("other")).unwrap();
+    assert!(app
+        .confirm_model_fallback(TEST_MODEL, &target, &fallback)
+        .await
+        .is_err());
+    assert_eq!(
+        repo.get_session_agent(saved.id).unwrap().as_deref(),
+        Some("other")
+    );
+    repo.set_session_agent(saved.id, None).unwrap();
+
+    app.load_session(&first.session.id.to_string())
+        .await
+        .unwrap();
+    assert!(app
+        .confirm_model_fallback(TEST_MODEL, &target, &fallback)
+        .await
+        .is_err());
+    assert_eq!(
+        repo.get_session(saved.id).unwrap().unwrap().model_id,
+        saved.model_id
+    );
+    app.load_session(&saved.id.to_string()).await.unwrap();
+
+    repo.update_session_model(saved.id, CHEAP_MODEL).unwrap();
+    assert!(app
+        .confirm_model_fallback(TEST_MODEL, &target, &fallback)
+        .await
+        .is_err());
+    assert_eq!(
+        repo.get_session(saved.id).unwrap().unwrap().model_id,
+        CHEAP_MODEL
+    );
+    assert_eq!(provider.request_count(), 0);
+    app.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delayed_model_and_agent_picks_cannot_follow_another_tab_or_replace_a_new_primary() {
     let provider = MockProvider::start(vec![]).await;
     let fixture = WorkspaceFixture::new(&provider.base_url);
@@ -396,6 +559,179 @@ async fn paired_effort_keeps_the_custom_agent_and_combined_picks_are_all_or_noth
         Some(ReasoningEffort::High)
     );
     assert!(provider.requests().is_empty());
+    app.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn targeted_effort_never_adopts_an_edited_endpoint_for_the_same_model_id() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    enable_reasoning_catalog(&fixture, &provider.base_url);
+    let (app, _) = start_runtime(&fixture).await;
+    app.new_session().await.unwrap();
+    let displayed = app.bootstrap().await.unwrap();
+    let target = picker_target(&displayed);
+    let before = std::fs::read(&fixture.paths.global_config).ok();
+    let catalog = fixture.paths.model_catalog.as_ref().unwrap();
+    let prior = std::fs::read(catalog).unwrap();
+    write_reasoning_models(catalog, "http://127.0.0.1:1");
+    let result = app
+        .set_reasoning_effort_for(Some("high"), Some(target.clone()))
+        .await;
+    assert!(
+        result.is_err(),
+        "a picker cannot approve a different endpoint"
+    );
+    assert_eq!(std::fs::read(&fixture.paths.global_config).ok(), before);
+    assert_eq!(
+        app.bootstrap().await.unwrap().reasoning_effort,
+        displayed.reasoning_effort
+    );
+    std::fs::write(catalog, prior).unwrap();
+    let updated = app
+        .set_reasoning_effort_for(Some("high"), Some(target))
+        .await
+        .unwrap();
+    assert_eq!(updated.reasoning_effort, Some(ReasoningEffort::High));
+    assert_eq!(provider.request_count(), 0);
+    app.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn targeted_pickers_refuse_the_mode_another_window_changed_in_storage() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    enable_reasoning_catalog(&fixture, &provider.base_url);
+    write_custom_agent(
+        &fixture,
+        "critic",
+        "---\ndescription: Review drafts\nmode: primary\n---\nCheck the details.\n",
+    );
+    let (app, _) = start_runtime(&fixture).await;
+    let id = app.new_session().await.unwrap().session.id;
+    let displayed = app.bootstrap().await.unwrap();
+    let target = picker_target(&displayed);
+    let before = std::fs::read(&fixture.paths.global_config).ok();
+    let repo = SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    repo.update_session_mode(id, AgentMode::Plan).unwrap();
+    assert!(app
+        .set_reasoning_effort_for(Some("high"), Some(target.clone()))
+        .await
+        .is_err());
+    assert!(app
+        .set_agent_for("critic", Some(target.clone()))
+        .await
+        .is_err());
+    assert!(app
+        .set_model_for(CHEAP_MODEL, None, Some(target.clone()))
+        .await
+        .is_err());
+    assert_eq!(std::fs::read(&fixture.paths.global_config).ok(), before);
+    let row = repo.get_session(id).unwrap().unwrap();
+    assert_eq!(row.mode, AgentMode::Plan);
+    assert_eq!(row.model_id, TEST_MODEL);
+    assert_eq!(repo.get_session_agent(id).unwrap(), None);
+    repo.update_session_mode(id, displayed.mode).unwrap();
+    let updated = app
+        .set_model_for(CHEAP_MODEL, None, Some(target))
+        .await
+        .unwrap();
+    assert_eq!(updated.model_id, CHEAP_MODEL);
+    assert_eq!(provider.request_count(), 0);
+    app.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn broken_saved_provider_keeps_history_readable_until_the_user_confirms_a_replacement() {
+    let provider = MockProvider::start(vec![]).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    let path = fixture.paths.model_catalog.as_ref().unwrap();
+    let catalog = std::fs::read_to_string(path).unwrap();
+    let single = catalog.rsplit_once("[[models]]").unwrap().0;
+    let broken = format!("{single}\n[[models]]\nid = 'old-route'\nprovider = 'PRIVATE_PROVIDER'\ncontext_window = 4096\nmax_output = 512\n");
+    std::fs::write(path, &broken).unwrap();
+    let project = std::fs::read_to_string(&fixture.paths.project_config)
+        .unwrap()
+        .replace(CHEAP_MODEL, TEST_MODEL);
+    std::fs::write(&fixture.paths.project_config, &project).unwrap();
+    let global = std::fs::read(&fixture.paths.global_config).ok();
+    let (app, _) = start_runtime(&fixture).await;
+    let workspace = app.bootstrap().await.unwrap().workspace_path;
+    let repo = SqliteRepository::open(import_file_path(&fixture)).unwrap();
+    let saved = repo
+        .create_session(
+            &opencode_storage::repository::NewSession::new(&workspace, "old-route")
+                .with_title("Prior chat"),
+        )
+        .unwrap();
+    repo.append_message(&opencode_core::Message::text(
+        saved.id,
+        opencode_core::Role::User,
+        "PRIVATE_PROMPT",
+        saved.created_at + 1,
+    ))
+    .unwrap();
+    let history = repo.load_messages(saved.id).unwrap();
+    let selected = app.load_session(&saved.id.to_string()).await.unwrap();
+    assert_eq!(selected.session.model_id, "old-route");
+    assert_eq!(selected.model_id, TEST_MODEL);
+    assert_eq!(selected.messages.len(), 1);
+    let snapshot = app.bootstrap().await.unwrap();
+    assert_eq!(snapshot.models.len(), 1);
+    let target = picker_target(&snapshot);
+    let fallback = crate::app::ModelFallback {
+        created_at: saved.created_at,
+        saved_model: saved.model_id.clone(),
+        provider: "anthropic".into(),
+    };
+    let title = crate::app::TitleTarget {
+        session_id: saved.id,
+        created_at: Some(saved.created_at),
+        workspace,
+        title: saved.title.clone(),
+    };
+    for error in [
+        app.send_prompt("PRIVATE_FOLLOWUP").await.unwrap_err(),
+        app.generate_title(title).await.unwrap_err(),
+        app.compact_now().await.unwrap_err(),
+    ] {
+        assert!(
+            error.contains("provider") && error.contains("model"),
+            "{error}"
+        );
+        assert!(!error.contains("PRIVATE_"));
+    }
+    for stale in [
+        single.to_owned(),
+        broken.replace("PRIVATE_PROVIDER", "another-absent-provider"),
+        broken.replace("PRIVATE_PROVIDER", "anthropic"),
+        broken.replace("4096", "8192"),
+        format!("{broken}\n[[models]]\nid = 'old-route'\nprovider = 'anthropic'\ncontext_window = 4096\nmax_output = 512\n"),
+    ] {
+        std::fs::write(path, stale).unwrap();
+        assert!(app.confirm_model_fallback(TEST_MODEL, &target, &fallback).await.is_err());
+        assert_eq!(repo.get_session(saved.id).unwrap().unwrap().model_id, "old-route");
+    }
+    std::fs::write(path, &broken).unwrap();
+    let updated = app
+        .confirm_model_fallback(TEST_MODEL, &target, &fallback)
+        .await
+        .unwrap();
+    assert_eq!(updated.session.unwrap().model_id, TEST_MODEL);
+    assert_eq!(
+        repo.get_session(saved.id).unwrap().unwrap().model_id,
+        TEST_MODEL
+    );
+    assert_eq!(repo.load_messages(saved.id).unwrap(), history);
+    assert_eq!(provider.request_count(), 0);
+    assert_eq!(std::fs::read(&fixture.paths.global_config).ok(), global);
+    assert_eq!(
+        std::fs::read_to_string(&fixture.paths.project_config).unwrap(),
+        project
+    );
     app.shutdown().await;
     provider.shutdown().await;
 }

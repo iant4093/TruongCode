@@ -144,9 +144,37 @@ pub fn catalog_route_current(
     paths: &ConfigPaths,
     reviewed: opencode_integrations::config::ResolvedModel<'_>,
 ) -> bool {
+    catalog_route_matches(paths, reviewed, None)
+}
+
+/// Reconfirm the selected route and the reason the saved route is missing
+/// together. A restored or edited entry invalidates the fallback shown.
+pub fn catalog_fallback_current(
+    loaded: &LoadedConfig,
+    reviewed: opencode_integrations::config::ResolvedModel<'_>,
+    missing: &str,
+) -> bool {
+    !missing.trim().is_empty()
+        && catalog_route_matches(&loaded.paths, reviewed, Some((loaded, missing)))
+}
+
+fn catalog_route_matches(
+    paths: &ConfigPaths,
+    reviewed: opencode_integrations::config::ResolvedModel<'_>,
+    fallback: Option<(&LoadedConfig, &str)>,
+) -> bool {
+    use opencode_integrations::config::resolve_model;
     offline_catalog(paths).is_some_and(|catalog| {
-        opencode_integrations::config::resolve_model(&catalog, &reviewed.model.id)
-            .is_ok_and(|current| current == reviewed)
+        resolve_model(&catalog, &reviewed.model.id).is_ok_and(|current| current == reviewed)
+            && fallback.is_none_or(|(loaded, id)| {
+                use ConfigError::{UnknownModel, UnknownProvider};
+                loaded.catalog.model(id) == catalog.model(id)
+                    && matches!(
+                        (loaded.resolve_model(id), resolve_model(&catalog, id)),
+                        (Err(UnknownModel { .. }), Err(UnknownModel { .. }))
+                            | (Err(UnknownProvider { .. }), Err(UnknownProvider { .. }))
+                    )
+            })
     })
 }
 

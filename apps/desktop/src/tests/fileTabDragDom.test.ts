@@ -283,3 +283,83 @@ it.each(['owner', 'workspace', 'overlay', 'inert', 'stale', 'lostpointercapture'
   expect(strip.querySelector('[data-drop], [data-moving]')).toBeNull();
   expect(window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }))).toBe(true);
 });
+
+it('reveals the selected viewer tab locally on shrink and respects Find, drag, suspension and manual scroll', () => {
+  const field = document.createElement('input');
+  strip.after(field);
+  field.value = 'needle';
+  field.focus();
+  field.setSelectionRange(1, 5, 'backward');
+  let width = 237;
+  Object.defineProperty(strip, 'clientWidth', { get: () => width });
+  strip.getBoundingClientRect = () => new DOMRect(0, 0, width, 32);
+  const cell = strip.children[2] as HTMLElement;
+  const scrollPage = vi.fn();
+  cell.scrollIntoView = scrollPage;
+  const callbacks: Array<() => void> = [];
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(notify: () => void) { callbacks.push(notify); }
+    observe() {}
+    disconnect() {}
+  });
+  try {
+    const owner = { ...tabs, active: 'notes.md' };
+    render(owner);
+    const notify = callbacks.at(-1)!;
+    const clipped = () => cell.getBoundingClientRect().right - width;
+    expect(clipped()).toBeLessThanOrEqual(1);
+    const initial = strip.scrollLeft;
+    render(owner, true);
+    width = 181;
+    notify();
+    expect(strip.scrollLeft).toBe(initial);
+    render(owner);
+    expect(clipped()).toBeLessThanOrEqual(1);
+    origin.dataset.moving = 'true';
+    const left = strip.scrollLeft;
+    width = 141;
+    notify();
+    expect(strip.scrollLeft).toBe(left);
+    delete origin.dataset.moving;
+    container.setAttribute('inert', '');
+    notify();
+    expect(strip.scrollLeft).toBe(left);
+    container.removeAttribute('inert');
+    notify();
+    expect(clipped()).toBeLessThanOrEqual(1);
+    strip.scrollLeft = 20;
+    strip.dispatchEvent(new Event('scroll'));
+    width = 113;
+    notify();
+    expect(strip.scrollLeft).toBe(20);
+    expect(document.activeElement).toBe(field);
+    expect([field.selectionStart, field.selectionEnd, field.selectionDirection]).toEqual([1, 5, 'backward']);
+    expect(scrollPage).not.toHaveBeenCalled();
+    expect(action).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it('retires an edge frame before a changed strip or a fresh drag can receive it', () => {
+  Object.defineProperties(strip, { clientWidth: { value: 300 }, scrollWidth: { value: 700 } });
+  const frames: FrameRequestCallback[] = [];
+  vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback => frames.push(callback));
+  vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+  pointer('pointerdown', 150);
+  pointer('pointermove', 298);
+  expect(frames).toHaveLength(1);
+  strip.getBoundingClientRect = () => new DOMRect(0, 0, 285, 32);
+  pointer('pointerup', 275);
+  pointer('click', 275, { detail: 1 });
+  expect(action).not.toHaveBeenCalled();
+  expect(strip.querySelector('[data-drop], [data-moving]')).toBeNull();
+  pointer('pointerdown', 150);
+  pointer('pointermove', 23);
+  expect(strip.querySelector('[data-drop="before"]')).toBe(strip.children[0]);
+  frames[0](0);
+  expect(strip.scrollLeft).toBe(0);
+  expect(strip.querySelector('[data-drop="before"]')).toBe(strip.children[0]);
+  pointer('pointerup', 23);
+  expect(action).toHaveBeenCalledExactlyOnceWith({ type: 'move', path: 'tests/main.rs', to: 0 });
+});

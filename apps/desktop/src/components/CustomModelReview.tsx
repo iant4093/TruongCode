@@ -101,14 +101,26 @@ function SavedName({ model }: { model: SetupModel }) {
   </span>;
 }
 
+function SavedNames({ models, label }: { models: SetupModel[]; label: string }) {
+  if (!models.length) return null;
+  return (
+    <div className="onboarding-model-list gateway-models" role="region" tabIndex={0} aria-label={label}>
+      {models.map((model) => (
+        <div className="gateway-setting" key={model.id}><SavedName model={model} /></div>
+      ))}
+    </div>
+  );
+}
+
 function IncludeSaved({ saved, disabled, onInclude }: {
   saved: MissingModels;
   disabled: boolean;
   onInclude: (ids: string[]) => void;
 }) {
+  if (!saved.missing.length) return null;
   if (saved.issue) return <p role="status" className="muted onboarding-hint">{saved.issue}</p>;
   return <>
-    {saved.missing.some((model) => model.remote_id) && (
+    {(saved.aliases.length > 0 || saved.missing.some((model) => model.remote_id)) && (
       <p className="muted onboarding-hint">Uses gateway names in place of local aliases.</p>
     )}
     <button type="button" className="button" disabled={disabled}
@@ -122,16 +134,27 @@ export function SavedGatewayModels({ saved, onInclude }: {
   saved: MissingModels;
   onInclude: (ids: string[]) => void;
 }) {
+  const missing = saved.missing.length;
+  const aliases = saved.aliases.length;
+  const omitted = new Set(saved.missing);
+  const additional = saved.aliases.filter((model) => !omitted.has(model));
+  // One action is enough when correcting the aliases would include every model.
+  const canCorrect = aliases > 0 && (!missing || !!saved.issue || saved.corrected.length < saved.next.length);
   return (
     <div className="gateway-summary">
       <details>
-        <summary>{saved.missing.length} saved {saved.missing.length === 1 ? 'model' : 'models'} missing from this list</summary>
-        <div className="onboarding-model-list gateway-models" role="region" tabIndex={0} aria-label="Missing saved models">
-          {saved.missing.map((model) => (
-            <div className="gateway-setting" key={model.id}><SavedName model={model} /></div>
-          ))}
-        </div>
+        <summary>
+          {missing > 0 && <>{missing} saved {missing === 1 ? 'model' : 'models'} missing from this list</>}
+          {missing > 0 && aliases > 0 && ' · '}
+          {aliases > 0 && <>{aliases} local model {aliases === 1 ? 'ID' : 'IDs'} entered</>}
+        </summary>
+        <SavedNames label="Missing saved models" models={saved.missing} />
+        <SavedNames label="Duplicate local IDs" models={additional} />
       </details>
+      {canCorrect && <>
+        <p className="muted onboarding-hint">Replace local IDs and remove duplicates without adding omitted models.</p>
+        <button type="button" className="button" onClick={() => onInclude(saved.corrected)}>Use gateway names</button>
+      </>}
       <IncludeSaved saved={saved} disabled={false} onInclude={onInclude} />
     </div>
   );

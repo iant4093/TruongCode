@@ -1116,7 +1116,10 @@ export function SetupView({
     const bundledIds = info.providers.filter((entry) => !entry.custom).map((entry) => entry.id);
     const validation = validateCustomProvider(customDraft, bundledIds);
     const normalizedId = validation.normalizedId;
-    const missing = missingGatewayModels(existingCustom, validation.modelIds);
+    const saved = missingGatewayModels(existingCustom, validation.modelIds);
+    // A pasted local ID and the same discovery result can now coexist. Show
+    // conflicts immediately and recompute them when the provider ID changes.
+    const modelError = customErrors.modelIds || saved?.aliases.length ? validation.errors.modelIds : undefined;
     const defaultContext = Number(customDraft.contextWindowText.trim() || '128000');
     const reviewRows = validation.errors.contextWindow ? [] : gatewayRows(review, validation.modelIds, defaultContext);
     const reviewContext = existingCustom && !customDraft.contextWindowText.trim() ? undefined : defaultContext;
@@ -1282,19 +1285,19 @@ export function SetupView({
                 autoCapitalize="off"
                 autoCorrect="off"
                 disabled={busy}
-                aria-invalid={customErrors.modelIds ? 'true' : undefined}
-                aria-describedby="onboarding-custom-models-hint"
+                aria-invalid={modelError ? 'true' : undefined}
+                aria-describedby={modelError ? 'onboarding-custom-models-hint onboarding-models-error' : 'onboarding-custom-models-hint'}
               />
               <p id="onboarding-custom-models-hint" className="muted onboarding-hint">
                 One per line or comma-separated. The first becomes your global default model.
                 {existingCustom && <> <strong>This replaces the saved model list. Include every model you want to keep.</strong></>}
               </p>
-              {customErrors.modelIds && (
-                <p className="onboarding-field-error" role="alert">
-                  {customErrors.modelIds}
+              {modelError && (
+                <p className="onboarding-field-error" role="alert" id="onboarding-models-error">
+                  {modelError}
                 </p>
               )}
-              {missing && <SavedGatewayModels saved={missing} onInclude={includeSavedModels} />}
+              {saved && <SavedGatewayModels saved={saved} onInclude={includeSavedModels} />}
               <GatewayModels
                 key={JSON.stringify([fromProject, reconfigure])}
                 draft={customDraft}

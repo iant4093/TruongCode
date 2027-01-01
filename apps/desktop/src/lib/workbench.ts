@@ -72,6 +72,7 @@ import {
   upsertSession,
 } from './sessions';
 import { activeSteer, hydrateSteer, type Steering } from './steering';
+import { captureModelFallback, type ModelFallback } from './modelSelection';
 
 /** Everything the workbench renders for the active workspace. */
 export interface WorkbenchState extends TodoView {
@@ -80,6 +81,7 @@ export interface WorkbenchState extends TodoView {
   pendingEstimate?: PendingEstimate;
   workspacePath: string;
   modelId: string;
+  modelFallback?: ModelFallback;
   /** Pending chat selection before the active primary agent's override. */
   draftModelId?: string;
   mode: AgentMode;
@@ -1186,6 +1188,7 @@ export function stateFromSnapshot(
       snapshot.messages,
     ),
     modelId: snapshot.model_id,
+    modelFallback: captureModelFallback(snapshot.workspace_path, snapshot, snapshot.models),
     contextHistory: restoreContext(snapshot.session?.id ?? null, snapshot.messages, snapshot.models, snapshot.context_policy,
       sameSession && previous.activeSession?.id === snapshot.session?.id &&
         previous.activeSession?.parent_id === null && activeSession?.parent_id === null &&
@@ -1306,6 +1309,7 @@ export function stateFromSessionDetail(
     sessions: upsertSession(state.sessions, session),
     mode: detail.mode,
     modelId: detail.model_id,
+    modelFallback: captureModelFallback(state.workspacePath, detail, state.models),
     contextHistory: restoreContext(session.id, detail.messages, state.models, detail.context_policy),
     pendingEstimate: undefined,
     agent: detail.agent ?? 'build',

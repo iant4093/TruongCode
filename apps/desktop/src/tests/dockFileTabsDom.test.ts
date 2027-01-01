@@ -2,6 +2,7 @@
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
+import { getContextMenuRequest, hideContextMenu } from '../components/ContextMenu';
 import { DockFileTabs, type DockFileShortcut } from '../components/DockFileTabs';
 import { effectiveKeymap, resolveKeymapAction, type KeymapOverrides } from '../lib/keymap';
 
@@ -252,5 +253,402 @@ it.each([true, false])('reveals an offscreen path first and rejects a stale clos
   } finally {
     act(() => root.unmount());
     holder.remove();
+  }
+});
+
+it('keeps the roving dock label usable after zoom and resize without overriding a manual scroll', () => {
+  const holder = document.createElement('div');
+  const editor = document.createElement('input');
+  document.body.append(holder, editor);
+  const root = createRoot(holder);
+  const paths = ['a.ts', 'b.ts', 'c.ts'];
+  const preview = vi.fn(), close = vi.fn();
+  const render = (id: string) => act(() => root.render(createElement(DockFileTabs, {
+    current: paths[0], compact: false, preview, close,
+    tabs: { workspace: '/work', root: id, paths, active: paths[0], closed: [] },
+  })));
+  const callbacks: Array<() => void> = [];
+  const disconnect = vi.fn();
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(notify: () => void) { callbacks.push(notify); }
+    observe() {}
+    disconnect = disconnect;
+  });
+  try {
+    render('chat');
+    const strip = holder.querySelector<HTMLElement>('.dock-file-strip')!;
+    const labels = strip.querySelectorAll<HTMLButtonElement>('.dock-file-label');
+    let width = 211;
+    const scale = 1.2;
+    Object.defineProperty(strip, 'clientWidth', { get: () => width });
+    strip.getBoundingClientRect = () => new DOMRect(80, 0, width * scale, 28);
+    labels.forEach((label, i) => {
+      label.parentElement!.getBoundingClientRect = () =>
+        new DOMRect(80 + (i * 100.5 - strip.scrollLeft) * scale, 0, 100.5 * scale, 28);
+    });
+    const last = labels[2];
+    const clipped = () => last.parentElement!.getBoundingClientRect().right - strip.getBoundingClientRect().right;
+    function press(key: string) {
+      const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+      act(() => { document.activeElement!.dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(true);
+    }
+    act(() => labels[0].focus());
+    press('End');
+    expect(document.activeElement).toBe(last);
+    expect(clipped()).toBeLessThanOrEqual(1);
+    press('Enter');
+    expect(preview).toHaveBeenCalledExactlyOnceWith('c.ts');
+
+    editor.value = 'keep Find';
+    editor.focus();
+    editor.setSelectionRange(2, 7, 'backward');
+    const notify = callbacks.at(-1)!;
+    width = 167;
+    notify();
+    expect(clipped()).toBeLessThanOrEqual(1);
+    // A wheel moves before its scroll event. Neither this resize nor a
+    // new wrapper with the same tab identity may take the scroll back.
+    strip.scrollLeft = 0;
+    width = 151;
+    notify();
+    strip.dispatchEvent(new Event('scroll'));
+    render('chat');
+    expect(strip.scrollLeft).toBe(0);
+    expect(clipped()).toBeGreaterThan(100);
+    expect(document.activeElement).toBe(editor);
+    expect([editor.selectionStart, editor.selectionEnd, editor.selectionDirection]).toEqual([2, 7, 'backward']);
+    act(() => last.focus());
+    expect(clipped()).toBeLessThanOrEqual(1);
+    const before = strip.scrollLeft;
+    render('other');
+    width = 122;
+    notify();
+    expect(strip.scrollLeft).toBe(before);
+    callbacks.at(-1)!();
+    expect(clipped()).toBeLessThanOrEqual(1);
+    expect(close).not.toHaveBeenCalled();
+    expect(preview).toHaveBeenCalledOnce();
+  } finally {
+    act(() => root.unmount());
+    vi.unstubAllGlobals();
+    holder.remove();
+    editor.remove();
+  }
+  expect(disconnect).toHaveBeenCalledTimes(callbacks.length);
+});
+
+it('requires both plain primary clicks on the same live temporary label before Keep', () => {
+  const holder = document.createElement('section');
+  document.body.append(holder);
+  const root = createRoot(holder);
+  const tabs = { workspace: '/demo', root: 'chat', paths: ['kept.ts'], active: 'kept.ts', closed: [] };
+  const keep = vi.fn(), close = vi.fn(), preview = vi.fn();
+  let live = true;
+  const available = () => live;
+  const render = (owner = tabs, current = 'tmp.ts', compact = false, ready = true) =>
+    act(() => root.render(createElement(DockFileTabs, {
+      tabs: owner, current, compact, preview, close, keep: ready ? keep : undefined, available,
+    })));
+  const label = (i = 1) => holder.querySelectorAll<HTMLButtonElement>('.dock-file-label')[i];
+  function click(detail: number, options: MouseEventInit = {}, target = label(), type = 'click') {
+    act(() => { target.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, detail, ...options })); });
+  }
+  function finish(target = label(), options: MouseEventInit = {}) {
+    click(2, options, target);
+    click(2, options, target, 'dblclick');
+  }
+  try {
+    render();
+    expect(label().getAttribute('aria-description')).toContain('Keep');
+    finish();
+    click(1);
+    click(2, {}, label(), 'dblclick');
+    click(1, {}, label(0));
+    finish();
+    click(1);
+    finish(label(0));
+    for (const init of [{ ctrlKey: true }, { metaKey: true }, { altKey: true }, { shiftKey: true }, { button: 1 }]) {
+      click(1, init);
+      finish();
+      click(1);
+      finish(label(), init);
+      click(1);
+      click(2);
+      click(2, init, label(), 'dblclick');
+    }
+    for (const change of [
+      () => { render({ ...tabs, workspace: '/elsewhere' }); render(); },
+      () => { render({ ...tabs, root: 'other' }); render(); },
+      () => { render(tabs, 'new.ts'); render(); },
+      () => { render(tabs, 'tmp.ts', true); render(); },
+      () => { render(tabs, 'tmp.ts', false, false); render(); },
+      () => window.dispatchEvent(new Event('blur')),
+      () => window.dispatchEvent(new Event('contextmenu')),
+      () => document.dispatchEvent(new Event('visibilitychange')),
+      () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })),
+    ]) {
+      click(1);
+      change();
+      finish();
+    }
+    click(1);
+    live = false;
+    finish();
+    live = true;
+    click(1);
+    holder.setAttribute('inert', '');
+    finish();
+    holder.removeAttribute('inert');
+    click(1);
+    click(2);
+    live = false;
+    click(2, {}, label(), 'dblclick');
+    live = true;
+    expect(keep).not.toHaveBeenCalled();
+    preview.mockClear();
+    click(1);
+    expect(keep).not.toHaveBeenCalled();
+    finish();
+    finish();
+    expect(keep).toHaveBeenCalledOnce();
+    expect(preview).toHaveBeenCalledExactlyOnceWith('tmp.ts');
+    expect(close).not.toHaveBeenCalled();
+  } finally {
+    act(() => root.unmount());
+    holder.remove();
+  }
+});
+
+it('returns WebKit pointer Keep to the retained label without taking external focus', () => {
+  const holder = document.createElement('section');
+  const field = document.createElement('input');
+  document.body.append(holder, field);
+  const root = createRoot(holder);
+  const tabs = { workspace: '/demo', root: 'chat', paths: [], active: null, closed: [] };
+  const keep = vi.fn();
+  const focused = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  try {
+    act(() => root.render(createElement(DockFileTabs, {
+      tabs, current: 'tmp.ts', compact: false, preview: vi.fn(), close: vi.fn(), keep,
+    })));
+    const button = holder.querySelector<HTMLButtonElement>('.dock-file-keep')!;
+    const label = holder.querySelector('.dock-file-label');
+    function click() {
+      act(() => { button.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 })); });
+    }
+    field.focus();
+    click();
+    expect(document.activeElement).toBe(field);
+    field.blur();
+    focused.mockReturnValue(false);
+    click();
+    expect(document.activeElement).toBe(document.body);
+    focused.mockReturnValue(true);
+    click();
+    expect(document.activeElement).toBe(label);
+    expect(keep).toHaveBeenCalledTimes(3);
+  } finally {
+    focused.mockRestore();
+    act(() => root.unmount());
+    holder.remove();
+    field.remove();
+  }
+});
+
+it.each([true, false])('guards dock tab actions across owner, focus and shortcut changes (Mac %s)', isMac => {
+  const holder = document.createElement('div');
+  document.body.append(holder);
+  const root = createRoot(holder);
+  const tabs = { workspace: '/demo', root: 'chat', paths: ['a.ts', 'b.ts'], active: 'a.ts', closed: [] };
+  const keymap = effectiveKeymap({}, isMac);
+  const edit = vi.fn(), preview = vi.fn(), close = vi.fn(), search = vi.fn();
+  let live = true;
+  const available = () => live;
+  const render = (owner = tabs, keys = keymap) => act(() => root.render(createElement(DockFileTabs, {
+    tabs: owner, current: 'tmp.ts', compact: false, preview, close, edit, search, available, keymap: keys,
+  })));
+  const label = (i = 0) => holder.querySelectorAll<HTMLButtonElement>('.dock-file-label')[i];
+  const press = (key: string, init: KeyboardEventInit = {}, target = label()) => {
+    const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init });
+    act(() => { target.dispatchEvent(event); });
+    return event.defaultPrevented;
+  };
+  try {
+    render();
+    const first = label();
+    act(() => first.focus());
+    expect(first.getAttribute('aria-keyshortcuts')).toContain('Alt+ArrowRight');
+    expect(first.getAttribute('aria-keyshortcuts')).toContain('Shift+F10');
+    expect(first.getAttribute('aria-keyshortcuts')).not.toContain('Alt+ArrowLeft');
+    expect(label(2).hasAttribute('aria-haspopup')).toBe(false);
+    for (const init of [{ repeat: true }, { isComposing: true }, { keyCode: 229 }, { ctrlKey: true },
+      { shiftKey: true }, { metaKey: true }]) press('ArrowRight', { ...init, altKey: true });
+    press('ArrowLeft', { altKey: true });
+    press('ArrowRight', { altKey: true }, label(1));
+    expect(edit).not.toHaveBeenCalled();
+    expect(press('ArrowRight', { altKey: true })).toBe(true);
+    expect(edit).toHaveBeenCalledExactlyOnceWith({ type: 'move', path: 'a.ts', to: 1 }, first);
+    edit.mockClear();
+    render(tabs, { ...keymap, byChord: { ...keymap.byChord, 'Alt+ArrowRight': 'toggleFiles',
+      'Mod+K Shift+F10': 'commandPalette' } });
+    expect(first.getAttribute('aria-keyshortcuts')).toBe('Delete');
+    expect(press('ArrowRight', { altKey: true })).toBe(false);
+    expect(press('F10', { shiftKey: true })).toBe(false);
+    expect(getContextMenuRequest()).toBeNull();
+    render();
+    expect(press('ContextMenu')).toBe(true);
+    const request = getContextMenuRequest()!;
+    expect(request.anchor).toBe(first);
+    const items = request.sections.flatMap(section => section.items);
+    expect(items.map(x => x.id)).toEqual([
+      'open-list', 'closed-list', 'left', 'right', 'close', 'others', 'close-right', 'reopen',
+    ]);
+    expect(items.filter(x => x.enabled === false).map(x => x.id)).toEqual(['closed-list', 'left', 'reopen']);
+    render({ ...tabs, root: 'elsewhere' });
+    render();
+    expect(getContextMenuRequest()).toBeNull();
+    for (const item of items) act(() => { void item.onSelect(); });
+    expect(edit).not.toHaveBeenCalled();
+    expect(search).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
+    live = false;
+    press('F10', { shiftKey: true });
+    press('ArrowRight', { altKey: true });
+    expect(getContextMenuRequest()).toBeNull();
+    live = true;
+    act(() => label(2).focus());
+    press('ArrowLeft', { altKey: true }, label(2));
+    press('F10', { shiftKey: true }, label(2));
+    expect(getContextMenuRequest()).toBeNull();
+    render({ ...tabs, paths: ['a.ts', '../invalid.ts', 'b.ts'] });
+    act(() => label().focus());
+    press('ArrowRight', { altKey: true });
+    expect(label().hasAttribute('aria-haspopup')).toBe(false);
+    expect(edit).not.toHaveBeenCalled();
+    expect(preview).not.toHaveBeenCalled();
+  } finally {
+    act(() => { hideContextMenu(); root.unmount(); });
+    holder.remove();
+  }
+});
+
+it.each(['mouse', 'pen'])('reorders only a live saved dock label by %s without preview or focus changes', pointerType => {
+  const holder = document.createElement('section');
+  const field = document.createElement('input');
+  document.body.append(holder, field);
+  const root = createRoot(holder);
+  const paths = ['a/main.ts', 'b/main.ts', 'last.ts'];
+  const tabs = { workspace: '/demo', root: 'chat', active: paths[0], paths, closed: ['older.ts'] };
+  const preview = vi.fn(), edit = vi.fn(), keep = vi.fn(), close = vi.fn();
+  let live = true;
+  const available = () => live;
+  const render = (owner = tabs, current = 'tmp.ts', compact = false) => act(() =>
+    root.render(createElement(DockFileTabs, { tabs: owner, current, compact, available, edit, preview, close, keep })));
+  const label = (i: number) => holder.querySelectorAll<HTMLButtonElement>('.dock-file-label')[i];
+  const hit = Object.getOwnPropertyDescriptor(document, 'elementFromPoint');
+  try {
+    render();
+    let width = 400;
+    const strip = holder.querySelector<HTMLElement>('.dock-file-strip')!;
+    strip.getBoundingClientRect = () => new DOMRect(0, 0, width, 30);
+    for (let i = 0; i < 4; i++) {
+      label(i).parentElement!.getBoundingClientRect = () => new DOMRect(100 * i, 0, 100, 30);
+    }
+    Object.defineProperty(document, 'elementFromPoint', { configurable: true,
+      value: (x: number) => label(Math.floor(x / 100)) });
+    function pointer(type: string, x: number, init: PointerEventInit = {}, target = label(1)) {
+      const event = new PointerEvent(type, {
+        // jsdom recognizes pointer 1 as the active pointer for capture.
+        pointerId: 1, pointerType, isPrimary: true, button: 0,
+        buttons: type.endsWith('down') || type === 'pointermove' ? 1 : 0,
+        clientX: x, clientY: 12, detail: 1, bubbles: true, cancelable: true, ...init,
+      });
+      act(() => { target.dispatchEvent(event); });
+      return event;
+    }
+    const start = () => {
+      pointer('pointerdown', 145);
+      expect(pointer('mousedown', 145).defaultPrevented).toBe(true);
+      pointer('pointermove', 270);
+      expect(label(1).dataset.moving).toBe('true');
+      expect(label(2).parentElement!.dataset.drop).toBe('after');
+    };
+    const finish = (x = 270, init = {}) => {
+      pointer('pointerup', x, init);
+      pointer('click', x);
+      expect(strip.querySelector('[data-drop],[data-moving]')).toBeNull();
+    };
+    field.value = 'filter';
+    field.focus();
+    field.setSelectionRange(1, 4, 'backward');
+    start();
+    finish();
+    expect(edit).toHaveBeenCalledExactlyOnceWith({ type: 'move', path: paths[1], to: 2 }, label(1));
+    edit.mockClear();
+    for (const cancel of [
+      () => { render({ ...tabs, root: 'other' }); render(); },
+      () => { render({ ...tabs, workspace: '/alternate' }); render(); },
+      () => { render(tabs, 'tmp.ts', true); render(); },
+      () => { render(tabs, 'new.ts'); render(); },
+      () => window.dispatchEvent(new Event('blur')),
+      () => window.dispatchEvent(new Event('resize')),
+      () => document.dispatchEvent(new Event('visibilitychange')),
+      () => pointer('lostpointercapture', 270),
+      () => pointer('pointercancel', 270),
+      () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true })),
+      () => { live = false; },
+      () => { width = 330; },
+    ]) {
+      start();
+      cancel();
+      finish();
+      live = true;
+      width = 400;
+    }
+    const alt = vi.fn();
+    window.addEventListener('keydown', alt);
+    try {
+      const tap = () => new KeyboardEvent('keydown', { key: 'Alt', code: 'AltLeft', bubbles: true, cancelable: true });
+      start();
+      expect(field.dispatchEvent(tap())).toBe(true);
+      finish();
+      expect(alt).not.toHaveBeenCalled();
+      expect(field.dispatchEvent(tap())).toBe(true);
+      expect(alt).toHaveBeenCalledOnce();
+    } finally {
+      window.removeEventListener('keydown', alt);
+    }
+    start();
+    finish(350); // The temporary preview is outside the saved strip.
+    start();
+    finish(270, { shiftKey: true });
+    start();
+    finish(270, { buttons: 1 });
+    for (const init of [{ pointerType: 'touch' }, { altKey: true }, { ctrlKey: true }, { isPrimary: false }]) {
+      pointer('pointerdown', 145, init);
+      pointer('pointermove', 270, init);
+      pointer('pointerup', 270, init);
+    }
+    pointer('pointerdown', 350, {}, label(3));
+    pointer('pointermove', 120, {}, label(3));
+    pointer('pointerup', 120, {}, label(3));
+    expect(edit).not.toHaveBeenCalled();
+    expect(preview).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
+    expect(keep).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(field);
+    expect([field.selectionStart, field.selectionEnd, field.selectionDirection]).toEqual([1, 4, 'backward']);
+    pointer('pointerdown', 145);
+    pointer('pointerup', 146);
+    pointer('click', 146);
+    expect(preview).toHaveBeenCalledExactlyOnceWith(paths[1]);
+    expect(document.activeElement).toBe(label(1));
+  } finally {
+    act(() => root.unmount());
+    holder.remove();
+    field.remove();
+    if (hit) Object.defineProperty(document, 'elementFromPoint', hit);
+    else Reflect.deleteProperty(document, 'elementFromPoint');
   }
 });

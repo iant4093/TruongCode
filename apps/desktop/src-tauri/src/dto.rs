@@ -758,6 +758,22 @@ pub struct ProjectModelOverrides {
     pub general: bool,
 }
 
+/// Display-only snapshot. Executable paths, arguments and environment
+/// stay in the host, including when the lookup fails.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FormatterStatus {
+    pub total: usize,
+    pub entries: Vec<FormatterPresence>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FormatterPresence {
+    pub name: String,
+    pub extensions: Vec<String>,
+    pub extension_count: usize,
+    pub found: bool,
+}
+
 /// Settings overview returned by `get_settings_overview` / `set_permission` (T6.3).
 /// (T82 adds the `custom_agent_rows` list whose optional `temperature` is an
 /// `f32`, so the overview is `PartialEq` rather than `Eq`.)

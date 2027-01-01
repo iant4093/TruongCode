@@ -5410,6 +5410,80 @@ async fn agent_launch_preserves_automatic_recovery_and_explicit_build_replacemen
 }
 
 #[tokio::test]
+async fn broken_saved_provider_never_routes_history_to_the_default_or_forks_before_an_explicit_choice(
+) {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let server = MockCassetteServer::start(one_text_cassette(&env, "restored", "ready")).await;
+    env.write_models(server.base_url());
+    let catalog = std::fs::read_to_string(&env.models_path).unwrap();
+    std::fs::write(&env.models_path, format!(
+        "{catalog}\n[[models]]\nid = 'old-route'\nprovider = 'PRIVATE_PROVIDER'\ncontext_window = 2048\nmax_output = 256\n"
+    )).unwrap();
+    let db = env.repository();
+    let chat =
+        || NewSession::new(normalize_path(&env.workspace), "old-route").with_title("Existing");
+    let active = db.create_session(&chat()).unwrap();
+    let archived = db.create_session(&chat()).unwrap();
+    db.set_session_archived(archived.id, true).unwrap();
+    let archived_id = archived.id.to_string();
+    let before = db.list_sessions().unwrap();
+    let archives = db.session_archives().unwrap();
+    for flags in [
+        &["-c"][..],
+        &["--session", &archived_id],
+        &["--session", &archived_id, "--fork"],
+    ] {
+        let args = [&["run", "PRIVATE_DRAFT", "--json"][..], flags].concat();
+        let out = env.run_cli(&args, Some(TEST_API_KEY), None).await;
+        assert_eq!(
+            server.request_count(),
+            0,
+            "resume sent the prompt via the unrelated default"
+        );
+        assert_exit(&out, 1, "provider removed from an otherwise intact route");
+        assert!(out.stdout.is_empty());
+        let error = stderr_of(&out);
+        assert!(
+            error.contains("saved model") && error.contains("--model"),
+            "{error}"
+        );
+        for hidden in ["PRIVATE_DRAFT", "PRIVATE_PROVIDER", TEST_API_KEY] {
+            assert!(!error.contains(hidden));
+        }
+        assert_eq!(db.list_sessions().unwrap(), before);
+        assert_eq!(db.session_archives().unwrap(), archives);
+    }
+    let recovered = env
+        .run_cli(
+            &[
+                "run",
+                "--session",
+                &active.id.to_string(),
+                "--model",
+                TEST_MODEL,
+                "recover",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&recovered, 0, "explicit model recovery");
+    assert_eq!(server.request_count(), 1);
+    assert_eq!(server.recorded_requests()[0].json()["model"], TEST_MODEL);
+    assert_eq!(
+        db.get_session(active.id).unwrap().unwrap().model_id,
+        TEST_MODEL
+    );
+    assert_eq!(
+        db.get_session(archived.id).unwrap().unwrap().model_id,
+        "old-route"
+    );
+    assert_eq!(db.session_archives().unwrap(), archives);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn ambiguous_saved_or_default_model_cannot_route_a_turn_or_mutate_a_fork() {
     let env = TestEnv::new();
     env.write_project_config("ask");

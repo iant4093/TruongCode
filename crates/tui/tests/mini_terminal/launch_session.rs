@@ -178,6 +178,34 @@ fn terminal_missing_saved_model_and_stale_agent_are_private_on_both_screens() {
 }
 
 #[test]
+fn terminal_broken_saved_provider_stops_before_opening_or_forking_the_private_screen() {
+    for mode in ["tui", "mini"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut cmd, db, id) = saved(dir.path(), mode);
+        let path = dir.path().join("models.toml");
+        let mut models = fs::read_to_string(&path).unwrap();
+        models.push_str("\n[[models]]\nid = 'old-route'\nprovider = 'PRIVATE_PROVIDER'\ncontext_window = 2048\nmax_output = 256\n");
+        fs::write(path, models).unwrap();
+        db.update_session_model(id, "old-route").unwrap();
+        let before = db.list_sessions().unwrap();
+        let messages = db.load_messages(id).unwrap();
+        cmd.args(["--session", &id.to_string(), "--fork"]);
+        let mut term = Pty::attach(cmd, false);
+        wait_for_export_exit(&mut term, 1);
+        let text = String::from_utf8_lossy(&term.bytes);
+        assert!(
+            text.contains("saved model") && text.contains("--model"),
+            "{text}"
+        );
+        for private in [ENTER, "PRIVATE_PROVIDER", "RECENT_REPLY", "private_title"] {
+            assert!(!text.contains(private));
+        }
+        assert_eq!(db.list_sessions().unwrap(), before);
+        assert_eq!(db.load_messages(id).unwrap(), messages);
+    }
+}
+
+#[test]
 fn terminal_ambiguous_provider_does_not_open_or_fork_saved_history() {
     for mode in ["tui", "mini"] {
         let dir = tempfile::tempdir().unwrap();

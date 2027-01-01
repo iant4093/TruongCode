@@ -362,6 +362,8 @@ import {
   applySelection,
   draftSelection,
   baseModel,
+  fallbackSelection,
+  hasModelFallback,
   ownsSelection,
   sameSelectionOwner,
   selectionBusy,
@@ -421,7 +423,7 @@ import {
   type SourceQuoteChecks,
 } from './lib/sourceCommentQuotes';
 import {
-  adoptDraftFiles, changeFileTabs, filesForBoard, fileTabFocus, loadFileTabs, putFileTabs,
+  adoptDraftFiles, changeFileTabs, editDockFileTabs, filesForBoard, fileTabFocus, loadFileTabs, putFileTabs,
   recentFileMatches, rememberFilePosition, saveFileTabs, validTabPath,
   type FilePosition, type FileTabAction, type FileTabs,
 } from './lib/fileTabs';
@@ -3978,8 +3980,16 @@ export function App() {
         previous.board.agent !== next.board.agent || previous.board.mode !== next.board.mode ||
         reviewSource.current.dataset.reviewSourcePath !== next.fileViewerPath)) reviewSource.current = null;
     if (reviewSnapshot && !next.sourceSnapshot) next = retireSnapshot(next);
+    // Scoped file history is a child of the saved Files label that opened
+    // it. Keep that exact strip mounted through cancellation, never a pending
+    // read, replaced snapshot, workspace search or review-side source.
+    const dockPicker = next.quickOpenOpen && (next.quickOpenScope === 'open' || next.quickOpenScope === 'closed') &&
+      !reviewSnapshot && !!dockSource(next) && dockSource(next) === dockSource(previous) &&
+      next.sourceRead?.phase !== 'loading' && next.fileTabs === previous.fileTabs &&
+      next.filesWatchTick === previous.filesWatchTick && quickOpenReturnFocusRef.current?.isConnected &&
+      quickOpenReturnFocusRef.current.matches('#dock-panel-files .dock-file-tab:not([data-temporary]) .dock-file-label');
     if ((dockSource(next) || next.treePosition) && ((!dockTabOpen(next.workspaceDock, 'files') && !reviewSnapshot) || next.fileViewerOpen ||
-        next.quickOpenOpen || next.paletteOpen || !snapshotAllowed(next) || streamDocumentHidden() ||
+        (next.quickOpenOpen && !dockPicker) || next.paletteOpen || !snapshotAllowed(next) || streamDocumentHidden() ||
         !sameFileOwner(previous, next) || previous.board.agent !== next.board.agent ||
         (reviewSnapshot && previous.board.mode !== next.board.mode) ||
         previous.preferences.rememberChatPanels !== next.preferences.rememberChatPanels)) {
@@ -5243,6 +5253,7 @@ export function App() {
   const lastPermissionIdRef = useRef<string | null>(null);
   const toastStackRef = useRef<HTMLDivElement>(null);
   const toastSeqRef = useRef(0);
+  const effortNoticeRef = useRef<number | null>(null);
   const toastTimersRef = useRef<Map<number, number>>(new Map());
   const zoomToast = useRef<number | null>(null);
   // A receipt has authority only in this process and in its own notification.
@@ -12368,7 +12379,11 @@ export function App() {
         sendInFlightRef.current || mcpPromptBusyRef.current ||
         drainingRef.current === queueStorageKey(cur.board.activeSessionId)) return false;
     const { target, mode } = effortOwner(cur.board);
-    const selection = { request, target, mode, restoring: false, baseModel: baseModel(cur.board) };
+    const selection: ModelSelection = {
+      request, target, mode, restoring: false, baseModel: baseModel(cur.board),
+      fallback: setup ? undefined : fallbackSelection(cur.board, request),
+      sessionCreatedAt: cur.board.activeSession?.created_at ?? null,
+    };
     if (!ownsSelection(cur.board, selection)) return false;
     update((s) => ({ ...s, selection }));
     if (ref.current.selection !== selection) return false;
@@ -12395,26 +12410,25 @@ export function App() {
             session_id: target.session_id,
             provider: request.preset.provider,
             effort: request.preset.effort ?? 'default',
-          }, target);
+          }, target, selection.fallback);
           break;
       }
       const current = ref.current;
       if (current.selection !== selection) return;
       // Once committed, reconcile a successful change even if the user has
       // continued typing. applySelection only replaces model-owned fields.
-      if (setup && (!samePickerOwner(state, current) || request.kind !== 'model' ||
-          current.preferences.hiddenModels.includes(request.model) ||
-          snapshot.session?.created_at !== current.board.activeSession?.created_at ||
-          snapshot.models.filter((row) => row.id === request.model).length !== 1)) {
+      const board = applySelection(current.board, selection, snapshot);
+      if (setup && (board === current.board || !samePickerOwner(state, current) ||
+          request.kind !== 'model' || current.preferences.hiddenModels.includes(request.model))) {
         throw new Error('Stale model setup');
       }
-      const board = applySelection(current.board, selection, snapshot);
-      if (setup && board === current.board) throw new Error('Stale model setup');
       if (request.kind === 'model' && request.preset && !request.preset.slot &&
           (board === current.board || !samePickerOwner(state, current) ||
-           current.preferences.hiddenModels.includes(request.model) ||
-           snapshot.session?.created_at !== current.board.activeSession?.created_at)) {
+           current.preferences.hiddenModels.includes(request.model))) {
         throw new Error('The model or its reasoning options changed. Choose it again.');
+      }
+      if (request.kind === 'model' && board === current.board) {
+        throw new Error('The chat or model changed. Reopen Models and check your selection.');
       }
       const draftEffort = board === current.board ? current.draftEffort
         : request.kind === 'restore' ? request.selection.effort
@@ -12441,6 +12455,7 @@ export function App() {
         const label = selected ? modelName(selected, 'route') : board.modelId;
         pushToast('success', preset?.slot ? `Preset ${preset.slot} · ${presetLabel(preset, board.models)}`
           : preset ? `Model switched to ${label} · ${preset.effort ?? 'default'}.`
+          : selection.fallback ? `Saved ${label} for this chat.`
           : `Model switched to ${label}.`, { modelSwitch: true });
       }
     } catch (reason) {
@@ -12549,7 +12564,8 @@ export function App() {
 
   const displayedEffort = useMemo(() => effortOwner(state.board), [
     state.board.activeSessionId, state.board.workspacePath, state.board.agent, state.board.modelId,
-    state.board.mode, state.board.reasoningEffort,
+    state.board.activeSession?.created_at, state.board.activeSession?.model_id, state.board.draftModelId,
+    state.board.models, state.board.mode, state.board.reasoningEffort,
   ]);
 
   async function handleSelectReasoningEffort(effort: ReasoningEffort | null) {
@@ -12560,6 +12576,10 @@ export function App() {
         sendInFlightRef.current || mcpPromptBusyRef.current ||
         drainingRef.current === queueStorageKey(cur.board.activeSessionId)) return;
 
+    if (effortNoticeRef.current !== null) {
+      dismissToast(effortNoticeRef.current);
+      effortNoticeRef.current = null;
+    }
     update((s) => ({ ...s, switchingEffort: selection }));
     try {
       const snapshot = await setReasoningEffort(effort, selection.target);
@@ -12570,15 +12590,18 @@ export function App() {
         ...s, board, switchingEffort: null,
         draftEffort: board !== current.board && board.activeSessionId === null ? effort ?? 'default' : s.draftEffort,
       }));
-      if (board === current.board) return;
+      if (board === current.board) {
+        effortNoticeRef.current = pushToast('error', 'The chat or reasoning options changed. Check the model and try again.');
+        return;
+      }
       const label = snapshot.reasoning_variants.find(
         (variant) => variant.id === (effort ?? 'default'),
       )?.label ?? effort ?? 'Default';
-      pushToast('success', `Reasoning variant: ${label}.`);
+      effortNoticeRef.current = pushToast('success', `Reasoning variant: ${label}.`);
     } catch (reason) {
       if (ref.current.switchingEffort !== selection) return;
       update((s) => ({ ...s, switchingEffort: null }));
-      pushToast('error', `Could not change the reasoning variant: ${describeError(reason)}`);
+      effortNoticeRef.current = pushToast('error', `Could not change the reasoning variant: ${describeError(reason)}`);
     }
   }
 
@@ -24614,7 +24637,7 @@ export function App() {
       case 'quickOpen': {
         if (cur.view === 'workbench' && cur.phase === 'ready' && !cur.setupReconfigure) {
           event.preventDefault();
-          openQuickOpen();
+          if (!event.repeat) openQuickOpen();
         }
         return;
       }
@@ -25874,6 +25897,7 @@ export function App() {
     });
   }, [update]);
 
+  const retainedDockLabel = useRef<{ tabs: FileTabs; path: string } | null>(null);
   const dockFileShortcut = useRef<DockFileShortcut | null>(null);
   const dockFilesAvailable = dockTabOpen(state.workspaceDock, 'files') && snapshotAllowed(state);
   const dockFiles = useMemo<DockFiles | undefined>(() => {
@@ -25914,24 +25938,52 @@ export function App() {
         const saved = changeFileTabs(openFiles, { type: 'open', path: current });
         update(s => ({ ...s, fileTabs: putFileTabs(s.fileTabs, saved) }));
       } : undefined,
-      close(path) {
-        if (!available() || (path !== current && !openFiles.paths.includes(path))) return;
-        const next = changeFileTabs(openFiles, { type: 'close', path });
-        if (path === current && ref.current.treePosition?.beside &&
-            document.activeElement?.closest('#dock-panel-files')) {
-          document.getElementById('dock-tab-files')?.focus({ preventScroll: true });
-        }
-        update(s => ({
-          ...s, fileTabs: next === openFiles ? s.fileTabs : putFileTabs(s.fileTabs, next),
-          ...(path === current ? {
-            sourceSnapshot: undefined, treePosition: undefined,
-            sourceRead: s.treePosition?.beside ? undefined : { phase: 'closed' as const, path: null },
-          } : {}),
-        }));
+      close: path => edit({ type: 'close', path }),
+      edit,
+      search(scope, anchor) {
+        if (available()) openQuickOpen(scope, anchor);
       },
     };
+
+    function edit(action: FileTabAction, anchor?: HTMLElement) {
+      if (!available()) return;
+      if (action.type === 'reopen') {
+        if (anchor) void reopenFileTab(openFiles, anchor);
+        return;
+      }
+      const changed = editDockFileTabs(openFiles, current, action);
+      if (!changed) return;
+      const { next, retire } = changed;
+      if (retire && (action.type === 'keep' || action.type === 'closeRight') &&
+          anchor === document.activeElement) {
+        // Closing a displayed source replaces the entire strip.
+        retainedDockLabel.current = { tabs: next, path: action.path };
+      }
+      if (retire && ref.current.treePosition?.beside &&
+          document.activeElement?.closest('#dock-panel-files')) {
+        document.getElementById('dock-tab-files')?.focus({ preventScroll: true });
+      }
+      update(s => ({
+        ...s, fileTabs: next === openFiles ? s.fileTabs : putFileTabs(s.fileTabs, next),
+        ...(retire ? {
+          sourceSnapshot: undefined, treePosition: undefined,
+          sourceRead: s.treePosition?.beside ? undefined : { phase: 'closed' as const, path: null },
+        } : {}),
+      }));
+    }
   }, [dockFilesAvailable, coveredWorkbench, openFiles, state.fileTabs, state.sourceSnapshot, state.sourceRead,
     state.preferences.keymapOverrides, currentKeymap, filePanelActions, readDockFile, update]);
+
+  useLayoutEffect(() => {
+    const retained = retainedDockLabel.current;
+    retainedDockLabel.current = null;
+    if (!retained || retained.tabs !== openFiles || !dockFiles?.available?.() || !windowVisible()) return;
+    const active = document.activeElement;
+    if (active !== document.body && !active?.closest('#dock-tab-files, #dock-panel-files .dock-read-status')) return;
+    const labels = document.querySelectorAll<HTMLButtonElement>('#dock-panel-files .dock-file-label');
+    const target = labels[openFiles.paths.indexOf(retained.path)];
+    if (target?.dataset.fileTabPath === retained.path) target.focus({ preventScroll: true });
+  }, [dockFiles, openFiles]);
 
   async function openPreviewLink(url: string, current: () => boolean) {
     const target = terminalBrowserDestination(url);
@@ -30127,6 +30179,7 @@ export function App() {
               workspaceAccessBlocked={accessBlocked}
               onWorkspaceAccess={onWorkspaceAccess}
               modelId={board.modelId}
+              modelFallback={!state.workspaceBusy && !state.pendingSessionId && hasModelFallback(board)}
               models={board.models}
               modelBusy={state.selection?.request.kind === 'model'}
               modelPickerOpen={state.modelPickerOpen}
@@ -31415,6 +31468,7 @@ export function App() {
           initialScope={state.quickOpenScope}
           initialQuery={state.quickOpenQuery}
           recentFiles={recentFiles}
+          getKeymap={() => keymapFor(ref.current)}
           matchesReopen={(event) => resolveKeymapAction(event, keymapFor(ref.current)) === 'reopenClosedTab'}
           reopenPath={openFiles.closed[0]}
           onReopen={() => {

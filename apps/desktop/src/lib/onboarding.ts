@@ -644,25 +644,40 @@ function validModelId(id: string): boolean {
   return id.length > 0 && id.length <= 200 && utf8.encode(id).length <= 200 && !/[\s,\p{Cc}]/u.test(id);
 }
 
+// The host reserves provider/id for the local route to id, even when id
+// currently has no saved alias. A lone qualified gateway name remains valid.
+function modelNameConflict(provider: string, ids: Set<string>): boolean {
+  if (!provider) return false;
+  for (const id of ids) {
+    if (ids.has(provider + '/' + id)) return true;
+  }
+  return false;
+}
+
 /** Local chat IDs may be qualified to keep two gateways distinct. Only
  * submit upstream names, and only add saved names after an explicit action. */
 export function missingGatewayModels(provider: SetupProvider | undefined, current: string[]) {
   if (!provider?.custom || environmentOnly(provider)) return null;
   const present = new Set(current);
   const missing = provider.models.filter((model) => !present.has(model.remote_id ?? model.id));
-  if (!missing.length) return null;
   const wires = new Set(provider.models.map((model) => model.remote_id ?? model.id));
-  const aliases = new Map(missing.map((model) => [model.id, model.remote_id ?? model.id]));
-  // If a user pasted local names from this app, offer to translate those
-  // names in place. Never reinterpret an actual upstream ID as an alias.
-  const merged = new Set(current.map((id) => wires.has(id) ? id : aliases.get(id) ?? id));
+  // A pasted local ID may also be present beside the wire name returned by
+  // discovery. Translate only known aliases, never actual gateway names.
+  const aliases = provider.models.filter((model) => model.remote_id && present.has(model.id) &&
+    !wires.has(model.id) && validModelId(model.remote_id));
+  if (!missing.length && !aliases.length) return null;
+  const names = new Map(aliases.map((model) => [model.id, model.remote_id]));
+  const corrected = [...new Set(current.map((id) => names.get(id) ?? id))];
+  const merged = new Set(corrected);
   for (const wire of wires) merged.add(wire);
   const issue = merged.size > CUSTOM_MODEL_LIMIT
     ? 'Adding the saved models would exceed the 64-model limit. Remove other entries or use another provider ID.'
     : [...merged].some((id) => !validModelId(id))
       ? 'Some model names cannot be added here. Use a different provider ID to keep the saved list.'
-      : null;
-  return { missing, next: [...merged], issue };
+      : modelNameConflict(provider.id, merged)
+        ? 'Including saved models would list a name both with and without the provider ID. Choose one name to keep.'
+        : null;
+  return { missing, aliases, corrected, next: [...merged], issue };
 }
 
 /** Only name saved local IDs from the reviewed setup snapshot. An unrelated
@@ -733,10 +748,10 @@ export function validateCustomProvider(
     errors.modelIds = 'Enter at least one model ID (e.g. llama3.1:8b).';
   } else if (modelIds.length > CUSTOM_MODEL_LIMIT) {
     errors.modelIds = `Add at most ${CUSTOM_MODEL_LIMIT} models per custom provider.`;
-  } else {
-    if (modelIds.some((id) => !validModelId(id))) {
-      errors.modelIds = 'Model IDs cannot contain spaces, commas or control characters. Each ID can use up to 200 UTF-8 bytes.';
-    }
+  } else if (modelIds.some((id) => !validModelId(id))) {
+    errors.modelIds = 'Model IDs cannot contain spaces, commas or control characters. Each ID can use up to 200 UTF-8 bytes.';
+  } else if (modelNameConflict(normalizedId, new Set(modelIds))) {
+    errors.modelIds = 'A model is listed both with and without the provider ID. Keep only the name used by your gateway.';
   }
 
   let contextWindow: number | null = null;

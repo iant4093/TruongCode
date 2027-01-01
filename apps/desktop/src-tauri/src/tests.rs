@@ -37997,6 +37997,55 @@ async fn session_shell_cancellation_is_scoped_and_withdraws_approval() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn formatter_status_only_shows_eligible_active_programs_and_bounds_the_response() {
+    let provider = MockProvider::start(Vec::new()).await;
+    let fixture = WorkspaceFixture::new(&provider.base_url);
+    std::fs::create_dir_all(fixture.paths.global_config.parent().unwrap()).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let local = fixture.paths.project_config.with_file_name("hidden.exe");
+    std::fs::write(&local, "fixture").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut config = format!(
+        "[formatter.a]\ncommand = [{:?}, 'private-arg']\nextensions = ['.Txt']\n",
+        exe.to_str().unwrap()
+    );
+    for index in 0..130 {
+        config.push_str(&format!(
+            "[formatter.b{index:03}]\ncommand = [{:?}]\nextensions = [{}]\n",
+            local.to_str().unwrap(),
+            (0..50)
+                .map(|ext| format!("'ext{ext}'"))
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
+    }
+    std::fs::write(&fixture.paths.global_config, config).unwrap();
+    let (host, _sink) = start_runtime(&fixture).await;
+    let workspace = host.bootstrap().await.unwrap().workspace_path;
+    let status = host.formatter_status(&workspace).await.unwrap();
+    assert_eq!(status.total, 131);
+    assert_eq!(status.entries.len(), 128);
+    assert!(status.entries[0].found);
+    assert_eq!(status.entries[0].extensions, ["txt"]);
+    for entry in &status.entries[1..] {
+        assert!(!entry.found);
+        assert_eq!(entry.extension_count, 50);
+        assert_eq!(entry.extensions.len(), 48);
+    }
+    let reply = serde_json::to_string(&status).unwrap();
+    assert!(!reply.contains("private-arg"));
+    assert!(!reply.contains("hidden.exe"));
+    assert!(!reply.contains(exe.file_name().unwrap().to_str().unwrap()));
+    assert_eq!(provider.request_count(), 0);
+    host.shutdown().await;
+    provider.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn format_on_edit_ipc_preserves_custom_commands_and_never_exposes_their_environment() {
     let provider = MockProvider::start(Vec::new()).await;
     let fixture = WorkspaceFixture::new(&provider.base_url);
@@ -38028,8 +38077,32 @@ async fn format_on_edit_ipc_preserves_custom_commands_and_never_exposes_their_en
         .build()
         .unwrap();
     let id = runtime.new_session().await.unwrap().session.id;
+    let workspace = runtime.bootstrap().await.unwrap().workspace_path;
+    assert!(invoke_ipc(
+        &view,
+        "get_formatter_status",
+        json!({"workspacePath":"not-current"})
+    )
+    .is_err());
     for enabled in [false, true] {
         let overview = invoke_ipc(&view, "set_format_on_edit", json!({"enabled":enabled})).unwrap();
+        let status = invoke_ipc(
+            &view,
+            "get_formatter_status",
+            json!({"workspacePath":workspace}),
+        )
+        .unwrap();
+        let entries = status["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), usize::from(enabled));
+        assert_eq!(status["total"], entries.len());
+        if enabled {
+            assert_eq!(entries[0]["name"], "custom");
+            assert_eq!(entries[0]["extensions"], json!(["abc"]));
+            assert_eq!(entries[0]["extension_count"], 1);
+            assert!(entries[0]["found"].is_boolean());
+        }
+        assert!(!status.to_string().contains("private-test-value"));
+        assert!(!status.to_string().contains("local-only-command"));
         assert_eq!(overview["format_on_edit"], enabled);
         assert_eq!(overview["formatter_count"], usize::from(enabled));
         assert_eq!(overview["websearch_provider"], "exa");

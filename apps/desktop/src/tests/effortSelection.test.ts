@@ -72,6 +72,64 @@ describe('reasoning effort ownership', () => {
     expect(effortDisabledReason({ ...active, runningSessionIds: [other.id] })).toBeUndefined();
   });
 
+  it('checks the generation, both model identities and the effective provider at click and completion', () => {
+    const replaced = { ...owner, created_at: owner.created_at + 1 };
+    const switched = { ...owner, model_id: 'another' };
+    const route = custom.models[1];
+    const changed = { ...route, provider: 'substitute' };
+    for (const session of [replaced, switched]) {
+      expect(ownsEffortSelection({ ...active, activeSession: session }, selection)).toBe(false);
+      expect(applyEffortSelection(active, selection, { ...reply, session, sessions: [session] })).toBe(active);
+      expect(applyEffortSelection(active, selection, { ...reply, sessions: [session] })).toBe(active);
+    }
+    expect(applyEffortSelection(active, selection, { ...reply, base_model_id: 'another' })).toBe(active);
+    for (const models of [[], [changed], [route, changed], [route, route],
+      [{ ...route, reasoning_variants: route.reasoning_variants.filter((v) => v.id !== 'low') }]]) {
+      expect(ownsEffortSelection({ ...active, models }, selection)).toBe(false);
+      expect(applyEffortSelection(active, selection, { ...reply, models })).toBe(active);
+    }
+    const draft = { ...active, activeSession: null, activeSessionId: null, draftModelId: owner.model_id };
+    const pending = { ...effortOwner(draft), effort: 'low' as const };
+    expect(ownsEffortSelection({ ...draft, draftModelId: 'another' }, pending)).toBe(false);
+    expect(applyEffortSelection(draft, pending, { ...reply, session: null, base_model_id: 'another' })).toBe(draft);
+  });
+
+  it('rejects conflicting options but keeps coherent refreshes and newer catalog metadata', () => {
+    const route = custom.models[1];
+    const variants = route.reasoning_variants;
+    for (const options of [
+      [variants[0], variants[1], variants[1]], [variants[0], { ...variants[1], label: 'High' }],
+      variants.slice(1), variants.slice(0, 2), [variants[0], variants[2], variants[1]],
+    ]) {
+      expect(ownsEffortSelection({ ...active, reasoningVariants: options }, selection)).toBe(false);
+      expect(applyEffortSelection(active, selection, { ...reply, reasoning_variants: options })).toBe(active);
+    }
+    const latest = { ...active, models: [{ ...route, context_window: 8192 }] };
+    const accepted = applyEffortSelection(latest, selection, reply);
+    expect(accepted.reasoningEffort).toBe('low');
+    expect(accepted.models).toBe(latest.models);
+    const reduced = variants.slice(0, 3);
+    const next = applyEffortSelection(latest, selection, {
+      ...reply, reasoning_variants: reduced, models: [{ ...route, reasoning_variants: reduced }],
+    });
+    expect(next.reasoningEffort).toBe('low');
+    expect(next.models).toEqual([{ ...latest.models[0], reasoning_variants: reduced }]);
+    expect(ownsEffortSelection(next, { ...effortOwner(next), effort: 'medium' })).toBe(true);
+    expect(ownsEffortSelection(next, { ...effortOwner(next), effort: 'high' })).toBe(false);
+  });
+
+  it('keeps a saved but unavailable model separate from a displayed Build fallback', () => {
+    const session = { ...owner, model_id: 'missing' };
+    const source = { ...build, session, sessions: [session] };
+    const board = stateFromSnapshot(source);
+    const pending = { ...effortOwner(board), effort: 'low' as const };
+    const applied = applyEffortSelection(board, pending, { ...source, reasoning_effort: 'low' });
+    expect(applied.reasoningEffort).toBe('low');
+    expect(applied.activeSession).toBe(board.activeSession);
+    expect(applied.modelFallback?.saved).toBe('missing');
+    expect(applyEffortSelection(board, pending, { ...build, reasoning_effort: 'low' })).toBe(board);
+  });
+
   it('adopts only matching effort settings and leaves local transcript and background jobs intact', () => {
     const board = { ...active, runningSessionIds: [other.id] };
     const accepted = applyEffortSelection(board, selection, {
@@ -184,6 +242,57 @@ describe('desktop reasoning controls', () => {
     ]);
   });
 
+  it('reports an unconfirmed reply once and allows a fresh choice for the same owner', async () => {
+    let finish!: (value: WorkspaceSnapshot) => void;
+    bridge.select.mockReturnValueOnce(new Promise<WorkspaceSnapshot>((resolve) => { finish = resolve; }))
+      .mockResolvedValueOnce({ ...reply, reasoning_effort: 'high' });
+    await mount();
+    await pick('Low');
+    expect(picker().disabled).toBe(true);
+    await act(async () => finish({ ...reply, session: { ...owner, created_at: owner.created_at + 1 } }));
+    expect(picker().textContent).toBe('Default');
+    expect(picker().disabled).toBe(false);
+    expect(container.textContent).toContain('The chat or reasoning options changed.');
+    expect(container.textContent).not.toContain('Reasoning variant: Low.');
+    await pick('High');
+    expect(picker().textContent).toBe('High');
+    expect(container.textContent).not.toContain('The chat or reasoning options changed.');
+    expect(container.textContent).toContain('Reasoning variant: High.');
+    expect(bridge.select.mock.calls).toEqual([[{ effort: 'low', target }], [{ effort: 'high', target }]]);
+  });
+
+  it('keeps the open dropdown above a recent confirmation and restores notification order on Escape', async () => {
+    const { readFileSync } = await import('node:fs' as string) as { readFileSync(path: string, encoding: 'utf8'): string };
+    const { resolve } = await import('node:path' as string) as { resolve(...parts: string[]): string };
+    const css = (name: string) => readFileSync(resolve(expect.getState().testPath!, '../../styles/' + name), 'utf8');
+    const style = document.createElement('style');
+    const rules = /^(?:\.dropdown-menu|\.toast-stack|body:has\([^\n]*\) \.toast-stack:not\(\[inert\]\))\s*\{[^}]*\}/gm;
+    style.textContent = ((css('theme.css') + '\n' + css('workbench.css')).match(rules) ?? []).join('\n');
+    document.head.appendChild(style);
+    try {
+      bridge.select.mockResolvedValueOnce(reply);
+      await mount();
+      await pick('Low');
+      const stack = container.querySelector<HTMLElement>('.toast-stack')!;
+      expect(stack.textContent).toContain('Reasoning variant: Low.');
+      const z = (element: HTMLElement) => Number(getComputedStyle(element).zIndex);
+      const normal = z(stack);
+      await act(async () => picker().click());
+      const menu = document.querySelector<HTMLElement>('body > .dropdown-menu[role="listbox"]')!;
+      expect(z(stack)).toBeLessThan(z(menu));
+      expect(z(menu)).toBeLessThan(normal);
+      await act(async () => {
+        picker().dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      });
+      expect(menu.isConnected).toBe(false);
+      expect(z(stack)).toBe(normal);
+      expect(document.activeElement).toBe(picker());
+      expect(bridge.select).toHaveBeenCalledOnce();
+    } finally {
+      style.remove();
+    }
+  });
+
   it('targets an unsent chat explicitly without creating a session', async () => {
     await mount({ session: null });
     bridge.select.mockResolvedValue({ ...reply, session: null });
@@ -246,6 +355,7 @@ describe('desktop reasoning controls', () => {
     });
     expect(picker().disabled).toBe(true);
     expect(container.textContent).not.toContain('Superseded effort request');
+    expect(container.textContent).not.toContain('The chat or reasoning options changed.');
     expect(container.textContent).not.toContain('Reasoning variant: Low.');
     await act(async () => second({ ...reply, reasoning_effort: 'high' }));
     expect(picker().textContent).toBe('High');

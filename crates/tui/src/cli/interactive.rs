@@ -377,13 +377,8 @@ async fn prepare(
     } else {
         let mut id = None;
         if let Some(session) = existing.as_ref() {
-            match loaded.resolve_model(&session.model_id) {
-                Ok(found) => id = Some(found.model.id.clone()),
-                Err(ConfigError::UnknownModel { .. } | ConfigError::UnknownProvider { .. }) => {
-                    missing_model = true;
-                }
-                Err(error) => return Err(error.into()),
-            }
+            id = super::saved_launch_model(&loaded, &session.model_id)?;
+            missing_model = id.is_none();
         }
         if id.is_none() {
             id = match loaded.resolve_mode_model(mode) {

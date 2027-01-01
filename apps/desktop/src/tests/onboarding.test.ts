@@ -603,6 +603,18 @@ describe('custom provider validation and payload (T7)', () => {
     };
   }
 
+  it('blocks provider-qualified pairs in either order but permits literal gateway IDs', () => {
+    const validate = (modelIdsText: string) => validateCustomProvider(draft({ id: '  My Gateway!! ', modelIdsText }), []);
+    for (const list of ['vendor/x, my-gateway/vendor/x', 'my-gateway/vendor/x\nvendor/x', 'a, my-gateway/a, a']) {
+      const result = validate(list);
+      expect(result.input).toBeNull();
+      expect(result.errors.modelIds).toContain('with and without the provider ID');
+    }
+    for (const list of ['my-gateway/vendor/x', 'vendor/x, other/vendor/x', 'vendor/x, my-gateway/Vendor/x']) {
+      expect(validate(list).input?.modelIds).toEqual(parseModelIds(list));
+    }
+  });
+
   it('normalizes ids, URLs and model lists', () => {
     expect(slugifyProviderId('  My Gateway!! ')).toBe('my-gateway');
     expect(slugifyProviderId('ollama')).toBe('ollama');
@@ -936,6 +948,33 @@ describe('review of an existing gateway', () => {
     for (const id of ['bad,name', 'bad\nname', '漢'.repeat(67)]) {
       expect(missingGatewayModels({ ...provider, models: [{ ...first, id }] }, [])?.issue).toContain('cannot be added');
     }
+  });
+
+  it('repairs known aliases without inventing names, changing the first choice or restoring omissions', () => {
+    const gateway = { ...aliased, id: 'gateway' };
+    for (const entered of [
+      ['gateway/shared', 'extra', 'shared'], ['shared', 'extra', 'gateway/shared'], ['gateway/shared', 'extra'],
+    ]) {
+      const saved = missingGatewayModels(gateway, entered);
+      expect(saved?.aliases).toEqual([gateway.models[0]]);
+      expect(saved?.corrected).toEqual(['shared', 'extra']);
+      expect(saved?.next).toEqual(['shared', 'extra', 'private-model']);
+      expect(saved?.issue).toBeNull();
+    }
+    const both = missingGatewayModels(gateway, ['private-model', 'gateway/shared', 'shared']);
+    expect(both?.missing).toEqual([]);
+    expect(both?.corrected).toEqual(['private-model', 'shared']);
+    const many = Array.from({ length: 63 }, (_, i) => 'extra/' + i);
+    const full = missingGatewayModels(gateway, ['gateway/shared', ...many]);
+    expect(full?.corrected).toEqual(['shared', ...many]);
+    expect(full?.issue).toContain('64-model limit');
+    const literal = missingGatewayModels(gateway, ['gateway/extra', 'extra']);
+    expect(literal?.aliases).toEqual([]);
+    expect(literal?.corrected).toEqual(['gateway/extra', 'extra']);
+    expect(literal?.issue).toContain('with and without the provider ID');
+    const possible = missingGatewayModels(gateway, ['gateway/private-model']);
+    expect(possible?.corrected).toEqual(['gateway/private-model']);
+    expect(possible?.issue).toContain('Including saved models would');
   });
 
   it('accepts only matching typed replacement decisions for unique saved local model IDs', () => {

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  adoptDraftFiles, changeFileTabs, FILE_TAB_LIMIT, FILE_TABS_KEY, filesForBoard,
+  adoptDraftFiles, changeFileTabs, editDockFileTabs, FILE_TAB_LIMIT, FILE_TABS_KEY, filesForBoard,
   fileTabDropIndex, loadFileTabs, putFileTabs, recentFileMatches, saveFileTabs, type FileTabs,
 } from '../lib/fileTabs';
 import { fileQueryTarget } from '../lib/files';
@@ -61,6 +61,30 @@ describe('Workspace file tabs', () => {
     expect(changeFileTabs(moved, { type: 'keep', path: 'a' })).toMatchObject({
       active: 'a', paths: ['a'], closed: ['b', 'c'],
     });
+  });
+
+  it('limits dock group edits to saved paths and retires only an explicitly removed source', () => {
+    const tabs = ['a', 'b', 'c'].reduce(open, empty);
+    expect(editDockFileTabs(tabs, 'temp', { type: 'close', path: 'temp' })).toEqual({ next: tabs, retire: true });
+    for (const current of ['a', 'b', 'c', 'temp', null]) {
+      expect(editDockFileTabs(tabs, current, { type: 'move', path: 'b', to: 0 })).toEqual({
+        next: { ...tabs, paths: ['b', 'a', 'c'] }, retire: false,
+      });
+      expect(editDockFileTabs(tabs, current, { type: 'keep', path: 'b' })).toEqual({
+        next: { ...tabs, paths: ['b'], active: 'b', closed: ['a', 'c'] }, retire: current === 'a' || current === 'c',
+      });
+      expect(editDockFileTabs(tabs, current, { type: 'closeRight', path: 'b' })).toEqual({
+        next: { ...tabs, paths: ['a', 'b'], active: 'b', closed: ['c'] }, retire: current === 'c',
+      });
+    }
+    expect(editDockFileTabs(tabs, 'temp', { type: 'move', path: 'temp', to: 0 })).toBeNull();
+    expect(editDockFileTabs(tabs, 'temp', { type: 'closeRight', path: 'temp' })).toBeNull();
+    expect(editDockFileTabs(tabs, 'temp', { type: 'keep', path: 'temp' })).toBeNull();
+    expect(editDockFileTabs(tabs, 'temp', { type: 'open', path: 'temp' })).toBeNull();
+    expect(editDockFileTabs(tabs, 'temp', { type: 'step', delta: 1 })).toBeNull();
+    expect(editDockFileTabs(tabs, 'temp', { type: 'reopen' })).toBeNull();
+    expect(tabs.paths).toEqual(['a', 'b', 'c']);
+    expect(tabs.closed).toEqual([]);
   });
 
   it('drops between variable width tabs without counting the source twice', () => {

@@ -74,6 +74,7 @@ import {
   isExternalTerminal,
 } from '../lib/openIn';
 import {
+  getContextMenuRequest,
   showContextMenu,
   toContextSections,
   type ContextMenuIcon,
@@ -237,7 +238,9 @@ function WorkspaceFiles({
   const [loading, setLoading] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
   const retry = useRef<HTMLButtonElement>(null);
+  const interrupted = useRef<object | null>(null);
   const restore = useRef<{
+    peers: ReadonlySet<string>; verified: boolean;
     request: object; path: string; kind: FileTreeRow['kind']; offset: number | null; focus: boolean;
   } | null>(null);
   const [truncated, setTruncated] = useState(false);
@@ -444,22 +447,27 @@ function WorkspaceFiles({
     setLoading(true);
     // Inspect actual focus at completion. A user can move to chat or another
     // row while the watcher request is waiting, even while Git is busy.
-    function rememberFocus() {
+    function rememberFocus(verified = false) {
       const prior = restore.current;
       restore.current = null;
-      if (answer?.scope !== scope || !canRestoreTree(panel.current) ||
+      if (answer?.scope !== scope || interrupted.current === request || getContextMenuRequest() ||
+          !canRestoreTree(panel.current) ||
           filterRef.current?.value.trim() || liveRequest.current !== request) return;
       const active = document.activeElement;
       const view = viewport.current;
       const path = active instanceof HTMLElement && active.dataset.treePath;
       if (view && active instanceof HTMLElement && path && rowRefs.current.get(path) === active &&
           view.contains(active)) {
+        const previous = rows.find(row => row.path === path);
+        if (!previous || previous.kind !== active.dataset.treeKind) return;
+        const peers = new Set(rows.filter(row => row.parentPath === previous.parentPath &&
+          row.kind === previous.kind).map(row => row.path));
         restore.current = {
-          request, path, kind: active.dataset.treeKind === 'directory' ? 'directory' : 'file',
+          request, path, kind: previous.kind, peers, verified,
           offset: rowOffset(view, active), focus: true,
         };
       } else if (prior && retry.current && (active === document.body || panel.current?.contains(active))) {
-        restore.current = { ...prior, request, focus: active === retry.current };
+        restore.current = { ...prior, request, verified, focus: active === retry.current };
       }
     }
     const prior = showGit && pendingGit.current;
@@ -486,7 +494,7 @@ function WorkspaceFiles({
           (!showGit || (received === token && priorTicket?.shared === shared));
         ticket.current = received && validScope
           ? { owner: scope, value: received, shared } : null;
-        rememberFocus();
+        rememberFocus(validScope && (listing.git_ticket === undefined || !!ticket.current));
         setFailure(null);
         setPages(ticket.current && incoming?.page ? incoming.page.pages : EMPTY_PAGES);
         setFiles(listing.files);
@@ -531,33 +539,47 @@ function WorkspaceFiles({
     const position = restore.current;
     if (!position || position.request !== request || loading || answer?.request !== request) return;
     const active = document.activeElement;
-    if (returnPosition || filter.trim() || !canRestoreTree(panel.current) ||
+    if (returnPosition || filter.trim() || !canRestoreTree(panel.current) || getContextMenuRequest() ||
+        answer.scope !== scope || interrupted.current === request ||
         (active !== document.body && !panel.current?.contains(active))) {
       restore.current = null;
       return;
     }
-    // Keep Retry mounted while its request runs. Only restore DOM focus if
-    // the focused element itself was removed, never over another control.
-    const focus = position.focus && active === document.body;
+    // Keep Retry mounted while its request runs. A path can change from
+    // file to folder without React replacing the focused element.
+    const sameRow = active instanceof HTMLElement && active.dataset.treePath === position.path;
+    const focus = position.focus && (active === document.body || sameRow);
     if (error !== null) {
       if (focus) retry.current?.focus({ preventScroll: true });
       return;
     }
     restore.current = null;
-    const path = refreshedTreeFocus(rows, position.path, position.kind);
+    // Preserve the exact row or a known sibling. Newly arrived files,
+    // namesakes in other branches and replacements never inherit focus.
+    const eligible = rows.filter(row => (position.peers.has(row.path) && row.kind === position.kind) ||
+      (row.kind === 'directory' && position.path.startsWith(row.path + '/')));
+    const path = refreshedTreeFocus(eligible, position.path, position.kind);
     const row = path && rowRefs.current.get(path);
     const view = viewport.current;
-    if (!path || !row || !view || !view.contains(row)) {
-      if (focus) filterRef.current?.focus({ preventScroll: true });
+    const snapshot = position.verified && answer.tick === watchTick ? answer.snapshot : undefined;
+    const kind = row && row.dataset.treeKind;
+    if (!snapshot || snapshot.truncated !== false || !path || !row || !view || !view.contains(row) ||
+        row.closest('[hidden],[inert]') || (kind !== 'file' && kind !== 'directory') ||
+        !listedTreeTarget({ path, expanded: [], offset: null, jump: { kind, tick: watchTick } }, workspacePath, snapshot)) {
+      if (focus) {
+        const tab = document.getElementById('dock-tab-files');
+        if (!rows.length && snapshot?.truncated === false) filterRef.current?.focus({ preventScroll: true });
+        else if (tab?.getAttribute('aria-selected') === 'true' && !tab.closest('[hidden],[inert]')) {
+          tab.focus({ preventScroll: true });
+        }
+      }
       return;
     }
     selectTreePath(path);
-    if (focus) row.focus({ preventScroll: true });
-    // Leave a deliberately scrolled-away, surviving row alone.
-    if (position.offset !== null || path !== position.path || focus) {
-      revealRow(view, row, position.offset);
-    }
-  }, [request, answer, loading, error, returnPosition, filter, rows, selectTreePath]);
+    if (focus && active !== row) row.focus({ preventScroll: true });
+    // A replacement must not undo a deliberate scroll away either.
+    if (position.offset !== null) revealRow(view, row, position.offset);
+  }, [request, answer, scope, loading, error, returnPosition, filter, rows, selectTreePath, watchTick, workspacePath]);
 
   // A viewer read and a tree listing can settle in either order. Follow
   // the initial listing once, never a later refresh or an interrupted read.
@@ -568,10 +590,22 @@ function WorkspaceFiles({
     follow.current.listing = null;
     setJob(previous => previous?.purpose === 'reveal' ? null : previous);
   }, []);
-  useLayoutEffect(() => watchVisibility(() => {
-    stopFollowing();
-    if (!windowVisible()) setJob(null);
-  }), [stopFollowing]);
+  useLayoutEffect(() => {
+    const interrupt = () => {
+      interrupted.current = liveRequest.current;
+      restore.current = null;
+    };
+    window.addEventListener('blur', interrupt);
+    const stop = watchVisibility(() => {
+      interrupt();
+      stopFollowing();
+      if (!windowVisible()) setJob(null);
+    });
+    return () => {
+      stop();
+      window.removeEventListener('blur', interrupt);
+    };
+  }, [stopFollowing]);
   const onOpenFile = useCallback((path: string) => {
     // A tree activation already has a local scroll position.
     localOpen.current = path;
@@ -1097,6 +1131,11 @@ function WorkspaceFiles({
               <p className="files-state-title">Could not load files</p>
               <p className="files-state-detail">{error}</p>
               <button ref={retry} type="button" className="button files-retry"
+                onMouseDown={event => {
+                  // WebKit otherwise blurs the focused Retry before its click.
+                  if (event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey &&
+                      document.activeElement === event.currentTarget) event.preventDefault();
+                }}
                 aria-disabled={loading} onClick={loading ? undefined : refresh}>
                 <RefreshCw size={13} className={loading ? 'spin' : undefined} aria-hidden="true" />
                 {loading ? 'Retrying…' : 'Retry'}

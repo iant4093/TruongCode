@@ -1221,6 +1221,15 @@ pub async fn set_session_control(
     state.inner().set_session_control(enabled).await
 }
 
+/// Resolve programs for the active workspace without running them.
+#[tauri::command]
+pub async fn get_formatter_status(
+    state: State<'_, Arc<AppRuntime>>,
+    workspace_path: String,
+) -> Result<crate::dto::FormatterStatus, String> {
+    state.inner().formatter_status(&workspace_path).await
+}
+
 /// Save the global format-on-edit preference and refresh the idle runtime.
 #[tauri::command]
 pub async fn set_format_on_edit(
@@ -2402,7 +2411,17 @@ pub async fn set_model(
     model_id: String,
     preset: Option<crate::app::ModelPresetInput>,
     target: Option<crate::app::EffortTarget>,
+    fallback: Option<crate::app::ModelFallback>,
 ) -> Result<WorkspaceSnapshot, String> {
+    if let Some(fallback) = fallback {
+        let (Some(owner), None) = (target, preset) else {
+            return Err("Choose a replacement model in the current chat.".to_owned());
+        };
+        return state
+            .inner()
+            .confirm_model_fallback(&model_id, &owner, &fallback)
+            .await;
+    }
     state.inner().set_model_for(&model_id, preset, target).await
 }
 

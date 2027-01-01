@@ -13,7 +13,7 @@
 // layout geometry, screenshots and the native-browser mock state.
 import { act, createElement, useEffect, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { FILE_TABS_KEY, loadFileTabs } from '../lib/fileTabs';
 import { App } from '../App';
 import type { TerminalPanelProps } from '../components/TerminalPanel';
@@ -135,7 +135,7 @@ const observed: {
   quotes: [],
 };
 
-function Harness({ initial }: { initial: WorkspaceDockState }) {
+function Harness({ initial, workspacePath = '/work/demo' }: { initial: WorkspaceDockState; workspacePath?: string }) {
   const [dock, setDock] = useState<WorkspaceDockState>(initial);
   const [reviewCount, setReviewCount] = useState<number | null>(null);
   observed.dock = dock;
@@ -154,7 +154,7 @@ function Harness({ initial }: { initial: WorkspaceDockState }) {
     createElement(FilesPanel, {
       key: 'files',
       open: dock.open && dock.tab === 'files',
-      workspacePath: '/work/demo',
+      workspacePath,
       activePath: null,
       editors: [],
       revealLabel: 'Reveal in Finder',
@@ -583,6 +583,77 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
     expect(document.activeElement).toBe(tabButton('files'));
     expect(listWorkspaceTree).toHaveBeenCalledTimes(1);
   });
+
+  it.each([false, true])('discards tree focus on a real workspace change and back, hidden first: %s', async hidden => {
+    const initial = { open: true, tab: 'files' as const, expanded: false };
+    await renderHarness(initial);
+    await activate('[data-tree-path="src"]');
+    const first = element('[data-tree-path="src/app.tsx"]');
+    act(() => first.focus());
+    let finish!: (value: typeof FILES) => void;
+    vi.mocked(listWorkspaceTree).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    await activate('[aria-label="Refresh files"]');
+    expect(document.activeElement).toBe(first);
+    if (hidden) await activate('#dock-tab-inspector');
+    const changeRoot = (workspacePath: string) => act(async () => root.render(createElement(Harness, { initial, workspacePath })));
+    await changeRoot('/work/elsewhere');
+    expect(first.isConnected).toBe(false);
+    if (hidden) await activate('#dock-tab-files');
+    expect(element('[data-tree-path="src"]').getAttribute('aria-expanded')).toBe('false');
+    await changeRoot(workspace);
+    await activate('[data-tree-path="src"]');
+    const current = element('[data-tree-path="src/app.tsx"]');
+    expect(current).not.toBe(first);
+    act(() => current.focus());
+    await act(async () => finish({ ...FILES, files: FILES.files.slice(1) }));
+    expect(document.activeElement).toBe(current);
+    expect(current.isConnected).toBe(true);
+    expect(vi.mocked(listWorkspaceTree).mock.calls.map(([, path]) => path))
+      .toEqual([workspace, workspace, '/work/elsewhere', workspace]);
+    expect(observed.openedFiles).toEqual([]);
+  });
+
+  it.each(['same chat', 'new sibling', 'different chat', 'parked tree'])(
+    'keeps delayed tree focus with its current dock owner: %s', async reason => {
+      const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+      onTestFinished(() => { focus.mockRestore(); });
+      const { first, reads, resize } = await previewTree();
+      let finish!: (value: typeof FILES) => void;
+      vi.mocked(listWorkspaceTree).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+      await activate('#dock-files-tree [aria-label="Refresh files"]');
+      expect(document.activeElement).toBe(first);
+      if (reason === 'different chat') await choose(SESSION_ID_2);
+      if (reason === 'parked tree') await resize(1359);
+      const owner = document.activeElement;
+      const files = reason === 'new sibling' ? [{ path: 'src/fresh.ts', dir: 'src', name: 'fresh.ts' }] : FILES.files.slice(1);
+      await act(async () => finish({ ...FILES, files }));
+      // A closed panel can retain the same workspace's tree. A root change
+      // must discard it. In either case the old reply must have no effect.
+      if (reason === 'different chat') {
+        expect(first.isConnected).toBe(true);
+        expect(first.closest('[hidden]')).toBe(panel('files'));
+        expect(owner).not.toBe(first);
+      } else expect(first.isConnected).toBe(false);
+      if (reason === 'same chat') {
+        const next = element('[data-tree-path="src/main.ts"]');
+        expect(document.activeElement).toBe(next);
+        press(next, 'ArrowUp');
+        expect(document.activeElement).toBe(element('[data-tree-path="src"]'));
+      } else if (reason === 'new sibling') {
+        const parent = element('[data-tree-path="src"]');
+        expect(document.activeElement).toBe(parent);
+        press(parent, 'ArrowDown');
+        expect(document.activeElement).toBe(element('[data-tree-path="src/fresh.ts"]'));
+      } else expect(document.activeElement).toBe(owner);
+      if (reason === 'parked tree') {
+        await resize(1360);
+        expect(document.activeElement).toBe(tabButton('files'));
+      }
+      expect(reads).toEqual(['src/app.tsx']);
+      expect(listWorkspaceTree).toHaveBeenCalledTimes(2);
+      expect(native.invoke.mock.calls.some(([name]) => ['send_prompt', 'reply_permission'].includes(name))).toBe(false);
+    },
+  );
 
   it('keeps one tree and file strip at the wide boundary, parks without reading and returns to the newer row', async () => {
     const { first, second, reads, resize } = await previewTree();

@@ -112,7 +112,7 @@ pub trait RemoteBackend: Send + Sync {
 impl RemoteBackend for AppRuntime {
     fn snapshot<'a>(&'a self) -> BoxFut<'a, Value> {
         Box::pin(async move {
-            let (mut snapshot, turn) = self.snapshot_with_turn().await?;
+            let (mut snapshot, turn) = self.paired_snapshot_with_turn().await?;
             // A detached title generator can update storage without replacing
             // the displayed row. Review the same title as the project list.
             if let Some(active) = &mut snapshot.session {

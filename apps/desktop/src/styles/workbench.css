@@ -6303,6 +6303,11 @@ body:has(> .context-menu) .toast-stack:not([inert]) {
   z-index: 1699;
 }
 
+/* Template dropdowns portal below context menus at 1600. */
+body:has(> .dropdown-menu) .toast-stack:not([inert]) {
+  z-index: 1599;
+}
+
 .toast-stack[data-overflow] {
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -13790,7 +13795,7 @@ html:is([data-text-rendering='legibility'], [data-text-rendering='precision'])
   outline-offset: -2px;
 }
 
-.settings-language-servers {
+:is(.settings-language-servers, .settings-formatters) {
   padding: 5px 16px 9px;
   border-bottom: 1px solid var(--border-subtle);
   color: var(--text-secondary);
@@ -13799,28 +13804,28 @@ html:is([data-text-rendering='legibility'], [data-text-rendering='precision'])
   overflow-wrap: anywhere;
 }
 
-.settings-language-servers summary {
+:is(.settings-language-servers, .settings-formatters) summary {
   cursor: pointer;
   padding: 4px 0;
 }
 
-.settings-language-servers summary:hover {
+:is(.settings-language-servers, .settings-formatters) summary:hover {
   color: var(--text-primary);
 }
 
-.settings-language-servers summary:focus-visible {
+:is(.settings-language-servers, .settings-formatters) summary:focus-visible {
   outline: 2px solid var(--text-secondary);
   outline-offset: 2px;
   border-radius: 4px;
 }
 
-.settings-language-servers p,
-.settings-language-servers ul {
+:is(.settings-language-servers, .settings-formatters) p,
+:is(.settings-language-servers, .settings-formatters) ul {
   padding: 0;
   margin: 4px 0;
 }
 
-.settings-language-servers li {
+:is(.settings-language-servers, .settings-formatters) li {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 2px 10px;
@@ -13828,17 +13833,25 @@ html:is([data-text-rendering='legibility'], [data-text-rendering='precision'])
   border-top: 1px solid var(--border-subtle);
 }
 
-.settings-language-servers bdi {
+:is(.settings-language-servers, .settings-formatters) bdi {
   color: var(--text-primary);
   font-weight: 500;
 }
 
-.settings-language-servers .muted {
+:is(.settings-language-servers, .settings-formatters) .muted {
   grid-column: 1 / -1;
 }
 
 @media (max-width: 1050px) {
-  .settings-language-servers { padding-inline: 12px; }
+  :is(.settings-language-servers, .settings-formatters) { padding-inline: 12px; }
+}
+
+.settings-formatters .formatter-status-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
 }
 
 .settings-pref-row .segmented-control {
@@ -18268,16 +18281,19 @@ html[data-resolved-scheme='light'] .file-viewer-layer {
   outline-offset: -2px;
 }
 
-.file-tab-label[data-moving] {
+.file-tab-label[data-moving],
+.dock-file-tab-label[data-moving] {
   cursor: grabbing;
   color: var(--text-secondary);
 }
 
-.file-tab[data-drop] {
+.file-tab[data-drop],
+.dock-file-tab[data-drop] {
   position: relative;
 }
 
-.file-tab[data-drop]::after {
+.file-tab[data-drop]::after,
+.dock-file-tab[data-drop]::after {
   content: '';
   position: absolute;
   pointer-events: none;
@@ -18287,8 +18303,10 @@ html[data-resolved-scheme='light'] .file-viewer-layer {
   background: var(--text-primary);
 }
 
-.file-tab[data-drop="before"]::after { left: -2px; }
-.file-tab[data-drop="after"]::after { right: -2px; }
+.file-tab[data-drop="before"]::after,
+.dock-file-tab[data-drop="before"]::after { left: -2px; }
+.file-tab[data-drop="after"]::after,
+.dock-file-tab[data-drop="after"]::after { right: -2px; }
 
 .file-tab-close,
 .dock-file-close {
