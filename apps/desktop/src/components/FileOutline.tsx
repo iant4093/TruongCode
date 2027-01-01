@@ -14,6 +14,8 @@ import { getContextMenuRequest } from './ContextMenu';
 export type OutlineJump = {
   file: WorkspaceFileContent; line: number; column: number; current: () => boolean;
   clearSelection?: boolean;
+  /** Only an explicit line jump may become a passive marker on tab return. */
+  rememberLine?: boolean;
 };
 
 export type LookupOwner = {

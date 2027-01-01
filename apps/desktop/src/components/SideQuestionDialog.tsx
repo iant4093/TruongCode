@@ -3,6 +3,7 @@ import { Check, Copy, X } from 'lucide-react';
 import {
   askAside, cancelAside, prepareAside, prepareAsideSelection, type AsideKey, type AsidePreview, type AsideThread,
 } from '../contract';
+import { reviewAtEnd } from '../lib/reviewScroll';
 import { watchVisibility, windowVisible } from '../lib/visibility';
 import { useButtonCopy } from '../lib/copyAction';
 import { selectElementText } from '../lib/fieldEdit';
@@ -17,12 +18,13 @@ import { SideHandoff, type DraftView } from './SideHandoff';
 import { SideLiteral } from './SideLiteral';
 import { SideLookup, type LookupView } from './SideLookup';
 import { SidePrompt } from './SidePrompt';
+import { SideRequest, startSideRequest, type SideRequestInfo } from './SideRequest';
 import { SavedSideQuestions, type SavedView } from './SavedSideQuestions';
 
 type Phase =
   | { kind: 'edit' | 'preparing' | 'asking' }
   | { kind: 'review'; preview: AsidePreview }
-  | { kind: 'answer'; text: string; canFollow: boolean; saved?: boolean }
+  | { kind: 'answer'; text: string; canFollow: boolean; saved?: boolean; info?: SideRequestInfo }
   | { kind: 'failed'; message: string };
 
 interface Props {
@@ -61,7 +63,9 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
   const [include, setInclude] = useState(false);
   const [allowLookups, setAllowLookups] = useState(false);
   const [lookup, setLookup] = useState<LookupView | null>(null);
-  const [history, setHistory] = useState<SideExchange[]>([]);
+  // Keep live request details separate from every saved or forwarded pair.
+  const [past, setPast] = useState<{ pair: SideExchange; info?: SideRequestInfo }[]>([]);
+  const history = past.map(entry => entry.pair);
   const [expanded, setExpanded] = useState(false);
   const [phase, setPhase] = useState<Phase>({ kind: 'edit' });
   const [local, setLocal] = useState<SavedView | DraftView | null>(null);
@@ -162,8 +166,7 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
   // Long reviews need a complete pass through the scrollable body. Keep
   // the cost and action accessible at small heights and high zoom.
   function readToEnd() {
-    const node = body.current;
-    return !!node && node.scrollTop + node.clientHeight >= node.scrollHeight - 1;
+    return reviewAtEnd(body.current);
   }
 
   // A selection is granted for one foreground review only. Keeping the
@@ -246,7 +249,7 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
     setAllowLookups(false);
     if (independent) {
       forget();
-      setHistory([]);
+      setPast([]);
       setInclude(false);
     }
     setExpanded(false);
@@ -255,7 +258,7 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
 
   function followUp() {
     if (!owns() || phase.kind !== 'answer' || !phase.canFollow || !source.current) return;
-    setHistory([...history, { question, answer: phase.text }].slice(-6));
+    setPast([...past, { pair: { question, answer: phase.text }, info: phase.info }].slice(-6));
     setQuestion('');
     setAllowLookups(false);
     setInclude(false);
@@ -281,7 +284,7 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
     const previous = retry ? [] : history;
     if (retry) {
       forget();
-      setHistory([]);
+      setPast([]);
       setInclude(false);
     }
     const thread: AsideThread | null = previous.length ? source.current : { kind: 'new' };
@@ -317,6 +320,10 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
   async function ask(event: MouseEvent<HTMLButtonElement>) {
     const request = active.current;
     if (!request || sent.current || !owns() || phase.kind !== 'review' || !ready) return;
+    if (!excerpt && !readToEnd()) {
+      setReady(false);
+      return;
+    }
     if (excerpt) {
       if (!pressed(event)) return;
       if (!excerpt.current() || !visible() || !readToEnd() || !displayed(literal.current, phase.preview.body) ||
@@ -330,7 +337,9 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
     sent.current = true;
     setPhase({ kind: 'asking' });
     try {
+      const finish = startSideRequest(phase.preview);
       const answer = await askAside(request, phase.preview.review_id);
+      const info = finish();
       if (!owns() || request !== active.current) {
         release(request);
         return;
@@ -344,7 +353,7 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
         ? { kind: 'follow', request_id: request, review_id: phase.preview.review_id }
         : null;
       setExpanded(false);
-      setPhase({ kind: 'answer', text: answer, canFollow });
+      setPhase({ kind: 'answer', text: answer, canFollow, info });
     } catch (reason) {
       if (!owns() || request !== active.current) return;
       revoke();
@@ -422,13 +431,13 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
         <div role="dialog" aria-modal="true" aria-labelledby="aside-title" ref={dialog}
           className="panel confirm-dialog side-question" data-aside="lookup">
           <SideLookup view={lookup} target={target} current={currentLookup} onClose={dismiss}
-            onBack={cancelLookup} onAnswer={(text, review_id) => {
+            onBack={cancelLookup} onAnswer={(text, review_id, info) => {
               if (!currentLookup()) return;
               active.current = null;
               source.current = { kind: 'follow', request_id: lookup.request, review_id };
               setExpanded(false);
               setLookup(null);
-              setPhase({ kind: 'answer', text, canFollow: true });
+              setPhase({ kind: 'answer', text, canFollow: true, info });
             }} />
         </div>
       </div>
@@ -457,7 +466,7 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
               const last = reply.exchanges[reply.exchanges.length - 1];
               source.current = receipt;
               savedKey.current = reply.key;
-              setHistory(reply.exchanges.slice(0, -1));
+              setPast(reply.exchanges.slice(0, -1).map(pair => ({ pair })));
               setQuestion(last.question);
               setInclude(false);
               setAllowLookups(false);
@@ -519,9 +528,7 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
         <div className="aside-body" ref={body} tabIndex={phase.kind === 'edit' ? -1 : 0}
           aria-label={answer ? 'Answer' : preview ? 'Request details' : 'Side question details'}
           role="region" onKeyDown={readAnswer} onScroll={() => {
-            if (!preview) return;
-            const end = readToEnd();
-            if (excerpt || end) setReady(end);
+            if (preview) setReady(readToEnd());
           }}>
           {phase.kind === 'edit' && (
             <>
@@ -596,16 +603,18 @@ function QuestionSession({ session, current, onClose, beginDraft }: Props) {
               {clean && <p role="status">Saved on this device with this chat.</p>}
               <SidePrompt text={question} current={owns} />
               <SideAnswer text={answer} current={owns} primary />
+              {phase.kind === 'answer' && phase.info && <SideRequest info={phase.info} current={owns} />}
               {copy === 'failed' && <p role="alert" className="aside-error">Couldn’t copy. Select the answer to copy it manually.</p>}
             </>
           )}
           {canBrowse && (
             <div className="aside-transcript">
               <ol id="aside-previous" hidden={!expanded}>
-                {expanded && history.map((pair, index) => (
+                {expanded && past.map(({ pair, info }, index) => (
                   <li key={index}>
                     <SidePrompt text={pair.question} current={owns} label={`Previous question ${index + 1}`} />
                     <SideAnswer text={pair.answer} current={owns} label={`Previous answer ${index + 1}`} />
+                    {info && <SideRequest info={info} current={owns} />}
                   </li>
                 ))}
               </ol>

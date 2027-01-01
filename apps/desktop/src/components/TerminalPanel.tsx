@@ -68,6 +68,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { TerminalStatus } from './PanelStatus';
+import { emitToast } from '../lib/toastBus';
 import { OtherTerminalProjects, TerminalProjects } from './TerminalProjects';
 import {
   otherTerminalProjects, parkedTerminalLimit, projectSelection, selectedTerminals,
@@ -136,7 +137,10 @@ import {
   selectionIntersectsTerminal, terminalSelection, windowsSelectionCopy, type TerminalSelection,
 } from '../lib/terminalSelection';
 import { TerminalSelectionKeys } from '../lib/terminalSelectionKeys';
-import { ariaKeyshortcuts, chordFromEvent, eventMatchesChords, type EffectiveKeymap } from '../lib/keymap';
+import {
+  ariaKeyshortcuts, chordFromEvent, eventMatchesChords, fixedShortcutLabel,
+  matchesFixedFindNext, matchesFixedFindPrevious, type EffectiveKeymap,
+} from '../lib/keymap';
 import {
   promptBindingFree, promptShortcut, terminalPrompts, type TerminalPrompts,
 } from '../lib/terminalPrompts';
@@ -277,6 +281,24 @@ export interface TerminalPanelProps {
   onOpenWebLink?: (url: string, owner: TerminalWebLink) => void;
 }
 
+interface MatchAnchor {
+  range: NonNullable<ReturnType<Terminal['getSelectionPosition']>>;
+  buffer: Terminal['buffer']['active'];
+  marker?: ReturnType<Terminal['registerMarker']>;
+}
+
+function sameMatch(anchor: MatchAnchor, buffer: MatchAnchor['buffer'], range: MatchAnchor['range']) {
+  const { start, end } = anchor.range;
+  const row = anchor.marker?.line ?? start.y;
+  return anchor.buffer === buffer && !anchor.marker?.isDisposed && row === range.start.y &&
+    start.x === range.start.x && end.x === range.end.x && end.y - start.y === range.end.y - row;
+}
+
+function forgetMatch(runtime: TerminalRuntime) {
+  runtime.match?.marker?.dispose();
+  runtime.match = undefined;
+}
+
 interface TerminalRuntime {
   term: Terminal;
   fit: FitAddon;
@@ -284,6 +306,8 @@ interface TerminalRuntime {
   search: SearchAddon;
   /** `SearchAddon.onDidChangeResults` subscription (disposed with the terminal). */
   searchResults: { dispose(): void };
+  /** A null anchor means the selected hit vanished. Wait for deliberate navigation. */
+  match?: MatchAnchor | null;
   fileLinks?: { dispose(): void };
   linkGestures: ReturnType<typeof terminalLinkGestures>;
   prompts?: TerminalPrompts;
@@ -471,7 +495,9 @@ function TerminalPanelImpl({
   const [listeners, setListeners] = useState<'pending' | 'failed' | 'ready'>('pending');
   const [listenerAttempt, setListenerAttempt] = useState(0);
   const [tabs, setTabs] = useState<TerminalTab[]>([]);
-  type Parked = TerminalProject<TerminalRuntime>;
+  type Group = TerminalProject<TerminalRuntime>;
+  type ParkedEntry = Group['entries'][number] & { closeState?: 'closing' | 'unconfirmed' };
+  type Parked = Omit<Group, 'entries'> & { entries: ParkedEntry[] };
   const [projects, setProjects] = useState(() => new Map<string, Parked>());
   const projectsRef = useRef(projects);
   const parked = useMemo(() => [...projects.values()].flatMap(project => project.entries.map(item => item.tab)), [projects]);
@@ -895,7 +921,36 @@ function TerminalPanelImpl({
 
   // --- T103: in-panel search (xterm SearchAddon) ---------------------------
 
+  const observeResults = useCallback((key: number, runtime: TerminalRuntime) => {
+    const { search, term } = runtime;
+    return search.onDidChangeResults(event => {
+      if (activeKeyRef.current !== key || runtimesRef.current.get(key)?.search !== search || !searchRef.current.open) return;
+      const range = term.getSelectionPosition?.();
+      const buffer = term.buffer.active;
+      // A background refresh can select a different hit when output has
+      // replaced or scrolled the old one out of history. Only a user step
+      // may move the selection. A single marker follows a surviving line.
+      if (runtime.match !== undefined && (!runtime.match || !range || !sameMatch(runtime.match, buffer, range))) {
+        forgetMatch(runtime);
+        runtime.match = null;
+        if (range) {
+          search.clearActiveDecoration();
+          term.clearSelection();
+        }
+        setSearchResult({ resultIndex: -1, resultCount: event.resultCount });
+        return;
+      }
+      if (range && !runtime.match) {
+        const marker = buffer.type === 'normal'
+          ? term.registerMarker?.(range.start.y - buffer.baseY - buffer.cursorY) : undefined;
+        runtime.match = { range, buffer, marker };
+      }
+      setSearchResult({ resultIndex: event.resultIndex, resultCount: event.resultCount });
+    });
+  }, []);
+
   const clearRuntimeSearch = useCallback((runtime: TerminalRuntime, clearSelection = true) => {
+    forgetMatch(runtime);
     try {
       runtime.search.clearDecorations();
     } catch {
@@ -911,7 +966,7 @@ function TerminalPanelImpl({
   }, []);
 
   const runTerminalSearch = useCallback(
-    (direction: TerminalSearchDirection) => {
+    (direction: TerminalSearchDirection | 'refresh') => {
       const state = searchRef.current;
       const key = activeKeyRef.current;
       const runtime = key === null ? undefined : runtimesRef.current.get(key);
@@ -936,6 +991,7 @@ function TerminalPanelImpl({
         return;
       }
       try {
+        if (direction !== 'refresh') forgetMatch(runtime);
         if (direction === 'restart') {
           // Start at the top of the buffer. The addon keeps the current match
           // when an extended query still matches, so only a fresh search (bar
@@ -950,7 +1006,22 @@ function TerminalPanelImpl({
           currentResolvedScheme(),
           paletteRef.current,
         );
-        if (direction === 'previous') runtime.search.findPrevious(query, options);
+        if (direction === 'refresh') {
+          const { term, search } = runtime;
+          const buffer = term.buffer.active;
+          const before = term.getSelectionPosition?.();
+          // Leave any selection the reader made outside Find alone.
+          if (before && (!runtime.match || !sameMatch(runtime.match, buffer, before))) return;
+          const top = buffer.viewportY;
+          try {
+            // Invalidate cached highlights and extend the current hit, as on
+            // a normal quiet-buffer refresh. Do not advance the selection.
+            search.clearDecorations();
+            search.findPrevious(query, { ...options, incremental: true });
+          } finally {
+            if (term.buffer.active === buffer && buffer.viewportY !== top) term.scrollToLine(top);
+          }
+        } else if (direction === 'previous') runtime.search.findPrevious(query, options);
         else runtime.search.findNext(query, options);
         setSearchError(null);
       } catch {
@@ -1227,12 +1298,7 @@ function TerminalPanelImpl({
         }),
         prompts: terminalPrompts(term, container),
       };
-      runtime.searchResults = search.onDidChangeResults((event) => {
-        // Only the active tab's count is displayed; a background tab re-runs
-        // its search when it becomes active again.
-        if (activeKeyRef.current !== key || runtimesRef.current.get(key)?.search !== search) return;
-        setSearchResult({ resultIndex: event.resultIndex, resultCount: event.resultCount });
-      });
+      runtime.searchResults = observeResults(key, runtime);
       runtimesRef.current.set(key, runtime);
       function running() {
         if (changing.current || !openRef.current || !visibleRef.current || runtimesRef.current.get(key) !== runtime) return null;
@@ -1439,7 +1505,7 @@ function TerminalPanelImpl({
       // Measure once mounted (the pane is visible on creation).
       requestAnimationFrame(() => fitRuntime(key));
     },
-    [captureSelection, copySelection, findPress, fitRuntime, handleTerminalData, pasteFromClipboard, selectionKeys, setNotice],
+    [captureSelection, copySelection, findPress, fitRuntime, handleTerminalData, observeResults, pasteFromClipboard, selectionKeys, setNotice],
   );
 
   const startTab = useCallback(
@@ -1593,6 +1659,7 @@ function TerminalPanelImpl({
       runtime.prompts?.dispose();
       runtime.directories?.dispose();
       runtime.fileLinks?.dispose();
+      forgetMatch(runtime);
       runtime.searchResults.dispose();
     } catch {
       // Already disposed.
@@ -1616,6 +1683,7 @@ function TerminalPanelImpl({
   // addon + result listener are disposed and a new listener is registered.
   const rebuildRuntimeSearch = useCallback((key: number, runtime: TerminalRuntime) => {
     try {
+      forgetMatch(runtime);
       runtime.searchResults.dispose();
     } catch {
       // Already disposed.
@@ -1627,16 +1695,13 @@ function TerminalPanelImpl({
     }
     const search = new SearchAddon({ highlightLimit: TERMINAL_SEARCH_HIGHLIGHT_LIMIT });
     runtime.search = search;
-    runtime.searchResults = search.onDidChangeResults((event) => {
-      if (activeKeyRef.current !== key || runtimesRef.current.get(key)?.search !== search) return;
-      setSearchResult({ resultIndex: event.resultIndex, resultCount: event.resultCount });
-    });
+    runtime.searchResults = observeResults(key, runtime);
     try {
       runtime.term.loadAddon(search);
     } catch {
       // A disposed terminal is being torn down; nothing left to search.
     }
-  }, []);
+  }, [observeResults]);
 
   const canLaunch = useCallback(() => {
     if (changing.current || reviewRef.current || recovery === 'checking' || recovery === 'closing') return false;
@@ -1659,7 +1724,8 @@ function TerminalPanelImpl({
       return;
     }
     suppressCreateRef.current = false;
-    const key = nextTerminalTabKey([...current, ...parked]);
+    const reserved = [...projectsRef.current.values()].flatMap(group => group.entries.map(entry => entry.tab));
+    const key = nextTerminalTabKey([...current, ...reserved]);
     setRecovery('idle');
     requested.current.set(key, {
       owner: ownerRef.current,
@@ -1669,7 +1735,7 @@ function TerminalPanelImpl({
     setActiveKey(key);
     setMenu(null);
     return key;
-  }, [canLaunch, parked, setActiveKey, setMenu, setNotice, updateTabs]);
+  }, [canLaunch, setActiveKey, setMenu, setNotice, updateTabs]);
 
   const activateTab = useCallback(
     (key: number) => {
@@ -1720,6 +1786,47 @@ function TerminalPanelImpl({
     setActiveKey(key, true);
   }, [closeSearch, setActiveKey]);
 
+  const removeParked = useCallback((id: string) => {
+    for (const [workspace, project] of projectsRef.current) {
+      const item = project.entries.find(entry => entry.tab.id === id);
+      if (!item) continue;
+      const remaining = projectSelection(project, other => other !== id);
+      storeProject(workspace, remaining);
+      disposeRuntime(item.runtime);
+      if (!remaining && workspace === workspaceRef.current && openRef.current && !tabsRef.current.length) {
+        suppressCreateRef.current = true;
+        setRecovery('ended');
+      }
+      return;
+    }
+  }, [disposeRuntime, storeProject]);
+
+  // A lost Close receipt cannot tell us whether the host ran the command.
+  // Keep the detached emulator in the project registry (including its live
+  // updater count), with no input route until an explicit verified Retry.
+  const closeAttached = useCallback((workspace: string, entry: ParkedEntry) => {
+    const previous = projectsRef.current.get(workspace);
+    storeProject(workspace, previous
+      ? { ...previous, entries: [...previous.entries, entry] }
+      : { entries: [entry], active: entry.tab.key, split: null, ratio: 0.5 });
+    const settle = (receipt: unknown) => {
+      const group = projectsRef.current.get(workspace);
+      // Exit can retire the entry and a new tab can reuse its numeric key.
+      if (!mountedRef.current || !group?.entries.includes(entry)) return;
+      if (typeof receipt === 'boolean') {
+        // false means this exact host ID is already gone.
+        removeParked(entry.tab.id);
+        return;
+      }
+      storeProject(workspace, { ...group, entries: group.entries.map(item =>
+        item === entry ? { ...item, closeState: 'unconfirmed' } : item) });
+      if (workspace === workspaceRef.current && !openRef.current && visibleRef.current && !changing.current) {
+        emitToast('error', 'Terminal close unconfirmed. Open Terminal and select Retry to check its status.');
+      }
+    };
+    void closeTerminal(entry.tab.id).then(settle, () => settle(null));
+  }, [removeParked, storeProject]);
+
   const closeTab = useCallback(
     (key: number) => {
       const current = tabsRef.current;
@@ -1732,15 +1839,24 @@ function TerminalPanelImpl({
       runtimesRef.current.delete(key);
       containersRef.current.delete(key);
       requested.current.delete(key);
-      if (runtime) disposeRuntime(runtime);
-      if (tab.id !== null) void closeTerminal(tab.id).catch(() => undefined);
+      if (retainProjects && runtime && tab.status === 'running' && tab.id) {
+        runtime.linkGestures.revoke();
+        runtime.nativePasteFallback = false;
+        runtime.pendingInput = '';
+        clearRuntimeSearch(runtime);
+        runtime.container.remove();
+        closeAttached(workspaceRef.current, { tab: { ...tab, id: tab.id }, runtime, closeState: 'closing' });
+      } else {
+        if (runtime) disposeRuntime(runtime);
+        if (tab.id !== null) void closeTerminal(tab.id).catch(() => undefined);
+      }
       updateTabs((previous) => previous.filter((candidate) => candidate.key !== key));
       setMenu(null);
       if (activeKeyRef.current === key) {
         setActiveKey(neighbour);
       }
       if (current.length <= 1) {
-        // Closing the last terminal closes the panel (the shells are all gone).
+        // Hide the panel on the last visible close without waiting for IPC.
         // T103: closing the last terminal also closes the search bar.
         closeSearch(false);
         suppressCreateRef.current = true;
@@ -1748,7 +1864,8 @@ function TerminalPanelImpl({
         return;
       }
     },
-    [closeSearch, disposeRuntime, onClosePanel, setActiveKey, setMenu, setSplit, updateTabs],
+    [clearRuntimeSearch, closeAttached, closeSearch, disposeRuntime, onClosePanel, retainProjects,
+      setActiveKey, setMenu, setSplit, updateTabs],
   );
 
   const restartTab = useCallback(
@@ -2048,21 +2165,6 @@ function TerminalPanelImpl({
     [closeMenu],
   );
 
-  const removeParked = useCallback((id: string) => {
-    for (const [workspace, project] of projectsRef.current) {
-      const item = project.entries.find(entry => entry.tab.id === id);
-      if (!item) continue;
-      const remaining = projectSelection(project, other => other !== id);
-      storeProject(workspace, remaining);
-      disposeRuntime(item.runtime);
-      if (!remaining && workspace === workspaceRef.current && openRef.current && !tabsRef.current.length) {
-        suppressCreateRef.current = true;
-        setRecovery('ended');
-      }
-      return;
-    }
-  }, [disposeRuntime, storeProject]);
-
   // --- effects -------------------------------------------------------------
 
   // Listen to the host's terminal channels once. Every handler reads live state
@@ -2136,8 +2238,9 @@ function TerminalPanelImpl({
         ownerRef.current !== owner || changing.current) return;
     if (!tabsRef.current.length) {
       if (!retainProjects || !openRef.current || !visibleRef.current) return;
-      if (projectsRef.current.has(workspace)) {
-        if (recovery === 'idle') retryResume(value => value + 1);
+      const parked = projectsRef.current.get(workspace);
+      if (parked) {
+        if (recovery === 'idle' && !parked.entries.some(entry => entry.closeState)) retryResume(value => value + 1);
         return;
       }
       if (recovery !== 'ended' && recovery !== 'limited') return;
@@ -2279,7 +2382,8 @@ function TerminalPanelImpl({
   const trigger = useRef({ open: false, retry: 0 });
   useLayoutEffect(() => {
     if (!retainProjects || connecting) return;
-    const requested = open && (!trigger.current.open || retry !== trigger.current.retry);
+    const explicitRetry = retry !== trigger.current.retry;
+    const requested = open && (!trigger.current.open || explicitRetry);
     trigger.current = { open, retry };
     if (!open || !visible || projectChanging || pasteBlocked) {
       setRecovery('idle');
@@ -2291,7 +2395,8 @@ function TerminalPanelImpl({
       // in the chat editor. The user can still move away deliberately.
       panel.current?.focus({ preventScroll: true });
     }
-    if (!requested || !group) {
+    if (!requested || !group || group.entries.some(entry =>
+        entry.closeState === 'closing' || (entry.closeState === 'unconfirmed' && !explicitRetry))) {
       setRecovery(current => current === 'checking' ? 'idle' : current);
       return;
     }
@@ -2340,6 +2445,7 @@ function TerminalPanelImpl({
     retry, setActiveKey, setSplit, storeProject, updateTabs]);
 
   const unavailable = projects.get(workspacePath);
+  const closePending = unavailable?.entries.some(entry => entry.closeState === 'closing');
   // Freeze exact entries before dispatch, and release only the same entries
   // on acknowledgement. An intervening exit can already have retired one.
   const closeReviewed = (targets: typeof others.targets, background: boolean) => {
@@ -2349,14 +2455,15 @@ function TerminalPanelImpl({
       const entry = projectsRef.current.get(workspace)?.entries.find(row => row.tab.id === id);
       return entry ? [{ workspace, entry }] : [];
     });
-    if (entries.length !== targets.length) return;
+    if (entries.length !== targets.length || entries.some(({ entry }) => entry.closeState === 'closing')) return;
     for (const path of affected) closingProjects.current.add(path);
     if (background) setClosingOthers(true);
     else setRecovery('closing');
     void Promise.all(entries.map(async ({ workspace, entry }) => {
       try {
-        await closeTerminal(entry.tab.id);
-        if (mountedRef.current && projectsRef.current.get(workspace)?.entries.includes(entry)) {
+        const receipt = await closeTerminal(entry.tab.id);
+        if (typeof receipt === 'boolean' && mountedRef.current &&
+            projectsRef.current.get(workspace)?.entries.includes(entry)) {
           removeParked(entry.tab.id);
         }
       } catch { /* Keep an unacknowledged terminal available for a fresh review. */ }
@@ -2802,14 +2909,28 @@ function TerminalPanelImpl({
 
   const handleSearchBarKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLDivElement>) => {
-      if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229 || event.key !== 'Escape') return;
+      if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229 ||
+          event.getModifierState('AltGraph')) return;
+      // Local Find bars own the fixed chords only while focused. The PTY
+      // keeps Ctrl+G, and custom session Find steps stay in the transcript.
+      if (matchesFixedFindNext(event, mac) || matchesFixedFindPrevious(event, mac)) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat && document.activeElement === event.target && searchRef.current.open &&
+            !changing.current && !pasteBlockedRef.current && !pendingPaste.current && !menuValueRef.current &&
+            openRef.current && visibleRef.current && !document.hidden) {
+          runSearchRef.current(event.shiftKey ? 'previous' : 'next');
+        }
+        return;
+      }
+      if (event.key !== 'Escape') return;
       // Esc from a toggle/nav button closes the bar and restores terminal focus
       // (the input handles its own Esc and stops propagation first).
       event.preventDefault();
       event.stopPropagation();
       closeSearch(true);
     },
-    [closeSearch],
+    [closeSearch, mac],
   );
 
   const keepSearchFocus = useCallback((event: ReactMouseEvent<HTMLButtonElement>) => {
@@ -2835,6 +2956,40 @@ function TerminalPanelImpl({
   const tabSide = (key: number): 'left' | 'right' | undefined =>
     layout && split ? key === split[0] ? 'left' : key === split[1] ? 'right' : undefined : undefined;
   const active = tabs.find((tab) => tab.key === activeKey);
+
+  // The search addon refreshes after 200 ms of quiet. A busy log may
+  // never pause. Coalesce parsed frames into at most one additional scan
+  // per 750 ms, scoped to the exact visible search and attached shell.
+  useEffect(() => {
+    if (!shown || projectChanging || pasteBlocked || pasteReview || review || menu ||
+        !search.open || !search.query || searchError || active?.status !== 'running') return;
+    const runtime = runtimesRef.current.get(active.key);
+    if (!runtime) return;
+    const launch = runtime.launch;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let parsedAt = 0;
+    const parsed = runtime.term.onWriteParsed?.(() => {
+      parsedAt = performance.now();
+      if (timer !== undefined) return;
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (performance.now() - parsedAt >= 200 || document.hidden || !document.hasFocus() ||
+            !searchInputRef.current?.closest('.terminal-search')?.contains(document.activeElement) ||
+            ownerRef.current !== owner || searchRef.current !== search || activeKeyRef.current !== active.key ||
+            runtimesRef.current.get(active.key) !== runtime || runtime.launch !== launch ||
+            !tabsRef.current.includes(active) || !visibleRef.current || !openRef.current || changing.current ||
+            pendingPaste.current || pasteBlockedRef.current || reviewRef.current || menuValueRef.current ||
+            composing.current) return;
+        runTerminalSearch('refresh');
+      }, 750);
+    });
+    return () => {
+      parsed?.dispose();
+      clearTimeout(timer);
+    };
+  }, [shown, projectChanging, pasteBlocked, pasteReview, review, menu, search, searchError,
+    active, owner, runTerminalSearch]);
+
   const terminalId = shown && !review && !menu && !search.open && workspacePath === workspaceRef.current &&
     active?.status === 'running' ? active.id : null;
   const focusKeys = terminalId && onMoveRegion && !pasteBlocked ? regionKeys : undefined;
@@ -2916,6 +3071,7 @@ function TerminalPanelImpl({
     'Manage ' + others.targets.length + ' terminals in other projects';
   const reviewAllowed = shown && !connecting && !pasteBlocked && !projectChanging && !menu && !pasteReview &&
     !prefix.hint && !closingOthers && recovery !== 'checking' && recovery !== 'closing' &&
+    ![...projects].some(([path, group]) => path !== workspacePath && group.entries.some(entry => entry.closeState === 'closing')) &&
     tabs.every(tab => tab.status !== 'starting');
   const reviewCurrent = reviewAllowed && review?.list === others && review.owner === owner &&
     review.tabs === tabs && review.active === activeKey;
@@ -3078,9 +3234,10 @@ function TerminalPanelImpl({
         </div>
       </div>
       {shown && !projectChanging && !pasteBlocked && (recovery === 'checking' || recovery === 'closing' || unavailable ? (
-        recovery === 'checking' || recovery === 'closing' ?
+        recovery === 'checking' || recovery === 'closing' || closePending ?
           <div className="terminal-projects" role="status">{recovery === 'checking' ? 'Verifying terminals…' : 'Closing terminals…'}</div> :
           unavailable && <TerminalProjects
+            unconfirmed={unavailable.entries.some(entry => entry.closeState === 'unconfirmed')}
             key={unavailable.entries.map(entry => entry.tab.key).join('-')}
             count={unavailable.entries.length} retry={() => retryResume(value => value + 1)} close={closeUnavailable} />
       ) : recovery === 'ended' ? (
@@ -3389,7 +3546,8 @@ function TerminalPanelImpl({
               type="button"
               className="terminal-search-button"
               aria-label="Previous match"
-              title="Previous match (Shift+Enter / ↑)"
+              title={'Previous match (Shift+Enter / ↑ / ' + fixedShortcutLabel('findPrevious', mac) + ')'}
+              aria-keyshortcuts={ariaKeyshortcuts(['Mod+Shift+G', 'Ctrl+Shift+G'], mac)}
               data-testid="terminal-search-previous"
               disabled={!searchHasMatches}
               onMouseDown={keepSearchFocus}
@@ -3401,7 +3559,8 @@ function TerminalPanelImpl({
               type="button"
               className="terminal-search-button"
               aria-label="Next match"
-              title="Next match (Enter / ↓)"
+              title={'Next match (Enter / ↓ / ' + fixedShortcutLabel('findNext', mac) + ')'}
+              aria-keyshortcuts={ariaKeyshortcuts(['Mod+G', 'Ctrl+G'], mac)}
               data-testid="terminal-search-next"
               disabled={!searchHasMatches}
               onMouseDown={keepSearchFocus}

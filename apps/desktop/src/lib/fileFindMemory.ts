@@ -4,6 +4,7 @@ import { completeFileText, matchesFileLabel } from './filePathCopy';
 import { FILE_TAB_LIMIT, validTabPath, type FileTabs } from './fileTabs';
 import { normalizeSessionId } from './sessionMentions';
 import { loadedSourceFingerprint } from './sourceComments';
+import type { SourceLayout } from './sourceViewport';
 import { visibleWorkspacePath } from './visiblePath';
 
 export function verifiedFindOwner(chat: SessionDto | null, rows: readonly SessionDto[]) {
@@ -21,7 +22,7 @@ interface Entry<T> {
 }
 
 interface Query { query: string; occurrence: number }
-export interface LinkedLines { line: number; endLine?: number }
+export interface LinkedLines { line: number; endLine?: number; layout?: SourceLayout }
 
 export type SourceFind = {
   restore: () => Promise<Query | null>;
@@ -30,6 +31,7 @@ export type SourceFind = {
   reference: {
     restore: () => Promise<LinkedLines | null>;
     remember: (line: number, endLine?: number) => void;
+    capture?: (measure: (line: number) => SourceLayout | undefined) => void;
     forget: () => void;
   };
 };
@@ -105,6 +107,7 @@ export class FileFindMemory {
     };
     const search = slot(this.searches);
     const reference = slot(this.references);
+    let owned: Entry<LinkedLines> | undefined;
     return {
       ...search,
       remember: (query, occurrence) => {
@@ -116,7 +119,30 @@ export class FileFindMemory {
         search.remember({ query, occurrence });
       },
       reference: {
-        ...reference,
+        forget: reference.forget,
+        restore: async () => {
+          const entry = this.references.get(path);
+          if (!entry || captureOnly) return null;
+          // A newer visit supersedes older pending reads before hashing.
+          // Only the verified visit may record a departure measurement.
+          const visit = { ...entry };
+          this.references.set(path, visit);
+          const saved = await reference.restore();
+          if (!saved || this.references.get(path) !== visit) return null;
+          owned = visit;
+          return saved.layout ? { ...saved, layout: { ...saved.layout } } : saved;
+        },
+        capture: measure => {
+          if (!owned || this.references.get(path) !== owned) return;
+          const { line, endLine } = owned.value;
+          const layout = measure(line);
+          owned.value = { line, endLine };
+          if (!layout) return;
+          const { width, height, scale, wrap } = layout;
+          if ([width, height, scale].every(v => Number.isFinite(v) && v > 0) && typeof wrap === 'boolean') {
+            owned.value.layout = { width, height, scale, wrap };
+          }
+        },
         remember: (line, endLine) => {
           if (!Number.isSafeInteger(line) || line < 1 || line > file.size ||
               (endLine !== undefined && (!Number.isSafeInteger(endLine) || endLine < line || endLine > 0xffff_ffff))) {
@@ -124,6 +150,7 @@ export class FileFindMemory {
             return;
           }
           reference.remember({ line, endLine });
+          owned = this.references.get(path);
         },
       },
     };

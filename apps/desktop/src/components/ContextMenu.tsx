@@ -65,10 +65,13 @@ import {
   pointFromElement,
   readFieldSelection,
   selectAllField,
+  selectElementText,
   selectPageText,
   type EditableField,
 } from '../lib/fieldEdit';
 import { copyToClipboard } from '../lib/clipboard';
+import { dialogText, focusedDialogText, type DialogText } from '../lib/dialogText';
+import { renderedCopy } from '../lib/markdownQuote';
 import { prepareFindSelection } from '../lib/findSelection';
 import { keyboardMessageMenuTrigger } from '../lib/messageQuotesDom';
 import { guardStopKey } from '../lib/sessionStop';
@@ -1053,6 +1056,57 @@ function openLinkContextMenu(
   });
 }
 
+function openDialogTextMenu(point: ContextMenuPoint, owner: DialogText) {
+  const { region, table } = owner;
+  const doc = region.ownerDocument;
+  let popup: HTMLElement | null = null;
+  const selection = table ? undefined : captureMenuSelection(region, { read: () => renderedCopy(region), current: owner.current });
+  const focus = (node: HTMLElement) => {
+    if (selection) selection.focusItem(node, { preventScroll: true });
+    else node.focus({ preventScroll: true });
+  };
+  const returned = () => nextRequestId === id && !getContextMenuRequest() && doc.hasFocus() && windowVisible();
+  const restore = () => {
+    if (!returned() || !popup?.contains(doc.activeElement)) return false;
+    owner.focus(focus);
+    return returned() && doc.activeElement === region && owner.current();
+  };
+  const current = (area?: HTMLTextAreaElement) => returned() && doc.activeElement === (area ?? region) &&
+    owner.current() && (!!area || !!selection?.current());
+  const copy = () => restore() && current() ? selection?.text : undefined;
+  const focusItem = (item: HTMLElement) => {
+    popup = item.closest('[data-context-menu]');
+    focus(item);
+  };
+  const id: number = table ? showContextMenu({
+    ...point, label: 'Table selection', anchor: region, focusItem, restoreFocus: restore, suppressTextActions: true,
+    sections: [{ id: 'table', items: [
+      { id: 'generic-copy', label: 'Copy', description: 'Copy from the table preview', icon: Copy,
+        enabled: false, onSelect: () => undefined },
+      { id: 'return-to-table', label: 'Return to table', onSelect: () => { if (restore()) table.focus({ preventScroll: true }); } },
+    ] }],
+  }) : openGenericContextMenu(point, region, undefined, focusItem, undefined, {
+    dialog: true, text: selection?.text ?? '', nativeCopy: copy, restoreFocus: restore,
+    copy: async () => {
+      const text = copy();
+      if (!text) return;
+      const ok = await copyToClipboard(text, current, region, { exact: true });
+      if (current()) emitToast(ok ? 'success' : 'error', ok ? 'Copied.' : 'Could not copy the selection.');
+    },
+    selectAll: () => { if (restore()) selectElementText(region, 'text'); },
+  });
+  const stop = owner.watch(() => {
+    if (getContextMenuRequest()?.id !== id) return;
+    hideContextMenu();
+    restore();
+  });
+  const unsubscribe = subscribe(() => {
+    if (getContextMenuRequest()?.id === id) return;
+    stop();
+    unsubscribe();
+  });
+}
+
 export function openGenericContextMenu(
   point: ContextMenuPoint, target: Element, selectionAction?: ContextMenuItem,
   focusItem?: ContextMenuRequest['focusItem'], sameTablePosition?: ContextMenuRequest['sameTablePosition'],
@@ -1062,6 +1116,7 @@ export function openGenericContextMenu(
     nativeCopy: () => string | undefined;
     selectAll: () => void;
     restoreFocus?: () => void;
+    dialog?: boolean;
     samePreviewPosition?: ContextMenuRequest['samePreviewPosition'];
   },
 ): number {
@@ -1089,11 +1144,15 @@ export function openGenericContextMenu(
     },
     'generic-select-all': { onSelect: scope?.selectAll ?? (() => { selectPageText(); }) },
   });
+  if (scope?.dialog) {
+    const all = sections.flatMap(section => section.items).find(item => item.id === 'generic-select-all');
+    if (all) all.description = 'Select this text';
+  }
   const anchor = target instanceof HTMLElement ? target : null;
   return showContextMenu({
     x: point.x,
     y: point.y,
-    label: scope ? 'Preview actions' : 'Page actions',
+    label: scope?.dialog ? 'Dialog actions' : scope ? 'Preview actions' : 'Page actions',
     menuId: 'page-context-menu',
     focusItem, sameTablePosition, restoreFocus: scope?.restoreFocus, samePreviewPosition: scope?.samePreviewPosition,
     textActions: scope ? { selectAll: 'generic-select-all', copy: 'generic-copy', nativeCopy: scope.nativeCopy } : undefined,
@@ -1193,12 +1252,25 @@ export function ContextMenuHost({ onOpen }: { onOpen?: () => void }) {
         return;
       }
 
-      // 4. Generic fallback: Copy selection + Select all (never an empty
-      //    native WebView menu).
+      // 4. A modal label owns only its displayed text. Never pass a
+      //    click on a dialog control or backdrop to the transcript.
       event.preventDefault();
       event.stopPropagation();
-      openGenericContextMenu(point, target);
+      const owner = dialogText(target);
+      if (owner === 'page') openGenericContextMenu(point, target);
+      else if (owner) openDialogTextMenu(point, owner);
       remembered = null;
+    };
+
+    const selectDialog = (event: Event) => {
+      const owner = focusedDialogText();
+      if (!owner || event.defaultPrevented || !event.isTrusted || !event.cancelable || getContextMenuRequest()) return;
+      event.preventDefault();
+      event.stopPropagation();
+      selectElementText(owner.region, 'text');
+    };
+    const nativeSelect = (event: Event) => {
+      if (event.target === document.body) selectDialog(event);
     };
 
     // Keyboard-triggered edit menu: Shift+F10 / the ContextMenu key on a
@@ -1208,8 +1280,23 @@ export function ContextMenuHost({ onOpen }: { onOpen?: () => void }) {
     // Quote message are reachable without a pointer.
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented) return;
-      if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return;
       const target = event.target instanceof Element ? event.target : null;
+      const owner = target && target === document.activeElement && focusedDialogText();
+      if (owner && event.isTrusted && !event.isComposing && event.keyCode !== 229 &&
+          !event.altKey && !event.getModifierState('AltGraph') && !getContextMenuRequest()) {
+        if (event.metaKey !== event.ctrlKey && !event.shiftKey && event.key.toLowerCase() === 'a') {
+          selectDialog(event);
+          return;
+        }
+        if (!event.ctrlKey && !event.metaKey &&
+            ((event.key === 'ContextMenu' && !event.shiftKey) || (event.key === 'F10' && event.shiftKey))) {
+          event.preventDefault();
+          event.stopPropagation();
+          if (!event.repeat) openDialogTextMenu(pointFromElement(owner.region), owner);
+          return;
+        }
+      }
+      if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return;
       if (target && isTerminalTarget(target)) return;
       const field = target?.closest('input, textarea') ?? null;
       if (isTextField(field)) {
@@ -1233,10 +1320,12 @@ export function ContextMenuHost({ onOpen }: { onOpen?: () => void }) {
     };
 
     document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('selectstart', nativeSelect, true);
     document.addEventListener('contextmenu', onContextMenu);
     document.addEventListener('keydown', onKeyDown);
     return () => {
       document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('selectstart', nativeSelect, true);
       document.removeEventListener('contextmenu', onContextMenu);
       document.removeEventListener('keydown', onKeyDown);
     };

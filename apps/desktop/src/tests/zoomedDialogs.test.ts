@@ -23,6 +23,8 @@ const panels = [
 // Keep the original declarations, including fallbacks that CSSOM would
 // collapse. Only complete selectors count. A compound ending in the same
 // class can legitimately use a different zoom calculation.
+const rootBackdrop = 'html[data-zoom] #root > .modal-backdrop';
+
 function panelRules(source: string) {
   const rules = new Map<string, string[]>();
   // Ignore braces and commas inside comments, quoted text and escapes.
@@ -40,7 +42,7 @@ function panelRules(source: string) {
       if (depth || (char !== ',' && i !== selectors.length)) continue;
       const selector = selectors.slice(start, i).trim();
       start = i + 1;
-      if (panels.includes(selector)) {
+      if (panels.includes(selector) || selector.startsWith(rootBackdrop)) {
         const entries = rules.get(selector) ?? [];
         entries.push(body.trim());
         rules.set(selector, entries);
@@ -51,6 +53,19 @@ function panelRules(source: string) {
 }
 
 const rules = panelRules(css);
+
+it('scales standalone reviews once and keeps the covering backdrop in window coordinates', () => {
+  const scaled = [...rules].filter(([, body]) => body.some(rule => /zoom:\s*var\(--ui-zoom/.test(rule)))
+    .map(([selector]) => selector);
+  expect(scaled).not.toContain(rootBackdrop);
+  const panels = scaled.filter(selector => selector.startsWith(rootBackdrop + ' > :is('))
+    .flatMap(selector => selector.slice(rootBackdrop.length + ' > :is('.length, -1).split(',').map(name => name.trim()));
+  for (const name of ['.goal-dialog', '.workspace-stats', '.context-usage-dialog', '.diagnostics-dialog', '.workspace-access-dialog']) {
+    expect(panels.filter(panel => panel === name)).toHaveLength(1);
+  }
+  expect(rules.get('.workspace-access-dialog')?.join('\n')).toMatch(/width:\s*min\(440px,\s*calc\(100% - 32px\)\)/);
+});
+
 it('reserves focus space for the pinned action row in command and agent editors', () => {
   const panel = /\.commands-editor\s*\{([^}]*)\}/.exec(css)?.[1];
   expect(panel).toMatch(/scroll-padding-block:\s*10px 64px/);

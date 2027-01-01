@@ -622,7 +622,9 @@ it('keeps only native receipts in local save, restore and delete actions while p
   await click('Ask once');
   await act(async () => finish!('PRIVATE answer'));
   const [{ requestId, target }] = calls('prepare_aside');
+  expect(modal().querySelector('.aside-request bdi')?.textContent).toBe(model().id);
   await click('Review save');
+  expect(modal().querySelector('.aside-request')).toBeNull();
   expect(calls('save_aside_thread')).toEqual([]);
   expect(modal().textContent).toContain('on this device');
   await click('Save locally');
@@ -637,6 +639,8 @@ it('keeps only native receipts in local save, restore and delete actions while p
   expect(calls('open_aside_thread')).toEqual([{ target, requestId: expect.any(String), key: copy }]);
   expect(calls('ask_aside')).toHaveLength(1);
   expect(modal().textContent).toContain('PRIVATE answer');
+  expect(modal().querySelector('.aside-request')).toBeNull();
+  expect(JSON.stringify(localStorage)).not.toMatch(/elapsed|afterLookup|Final request/);
   await click('Follow up');
   await type(modal().querySelector('textarea')!, 'PRIVATE follow-up');
   await click('Review request');

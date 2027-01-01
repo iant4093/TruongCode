@@ -114,6 +114,155 @@ it('focuses Find in file, wraps in both directions, resets on close and restores
   expect(close).toHaveBeenCalledOnce();
 });
 
+const lineButton = '[aria-label="Go to line"]';
+const lineField = () => get('.source-line-jump input') as HTMLInputElement;
+function enterLine(text: string) {
+  const field = lineField();
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, text);
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+it('lets the live source jump to a complete line without a reread, a quote or a stale selection', () => {
+  const refresh = vi.fn(async () => null);
+  render({ fileContext: context, onRefresh: refresh });
+  click('[aria-label="Select line 2"]');
+  click(lineButton);
+  const field = lineField();
+  expect(document.activeElement).toBe(field);
+  expect(field.getAttribute('aria-description')).toBe('Enter a line from 1 to 3');
+  expect([field.selectionStart, field.selectionEnd]).toEqual([0, field.value.length]);
+  for (const invalid of ['4', '01', '1.5', '2e0', '-1', '9'.repeat(35)]) {
+    enterLine(invalid);
+    key('Enter');
+    expect(lineField()).toBe(field);
+    expect(field.getAttribute('aria-invalid')).toBe('true');
+    expect((get('.source-line-jump button') as HTMLButtonElement).disabled).toBe(true);
+  }
+  enterLine('3');
+  for (const init of [{ repeat: true }, { metaKey: true }, { altKey: true }, { shiftKey: true },
+      { ctrlKey: true }, { keyCode: 229 }, { isComposing: true }]) {
+    key('Enter', init);
+    expect(lineField()).toBe(field);
+  }
+  act(() => { field.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); });
+  key('Enter');
+  key('Escape');
+  expect(lineField()).toBe(field);
+  act(() => { field.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })); });
+  key('Escape', { repeat: true });
+  expect(lineField()).toBe(field);
+  key('Escape');
+  expect(lineField()).toBeNull();
+  expect(document.activeElement).toBe(get(lineButton));
+  expect(get('[data-selected].file-viewer-line').dataset.line).toBe('2');
+  click(lineButton);
+  enterLine('3');
+  key('Enter');
+  expect(lineField()).toBeNull();
+  expect(get('[data-jump]').dataset.line).toBe('3');
+  expect(document.activeElement).toBe(get('[aria-label="Select line 3"]'));
+  expect(get('.file-viewer-line[data-selected]')).toBeNull();
+  expect((get('.file-context-bar button') as HTMLButtonElement).disabled).toBe(true);
+  key('L', { code: 'KeyL', shiftKey: true, ctrlKey: true });
+  expect(onAdd).not.toHaveBeenCalled();
+  expect(refresh).not.toHaveBeenCalled();
+  expect(close).not.toHaveBeenCalled();
+});
+
+it('switches between Find and a local line jump without advancing hidden results or closing the file', () => {
+  render();
+  find();
+  type('Word');
+  key('Enter');
+  expect(status()).toBe('2 of 3');
+  click(lineButton);
+  expect(input()).toBeNull();
+  enterLine('2');
+  expect(key('g', { code: 'KeyG', ctrlKey: true }).defaultPrevented).toBe(true);
+  expect(lineField().value).toBe('2');
+  expect(find().defaultPrevented).toBe(true);
+  expect(lineField()).toBeNull();
+  expect(document.activeElement).toBe(input());
+  expect(input().value).toBe('');
+  key('Escape');
+  expect(document.activeElement).toBe(trigger());
+  click(lineButton);
+  enterLine('2');
+  click('.source-line-jump .button');
+  expect(document.activeElement).toBe(get('.file-viewer-line[data-line="2"]'));
+  expect(get('[data-jump]').dataset.line).toBe('2');
+  expect(close).not.toHaveBeenCalled();
+});
+
+it('drops a pending number on replacement, suspension and a different tab owner, even for identical bytes', () => {
+  render();
+  for (const change of [{ file: { ...file } }, { suspended: true },
+      { tabs: { ...tabs, tabs: { ...tabs.tabs, root: 'other' } } }]) {
+    click(lineButton);
+    enterLine('3');
+    const field = lineField();
+    render(change);
+    expect(field.isConnected).toBe(false);
+    render();
+    key('Enter', {}, field);
+    expect(lineField()).toBeNull();
+    expect(get('[data-jump]')).toBeNull();
+  }
+  expect(close).not.toHaveBeenCalled();
+});
+
+it('rejects an obsolete or obscured line action and keeps it out of rendered previews', () => {
+  let current = true;
+  render({ currentFile: () => current });
+  click(lineButton);
+  enterLine('3');
+  current = false;
+  key('Enter');
+  expect(lineField().value).toBe('3');
+  current = true;
+  const modal = document.createElement('dialog');
+  modal.open = true;
+  document.body.appendChild(modal);
+  try {
+    key('Enter');
+    expect(lineField().value).toBe('3');
+    expect(get('[data-jump]')).toBeNull();
+  } finally { modal.remove(); }
+  click('[aria-label="Cancel line jump"]');
+  expect(document.activeElement).toBe(get(lineButton));
+  renderMarkdown();
+  expect(get(lineButton)).toBeNull();
+  click('[data-file-view-mode="source"]');
+  click(lineButton);
+  enterLine('3');
+  click('[data-file-view-mode="preview"]');
+  expect(get(lineButton)).toBeNull();
+  expect(lineField()).toBeNull();
+  click('[data-file-view-mode="source"]');
+  expect(lineField()).toBeNull();
+  expect(get('[data-jump]')).toBeNull();
+});
+
+it('excludes a truncated fragment and the phantom row after the last newline from source navigation', () => {
+  render({ file: { ...file, content: 'one\r\ntwo\nhalf', truncated: true } });
+  click(lineButton);
+  expect(get('.source-line-jump span').textContent).toBe('of 2');
+  enterLine('3');
+  key('Enter');
+  expect(lineField().getAttribute('aria-invalid')).toBe('true');
+  enterLine('2');
+  key('Enter');
+  expect(get('[data-jump]').dataset.line).toBe('2');
+  render({ file: { ...file, content: 'one\r\ntwo\n', truncated: true } });
+  click(lineButton);
+  expect(get('.source-line-jump span').textContent).toBe('of 2');
+  render({ file: { ...file, content: 'unfinished', truncated: true } });
+  expect(lineField()).toBeNull();
+  expect((get(lineButton) as HTMLButtonElement).disabled).toBe(true);
+});
+
 it('matches source text only and leaves line selection and chat context untouched', () => {
   render({ fileContext: context, initialLine: 2 });
   click('[aria-label="Select line 2"]');

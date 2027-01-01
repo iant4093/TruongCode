@@ -5,10 +5,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FileSource, type FileContextActions, type FileSelectionCommand } from '../components/FileSource';
 import type { WorkspaceFileContent } from '../contract';
 import { searchFile } from '../lib/fileSearch';
+import { pendingSourceReturn, sourceLayout } from '../lib/sourceViewport';
 import type { SourceEscape } from '../lib/fileViewerKeys';
 import { effectiveKeymap, resolveKeymapAction } from '../lib/keymap';
 import { sourceFingerprint } from '../lib/sourceComments';
-import { FLAT_SOURCE_LINES, SOURCE_GROUP_SIZE } from '../lib/sourceRanges';
+import { FLAT_SOURCE_LINES, SOURCE_GROUP_SIZE, visibleSourceLine } from '../lib/sourceRanges';
 import {
   addMessageQuote, composePromptWithQuotes, removeMessageQuote, type QuoteDraft,
 } from '../lib/messageQuotes';
@@ -53,6 +54,132 @@ afterEach(() => {
   act(() => root.unmount());
   container.remove();
 });
+
+it('locates the visible source page through compact offscreen runs without walking every row', () => {
+  const frame = container.appendChild(document.createElement('div'));
+  frame.className = 'file-viewer-code-wrap';
+  const code = frame.appendChild(document.createElement('div'));
+  const total = SOURCE_GROUP_SIZE * 81;
+  const center = 9_343;
+  let measurements = 0;
+  const bounds = (first: number, length: number) => {
+    measurements++;
+    return new DOMRect(0, (first - center) * 18 + 41, 600, length * 18);
+  };
+  frame.getBoundingClientRect = () => new DOMRect(0, 0, 600, 100);
+  let active!: HTMLElement;
+  for (let first = 1; first <= total; first += SOURCE_GROUP_SIZE) {
+    const group = code.appendChild(document.createElement('div'));
+    group.dataset.sourceFirst = String(first);
+    group.getBoundingClientRect = () => bounds(first, SOURCE_GROUP_SIZE);
+    group.appendChild(document.createElement('div')).className = 'file-viewer-run';
+    if (first <= center && center < first + SOURCE_GROUP_SIZE) active = group;
+  }
+  code.dataset.sourceCursor = '1';
+  expect(visibleSourceLine(code, total)).toBe(center);
+  expect(measurements).toBeLessThanOrEqual(8);
+  active.replaceChildren();
+  const start = Number(active.dataset.sourceFirst);
+  for (let line = start; line < start + SOURCE_GROUP_SIZE; line++) {
+    const row = active.appendChild(document.createElement('div'));
+    row.dataset.line = String(line);
+    row.className = 'file-viewer-line';
+    row.getBoundingClientRect = () => bounds(line, 1);
+  }
+  measurements = 0;
+  expect(visibleSourceLine(code, total)).toBe(center);
+  expect(measurements).toBeLessThanOrEqual(14);
+  code.dataset.sourceCursor = String(center - 1);
+  measurements = 0;
+  expect(visibleSourceLine(code, total)).toBe(center - 1);
+  expect(measurements).toBe(1);
+  code.dataset.sourceCursor = String(center - 16);
+  expect(visibleSourceLine(code, total)).toBe(center);
+  active.dataset.sourceFirst = '0';
+  expect(visibleSourceLine(code, total)).toBeNull();
+});
+
+it('retains only a confirmed plain line on the current read, retiring it on selection or symbol navigation', async () => {
+  const memory = () => ({ remember: vi.fn(), forget: vi.fn(), restore: async () => null });
+  const first = memory(), other = memory();
+  let current = true;
+  const show = async (reference: ReturnType<typeof memory>, number: number,
+    kind: 'line' | 'symbol' | 'expired' | 'different') => {
+    await act(async () => root.render(createElement(FileSource, {
+      file, context, currentSource: () => current, tabReference: reference,
+      symbolJump: {
+        file: kind === 'different' ? { ...file } : file, line: number, column: 1, current: () => kind !== 'expired',
+        clearSelection: true, rememberLine: kind !== 'symbol',
+      },
+    })));
+  };
+  await show(first, 2, 'line');
+  expect(first.remember).toHaveBeenCalledExactlyOnceWith(2);
+  expect(first.forget).not.toHaveBeenCalled();
+  expect(document.activeElement).toBe(line(2));
+  act(() => { line(1).click(); });
+  expect(first.forget).toHaveBeenCalledOnce();
+  await show(first, 3, 'line');
+  expect(first.remember).toHaveBeenLastCalledWith(3);
+  expect(first.forget).toHaveBeenCalledOnce();
+  await show(first, 1, 'symbol');
+  expect(first.forget).toHaveBeenCalledTimes(2);
+  expect(first.remember).toHaveBeenCalledTimes(2);
+  expect(document.activeElement).toBe(line(1));
+  await show(other, 2, 'expired');
+  await show(other, 2, 'different');
+  current = false;
+  await show(other, 2, 'line');
+  expect(document.activeElement).toBe(line(1));
+  expect(other.remember).not.toHaveBeenCalled();
+  expect(other.forget).not.toHaveBeenCalled();
+  expect(first.remember).toHaveBeenCalledTimes(2);
+  expect(add).not.toHaveBeenCalled();
+});
+
+it.each(['active', 'layout', 'wheel', 'keydown', 'pointerdown', 'blur', 'focus', 'scroll', 'find', 'cancel'])(
+  'only corrects an unattended return to a formerly visible line after a layout change (%s)', action => {
+    container.classList.add('file-viewer-panel');
+    const tab = container.appendChild(document.createElement('button'));
+    tab.className = 'file-tab-label';
+    tab.setAttribute('aria-selected', 'true');
+    const frame = container.appendChild(document.createElement('div'));
+    const code = frame.appendChild(document.createElement('div'));
+    const row = code.appendChild(document.createElement('div'));
+    row.className = 'file-viewer-line';
+    row.dataset.line = '1';
+    row.dataset.jump = 'true';
+    let height = 240;
+    let lineTop = 115;
+    frame.scrollLeft = 45;
+    frame.scrollTop = 100;
+    Object.defineProperties(frame, { scrollHeight: { value: 1200 }, scrollWidth: { value: 800 } });
+    frame.getBoundingClientRect = () => new DOMRect(0, 0, 400, height);
+    row.getBoundingClientRect = () => new DOMRect(0, lineTop - frame.scrollTop, 400, 20);
+    tab.focus();
+    const before = sourceLayout(code, 1)!;
+    expect(before).toEqual({ width: 400, height: 240, scale: 1, wrap: false });
+    if (action !== 'layout') height = 100;
+    lineTop = 520;
+    expect(sourceLayout(code, 1)).toBeUndefined();
+    const pending = pendingSourceReturn(code);
+    if (action === 'focus') container.appendChild(document.createElement('button')).focus();
+    if (action === 'blur') window.dispatchEvent(new Event('blur'));
+    if (action === 'scroll') frame.scrollTop = 155;
+    if (action === 'find') container.appendChild(document.createElement('div')).className = 'file-find-bar';
+    if (action === 'cancel') pending.cancel();
+    if (['wheel', 'keydown', 'pointerdown'].includes(action)) code.dispatchEvent(new Event(action, { bubbles: true }));
+    const focused = document.activeElement;
+    pending.restore(1, before, { top: 100, left: 45 });
+    expect(document.activeElement).toBe(focused);
+    expect(frame.scrollTop).toBe(action === 'active' ? 480 : action === 'scroll' ? 155 : 100);
+    expect(frame.scrollLeft).toBe(45);
+    frame.scrollTop = 100;
+    tab.focus();
+    pending.restore(1, before, { top: 100, left: 45 });
+    expect(frame.scrollTop).toBe(100);
+  },
+);
 
 describe('Visual source references', () => {
   it('rechecks the live read before running a retained range command, shortcut or button', () => {

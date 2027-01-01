@@ -4165,3 +4165,24 @@ async fn changed_model_chat_reserves_short_ids_and_matches_reversed_parallel_res
         assert_eq!(result["content"], ids[i]);
     }
 }
+
+#[tokio::test]
+async fn pdf_preflight_omits_incomplete_file_before_serializing_chat_completions() {
+    let server = MockServer::from_cassette("basic_text.jsonl").await;
+    let provider = provider(&format!("{}/v1", server.base_url)).with_pdf_preflight();
+    let mut request = base_request();
+    let data = opencode_core::encode_base64(b"%PDF-1.4\nprivate bytes");
+    request.messages[0].parts.push(MessagePart::document(
+        "application/pdf",
+        &data,
+        Some("sensitive.pdf".into()),
+    ));
+    let results = collect_chunks(&provider, request).await;
+    assert!(!results.is_empty() && results.iter().all(Result::is_ok));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let body = requests[0].body["messages"].to_string();
+    assert!(body.contains("Say hello."));
+    assert!(body.contains("PDF omitted:"));
+    assert!(!body.contains(&data) && !body.contains("sensitive.pdf"));
+}

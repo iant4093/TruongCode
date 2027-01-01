@@ -268,6 +268,7 @@ pub struct OpenAiCompatProvider {
     timeouts: ProviderTimeouts,
     config: OpenAiCompatConfig,
     provider_id: String,
+    check_pdf_attachments: bool,
     model_aliases: BTreeMap<String, String>,
     cache_workspace: Option<blake3::Hash>,
     retry: RetryPolicy,
@@ -308,6 +309,7 @@ impl OpenAiCompatProvider {
             timeouts: ProviderTimeouts::default(),
             config,
             provider_id: "openai_compat".to_owned(),
+            check_pdf_attachments: false,
             model_aliases: BTreeMap::new(),
             cache_workspace: None,
             retry: RetryPolicy::default(),
@@ -318,6 +320,14 @@ impl OpenAiCompatProvider {
     /// models. This is independent of reasoning effort and the transport.
     pub fn with_concise_responses(mut self, enabled: bool) -> Self {
         self.concise_responses = enabled;
+        self
+    }
+
+    /// Replace incomplete user PDFs on each request, including attachments
+    /// replayed from saved sessions. Raw transport clients can instead handle
+    /// invalid files themselves before constructing their request.
+    pub fn with_pdf_preflight(mut self) -> Self {
+        self.check_pdf_attachments = true;
         self
     }
 
@@ -886,6 +896,9 @@ impl OpenAiCompatProvider {
     ) -> Result<ProviderStream, ProviderError> {
         self.timeouts.validate()?;
         crate::tool_ids::across_models(&mut request)?;
+        if self.check_pdf_attachments {
+            crate::pdf::project(&mut request.messages);
+        }
         // Retain the selected local route for eligibility, replay and
         // caching. Change only the serialized wire field, exactly once.
         let remote = self.model_aliases.get(&request.model_id);

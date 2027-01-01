@@ -1,13 +1,14 @@
-import { useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
-import { FolderTree, Hash, Maximize2, WrapText, X } from 'lucide-react';
-import { requestedSnapshotLine, snapshotLine, snapshotLineCount, type FileSnapshot, type SnapshotSelection } from '../lib/fileSnapshot';
-import { matchesFixedFindNext, matchesFixedFindPrevious, type EffectiveKeymap } from '../lib/keymap';
+import { useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { FolderTree, Maximize2, WrapText } from 'lucide-react';
+import { snapshotLine, type FileSnapshot, type SnapshotSelection } from '../lib/fileSnapshot';
+import type { EffectiveKeymap } from '../lib/keymap';
 import { windowVisible } from '../lib/visibility';
 import { getContextMenuRequest } from './ContextMenu';
 import { FileSource, keepSourceSelection, selectedSourceRange } from './FileSource';
 import { fileWrapLabel } from '../lib/fileWrap';
 import { DockFileTabs, type DockFiles } from './DockFileTabs';
 import { FileFindBar, FileFindButton, useFileFind } from './FileFindBar';
+import { useSourceLineJump } from './SourceLineJump';
 import type { OutlineJump } from './FileOutline';
 
 export interface SnapshotFindHandle {
@@ -36,13 +37,7 @@ export function SourceSnapshot({ snapshot, files, keymap, findRef, active, showT
   wrapLines: wrap, onWrapLinesChange }: SnapshotProps) {
   const panel = useRef<HTMLElement>(null);
   const opener = useRef<HTMLButtonElement>(null);
-  const [line, setLine] = useState<string | null>(null);
   const [jump, setJump] = useState<OutlineJump>();
-  const number = useRef<HTMLInputElement>(null);
-  const lineButton = useRef<HTMLButtonElement>(null);
-  const composing = useRef(false);
-  const total = useMemo(() => snapshotLineCount(snapshot.file.content), [snapshot]);
-  const target = line !== null ? requestedSnapshotLine(line, total) : null;
   function current() {
     return !!panel.current?.isConnected && active() && windowVisible() &&
       !panel.current.closest('[hidden], [inert]') && !getContextMenuRequest() &&
@@ -51,33 +46,15 @@ export function SourceSnapshot({ snapshot, files, keymap, findRef, active, showT
   const find = useFileFind(snapshot.file, {
     keymap, current, text: () => panel.current?.querySelector<HTMLElement>('.file-viewer-code') ?? null,
   });
-  const editing = line !== null && !find.open;
+  const lineJump = useSourceLineJump({
+    panel, owner: snapshot, file: snapshot.file, snapshot: true, current, find, jump: setJump,
+  });
   useLayoutEffect(() => {
     const handle = { snapshot, open: find.open, focus: find.focus, step: find.step };
     findRef.current = handle;
     return () => { if (findRef.current === handle) findRef.current = null; };
   });
-  useLayoutEffect(() => {
-    if (find.open) setLine(null);
-    if (!editing) {
-      composing.current = false;
-      return;
-    }
-    if (!current()) return;
-    number.current?.focus({ preventScroll: true });
-    number.current?.select();
-  }, [editing, find.open]);
   useLayoutEffect(() => { if (jump) setJump(undefined); }, [jump]);
-  function cancelLine() {
-    if (!current()) return;
-    setLine(null);
-    lineButton.current?.focus({ preventScroll: true });
-  }
-  function goToLine() {
-    if (target === null || !editing || !current() || composing.current) return;
-    setLine(null);
-    setJump({ file: snapshot.file, line: target, column: 1, current, clearSelection: true });
-  }
   useLayoutEffect(() => {
     if (current() && document.activeElement === document.body) {
       panel.current?.querySelector<HTMLElement>('.file-viewer-code')?.focus({ preventScroll: true });
@@ -89,12 +66,13 @@ export function SourceSnapshot({ snapshot, files, keymap, findRef, active, showT
     aria-labelledby={belowReview ? undefined : 'dock-tab-files'} data-dock-panel="files" data-source-snapshot
     onKeyDown={event => {
       const key = event.nativeEvent;
-      if (event.defaultPrevented || composing.current || key.isComposing || key.keyCode === 229 ||
+      if (event.defaultPrevented || key.isComposing || key.keyCode === 229 ||
           event.getModifierState('AltGraph') || event.target !== document.activeElement || !current()) return;
+      if (lineJump.handleKey(key)) return;
       // WebKit can erase the selection before the previous button receives
       // focus. Preserve just this direct Shift+Tab from the source to Open.
       if (key.key === 'Tab' && key.shiftKey && !key.altKey && !key.ctrlKey && !key.metaKey &&
-          !editing && !find.open && opener.current && event.target instanceof HTMLElement &&
+          !lineJump.editing && !find.open && opener.current && event.target instanceof HTMLElement &&
           event.target.classList.contains('file-viewer-code') && selectedSourceRange(event.target)) {
         const selection = event.target.ownerDocument.getSelection();
         if (selection?.anchorNode && selection.focusNode) {
@@ -122,12 +100,7 @@ export function SourceSnapshot({ snapshot, files, keymap, findRef, active, showT
           return;
         }
       }
-      if (editing && (key.key === 'Escape' || matchesFixedFindNext(key, keymap.isMac) ||
-          matchesFixedFindPrevious(key, keymap.isMac))) {
-        event.preventDefault();
-        event.stopPropagation();
-        if (key.key === 'Escape' && !key.repeat) cancelLine();
-      } else if (find.handleKey(key)) {
+      if (find.handleKey(key)) {
         event.preventDefault();
         event.stopPropagation();
       }
@@ -142,15 +115,7 @@ export function SourceSnapshot({ snapshot, files, keymap, findRef, active, showT
         <span>Read-only snapshot</span>
       </div>
       <FileFindButton find={find} />
-      <button type="button" className="icon-button" ref={lineButton} aria-label="Go to line"
-        title="Go to line" aria-expanded={editing} onClick={() => {
-          if (!current() || !panel.current) return;
-          if (editing) return cancelLine();
-          const visible = snapshotLine(panel.current);
-          if (visible === null) return;
-          find.dismiss();
-          setLine(String(visible));
-        }}><Hash size={15} aria-hidden="true" /></button>
+      {lineJump.button}
       <button type="button" className="icon-button" aria-label="Wrap snapshot lines" aria-pressed={wrap}
         aria-description={fileWrapLabel(snapshot.file.path)} onMouseDown={keepSourceSelection}
         title={fileWrapLabel(snapshot.file.path, wrap)}
@@ -170,34 +135,7 @@ export function SourceSnapshot({ snapshot, files, keymap, findRef, active, showT
         }}><Maximize2 size={14} aria-hidden="true" /></button>
     </header>
     <FileFindBar find={find} />
-    {editing && <div className="source-line-jump" role="group" aria-label="Go to source line">
-      <label>Line
-        <input ref={number} type="text" inputMode="numeric" spellCheck={false} autoComplete="off"
-          aria-label="Source line" aria-invalid={target === null} aria-description={'Enter a line from 1 to ' + total}
-          value={line} onChange={event => setLine(event.target.value.length <= 16 ? event.target.value : '')}
-          onCompositionStart={() => { composing.current = true; }}
-          onCompositionEnd={() => { composing.current = false; }}
-          onBlur={() => { composing.current = false; }}
-          onPaste={event => {
-            if (!/^[0-9]{1,4}$/.test(event.clipboardData.getData('text/plain'))) {
-              event.preventDefault();
-              setLine('');
-            }
-          }}
-          onKeyDown={event => {
-            if (event.nativeEvent.isComposing || event.keyCode === 229 || composing.current ||
-                event.getModifierState('AltGraph')) { event.stopPropagation(); return; }
-            if (event.key !== 'Enter') return;
-            event.preventDefault();
-            event.stopPropagation();
-            if (!event.repeat && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) goToLine();
-          }} />
-      </label>
-      <span>of {total}</span>
-      <button type="button" className="button button-quiet" disabled={target === null} onClick={goToLine}>Go</button>
-      <button type="button" className="icon-button" aria-label="Cancel line jump" onClick={cancelLine}>
-        <X size={14} aria-hidden="true" /></button>
-    </div>}
+    {lineJump.field}
     <FileSource file={snapshot.file} wrapLines={wrap} initialLine={snapshot.line} passiveJump
       find={find.position} symbolJump={jump} currentSource={current} />
   </section>;

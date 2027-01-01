@@ -1885,6 +1885,73 @@ async function mountFileHistory() {
   return current;
 }
 
+it('returns Quick Open to its file tool after a WebKit pointer activation without native focus', async () => {
+  await mountFileHistory();
+  await pickerKey('Tab');
+  await activate('[data-path="src/first.rs"]');
+  const control = '[aria-label="Open another file"]';
+  const tool = container.querySelector<HTMLButtonElement>(control)!;
+  (document.activeElement as HTMLElement).blur();
+  expect(document.activeElement).toBe(document.body);
+  const foreground = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  try {
+    await activate(control, 'click', { detail: 1 });
+    const query = container.querySelector<HTMLInputElement>('.quick-open-input')!;
+    expect(document.activeElement).toBe(query);
+    await localKey(query, 'Escape');
+    await act(async () => { await new Promise<void>(resolve => requestAnimationFrame(() => resolve())); });
+    expect(query.isConnected).toBe(false);
+    expect(document.activeElement).toBe(tool);
+    expect(bridge.read).toHaveBeenCalledExactlyOnceWith('src/first.rs');
+  } finally { foreground.mockRestore(); }
+});
+
+it('lets another focused tab win while a pointer-triggered reopen read is pending', async () => {
+  const tabs = await mountFileHistory();
+  await pickerKey('Tab');
+  await activate('[data-path="src/first.rs"]');
+  const control = '[aria-label="Reopen src/last.rs"]';
+  const tab = container.querySelector<HTMLElement>('.file-tab-label[aria-selected=true]')!;
+  let complete!: () => void;
+  bridge.read.mockImplementationOnce(() => new Promise(resolve => {
+    complete = () => resolve(source('src/last.rs'));
+  }));
+  tab.blur();
+  expect(document.activeElement).toBe(document.body);
+  const foreground = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  try {
+    await activate(control, 'click', { detail: 1 });
+    expect(document.activeElement).toBe(container.querySelector(control));
+    tab.focus();
+    await act(async () => { complete(); });
+    expect(document.activeElement).toBe(tab);
+    expect(loadFileTabs()[0]).toEqual(tabs);
+    expect(bridge.read.mock.calls).toEqual([['src/first.rs'], ['src/last.rs']]);
+  } finally { foreground.mockRestore(); }
+});
+
+it('retains a failed file reopen button after pointer activation and respects existing focus', async () => {
+  const tabs = await mountFileHistory();
+  await pickerKey('Tab');
+  await activate('[data-path="src/first.rs"]');
+  const control = '[aria-label="Reopen src/last.rs"]';
+  const tool = container.querySelector<HTMLButtonElement>(control)!;
+  const tab = container.querySelector<HTMLElement>('.file-tab-label[aria-selected=true]')!;
+  expect(document.activeElement).toBe(tab);
+  const foreground = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  try {
+    bridge.read.mockRejectedValue(new Error('The file was moved.'));
+    await activate(control, 'click', { detail: 1 });
+    expect(document.activeElement).toBe(tab);
+    tab.blur();
+    expect(document.activeElement).toBe(document.body);
+    await activate(control, 'click', { detail: 1 });
+    expect(document.activeElement).toBe(tool);
+    expect(loadFileTabs()[0]).toEqual(tabs);
+    expect(bridge.read.mock.calls).toEqual([['src/first.rs'], ['src/last.rs'], ['src/last.rs']]);
+  } finally { foreground.mockRestore(); }
+});
+
 it('does not read a neighboring file when Delete or a keyboard close first reveals a clipped viewer tab', async () => {
   const current = await mountFileHistory();
   await pickerKey('Tab');
@@ -3978,6 +4045,57 @@ it.each(['characters', 'IME', 'dialog', 'hidden', 'offscreen', 'focus', 'unselec
     expect(bridge.read).toHaveBeenCalledOnce();
   },
 );
+
+it('replaces a linked range with the latest explicit live line and returns passively on a verified file tab', async () => {
+  await linkedSourceTabs();
+  const enter = async (target: number) => {
+    await activate('.file-viewer-panel [aria-label="Go to line"]');
+    const input = container.querySelector<HTMLInputElement>('.source-line-jump input')!;
+    await localInput(input, String(target));
+    await localKey(input, 'Enter');
+    expect(document.activeElement).toBe(container.querySelector('[data-line="' + target + '"] button'));
+    expect(linkedRows()).toEqual([]);
+  };
+  await settleCommentFingerprint(() => enter(1));
+  await settleCommentFingerprint(() => enter(3));
+  await activate(sourceTabB);
+  expect(container.querySelector('[data-jump]')).toBeNull();
+  await settleCommentFingerprint(() => activate(sourceTabA));
+  expect(container.querySelector('[data-jump]')?.getAttribute('data-line')).toBe('3');
+  expect(linkedRows()).toEqual([]);
+  expect(document.activeElement).toBe(container.querySelector(sourceTabA));
+  expect(container.querySelector('[data-source-column], .file-viewer-line[data-selected]')).toBeNull();
+  expect(container.querySelector<HTMLButtonElement>('.file-context-bar button')?.disabled).toBe(true);
+  await activate('[data-line="1"] button');
+  await activate(sourceTabB);
+  await settleCommentFingerprint(() => activate(sourceTabA));
+  expect(container.querySelector('[data-jump], [data-jump-range], .file-viewer-line[data-selected]')).toBeNull();
+  expect(bridge.read).toHaveBeenCalledTimes(6);
+});
+
+it('corrects only the old vertical scroll after a verified linked tab returns in a shorter viewer', async () => {
+  await linkedSourceTabs();
+  let compact = false;
+  const bounds = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+    if (this.matches('.file-viewer-code-wrap')) return new DOMRect(0, 0, 400, compact ? 100 : 260);
+    if (this.matches('.file-viewer-line[data-line="2"]')) {
+      const top = this.closest('.file-viewer-code-wrap')!.scrollTop;
+      return new DOMRect(0, (compact ? 380 : 100) - top, 400, 20);
+    }
+    return new DOMRect();
+  });
+  try {
+    await activate(sourceTabB);
+    compact = true;
+    await settleCommentFingerprint(() => activate(sourceTabA));
+    expect(container.querySelector('.file-viewer-code-wrap')?.scrollTop).toBe(340);
+    expect(linkedRows()).toEqual(['2', '3']);
+    expect(document.activeElement).toBe(container.querySelector(sourceTabA));
+    expect(container.querySelector('.file-viewer-line[data-selected]')).toBeNull();
+    expect(container.querySelector<HTMLButtonElement>('.file-context-bar button')?.disabled).toBe(true);
+    expect(bridge.read).toHaveBeenCalledTimes(4);
+  } finally { bounds.mockRestore(); }
+});
 
 it('retains a linked source range passively alongside Find without arming Add to chat', async () => {
   await linkedSourceTabs();

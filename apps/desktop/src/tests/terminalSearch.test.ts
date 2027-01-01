@@ -252,11 +252,6 @@ describe('terminalSearch — T103 pure helpers', () => {
       text: '3 / 3',
       tone: 'match',
     });
-    // The active match lies past the highlight limit → index -1 but count > 0.
-    expect(terminalSearchStatus('needle', { resultIndex: -1, resultCount: 1000 }, null)).toEqual({
-      text: '1000 matches',
-      tone: 'match',
-    });
     // Defensive clamp for an out-of-range index from a custom addon.
     expect(terminalSearchStatus('needle', { resultIndex: 9, resultCount: 3 }, null).text).toBe('3 / 3');
     // Negative/zero counts are always "No matches".
@@ -269,6 +264,25 @@ describe('terminalSearch — T103 pure helpers', () => {
     });
     // Whitespace is a real query (not trimmed to empty).
     expect(terminalSearchStatus('   ', EMPTY_TERMINAL_SEARCH_RESULT, null).text).toBe('No matches');
+  });
+
+  it('distinguishes a lower bound at the highlight limit from an exact total below it', () => {
+    const status = (resultIndex: number, resultCount: number) =>
+      terminalSearchStatus('needle', { resultIndex, resultCount }, null);
+    expect(status(998, 999)).toEqual({ text: '999 / 999', tone: 'match' });
+    expect(status(-1, 999)).toEqual({ text: '999 matches', tone: 'match' });
+    expect(status(0, 1000)).toEqual({ text: '1 / 1000+', tone: 'match' });
+    expect(status(999, 1000)).toEqual({ text: '1000 / 1000+', tone: 'match' });
+    // The addon can step beyond the highlighted hits but cannot report an index there.
+    expect(status(-1, 1000)).toEqual({ text: '1000+ matches', tone: 'match' });
+    expect(status(49999, 1000)).toEqual({ text: '1000+ matches', tone: 'match' });
+    expect(status(-1, 50000)).toEqual({ text: '50000+ matches', tone: 'match' });
+    for (const invalid of [-7, NaN, Infinity, -Infinity, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(status(invalid, 1).text).toBe('1 match');
+      expect(status(invalid, 8).text).toBe('8 matches');
+      expect(status(invalid, 1000).text).toBe('1000+ matches');
+      expect(status(0, invalid).text).toBe('No matches');
+    }
   });
 
   it('builds SearchAddon options with the addon toggles and decorations always enabled', () => {

@@ -3,8 +3,9 @@ import { createPortal } from 'react-dom';
 import type { TerminalProjectChoice } from '../lib/terminalProjects';
 
 /** This review must never contain an unverified shell title, path or output. */
-export function TerminalProjects({ count, retry, close }: {
+export function TerminalProjects({ count, retry, close, unconfirmed }: {
   count: number;
+  unconfirmed?: boolean;
   retry: () => void;
   close: () => void;
 }) {
@@ -37,7 +38,9 @@ export function TerminalProjects({ count, retry, close }: {
       <button type="button" className="button" ref={cancel} onClick={() => confirm(false)}>Cancel</button>
       <button type="button" className="button button-danger" onClick={close}>Close {count} {terminals}</button>
     </> : <>
-      <span role="status">Could not verify {count} {terminals} for this project.</span>
+      <span role="status">{unconfirmed
+        ? 'Close unconfirmed. Retry checks which terminals are still running.'
+        : 'Could not verify ' + count + ' ' + terminals + ' for this project.'}</span>
       <button type="button" className="button" onClick={retry}>Retry</button>
       <button type="button" className="button" ref={review} onClick={() => confirm(true)}>Close unavailable…</button>
     </>}

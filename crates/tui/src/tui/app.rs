@@ -11141,7 +11141,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn terminal_files_allow_pdf_only_prompt_and_forget_files_on_switch() {
+    async fn terminal_files_incomplete_pdf_only_prompt_preserves_bytes_locally() {
         let provider = MockAnthropic::start().await;
         let fixture = TuiFixture::new(&provider.base_url);
         let mut host = test_host(&fixture).await;
@@ -11160,7 +11160,54 @@ mod tests {
         let body = request_json(&requests[0]);
         let blocks = &body["messages"][0]["content"];
         assert_eq!(blocks.as_array().unwrap().len(), 1);
+        assert_eq!(blocks[0]["type"], "text");
+        assert!(blocks[0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("[PDF omitted:"));
+        let encoded = opencode_core::encode_base64(b"%PDF-1.7");
+        assert!(!requests[0].contains(&encoded));
+        assert!(!requests[0].contains("a b.pdf"));
+        let rows = host
+            .runtime
+            .repository
+            .load_messages(host.session_id)
+            .unwrap();
+        assert!(
+            matches!(&rows[0].parts[..], [opencode_core::MessagePart::Document { data, .. }] if data == &encoded)
+        );
+        assert!(host.state.composer.history().is_empty());
+        provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn terminal_files_allow_pdf_only_prompt_and_forget_files_on_switch() {
+        let provider = MockAnthropic::start().await;
+        let fixture = TuiFixture::new(&provider.base_url);
+        let mut host = test_host(&fixture).await;
+        fixture.write_workspace_file("a b.pdf", "%PDF-1.7");
+        submit_draft(&mut host, "/attach \"a b.pdf\"").await;
+        assert!(host.state.has_files());
+        host.new_session();
+        assert!(!host.state.has_files());
+        submit_draft(&mut host, "").await;
+        assert!(provider.turn_requests().is_empty() && !host.state.busy);
+        // The download finishes in the meantime. Reattaching must read the complete file.
+        let complete = "%PDF-1.7\npayload\n%%EOF";
+        fixture.write_workspace_file("a b.pdf", complete);
+        submit_draft(&mut host, "/attach a b.pdf").await;
+        submit_draft(&mut host, "").await;
+        assert_eq!(next_turn(&mut host).await.reason, TurnStopReason::Completed);
+        let requests = provider.turn_requests();
+        assert_eq!(requests.len(), 1);
+        let body = request_json(&requests[0]);
+        let blocks = &body["messages"][0]["content"];
+        assert_eq!(blocks.as_array().unwrap().len(), 1);
         assert_eq!(blocks[0]["type"], "document");
+        assert_eq!(
+            blocks[0]["source"]["data"],
+            opencode_core::encode_base64(complete.as_bytes())
+        );
         assert!(host.state.composer.history().is_empty());
         provider.shutdown();
     }

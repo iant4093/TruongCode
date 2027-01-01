@@ -249,6 +249,29 @@ it('hides malformed list, wrong-owner and raw native responses, preserving the p
   expect(field().value).toBe(question);
 });
 
+it('reviews a whole exchange list at fractional zoom without saving until the user confirms', async () => {
+  host.prepare.mockResolvedValueOnce(preview([]));
+  await enter(question);
+  await click('Review request');
+  await click('Ask once');
+  await click('Review save');
+  const node = panel.querySelector<HTMLElement>('.aside-body')!;
+  Object.defineProperties(node, {
+    currentCSSZoom: { value: 1.2 }, clientHeight: { value: 100 }, scrollHeight: { value: 650 },
+  });
+  node.getBoundingClientRect = () => new DOMRect(0, 120, 480, 120);
+  node.querySelector('ol')!.getBoundingClientRect = () => new DOMRect(10, 20, 454, 208);
+  node.scrollTop = 548;
+  act(() => { node.dispatchEvent(new Event('scroll')); });
+  expect(button('Scroll to review').disabled).toBe(true);
+  node.scrollTop = 548.5;
+  act(() => { node.dispatchEvent(new Event('scroll')); });
+  expect(button('Save locally').disabled).toBe(false);
+  expect(host.keep).not.toHaveBeenCalled();
+  await click('Save locally');
+  expect(host.keep).toHaveBeenCalledOnce();
+});
+
 it('requires a complete scroll and a current answer before saving, including after review cancellation', async () => {
   host.prepare.mockResolvedValueOnce(preview([]));
   await enter(question);
@@ -491,4 +514,31 @@ it('keeps each visible saved question independently selectable without introduci
   expect(document.getSelection()!.isCollapsed).toBe(true);
   expect(host.keep).not.toHaveBeenCalled();
   expect(host.remove).not.toHaveBeenCalled();
+});
+
+it('never infers model or duration for loaded exchanges, including an identical restored live answer', async () => {
+  await click('Saved');
+  await open();
+  expect(panel.querySelector('.aside-request')).toBeNull();
+  await click('Follow up');
+  await enter(question);
+  await click('Review request');
+  await click('Ask once');
+  await click('Show previous exchanges (1)');
+  expect(panel.querySelectorAll('.aside-request')).toHaveLength(1);
+  expect(panel.querySelector('#aside-previous .aside-request')).toBeNull();
+  await click('Review update');
+  expect(panel.querySelector('.aside-request')).toBeNull();
+  await click('Replace saved copy');
+  expect(panel.querySelectorAll('.aside-request')).toHaveLength(1);
+  expect(host.keep).toHaveBeenCalledExactlyOnceWith(target, {
+    kind: 'follow', request_id: host.prepare.mock.calls[0][0], review_id: nonce,
+  }, key);
+  host.list.mockResolvedValueOnce([{ ...row, key: advanced, count: 2 }]);
+  host.open.mockResolvedValueOnce({ ...opened, key: advanced, exchanges: [pair, { question, answer }] });
+  await click('New question');
+  await click('Saved');
+  await open();
+  expect(panel.querySelectorAll('[data-side-answer]')).toHaveLength(2);
+  expect(panel.querySelector('.aside-request')).toBeNull();
 });

@@ -75,6 +75,24 @@ it('allows Back while native review is pending and never revives an earlier resp
   expect(insert).not.toHaveBeenCalled();
 });
 
+it('rechecks the last line of a zoomed draft when the user confirms', async () => {
+  await click('Review chat draft');
+  const node = host.querySelector<HTMLElement>('.aside-body')!;
+  const pre = node.querySelector('pre')!;
+  Object.defineProperties(node, {
+    currentCSSZoom: { value: 1.2 }, clientHeight: { value: 100 }, scrollHeight: { value: 650 },
+  });
+  node.getBoundingClientRect = () => new DOMRect(0, 120, 480, 120);
+  pre.getBoundingClientRect = () => new DOMRect(10, 20, 454, 208);
+  node.scrollTop = 548.5;
+  act(() => { node.dispatchEvent(new Event('scroll')); });
+  expect(button('Save chat draft').disabled).toBe(false);
+  pre.getBoundingClientRect = () => new DOMRect(10, 20, 454, 222);
+  await click('Save chat draft');
+  expect(native.asideHandoff).toHaveBeenCalledOnce();
+  expect(insert).not.toHaveBeenCalled();
+});
+
 it('requires reaching the end and a fresh action, then accepts only one check and one insertion', async () => {
   await click('Review chat draft');
   const node = host.querySelector<HTMLElement>('.aside-body')!;

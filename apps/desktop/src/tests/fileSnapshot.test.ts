@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { WorkspaceFileContent } from '../contract';
+import { completeSourceLines, requestedSourceLine } from '../lib/sourceRanges';
 import { requestedSnapshotLine, snapshotFile, snapshotLineCount } from '../lib/fileSnapshot';
 
 const ticket = '98765432-1111-4111-8111-111111111111';
@@ -8,6 +9,22 @@ const file = (text = content): WorkspaceFileContent => ({
   path: 'src/日本語 工作.rs', dir: 'src', name: '日本語 工作.rs', extension: 'rs', language: 'Rust',
   size: new TextEncoder().encode(text).length, mtime_ms: 1, content: text,
   binary: false, truncated: false, copy_ticket: ticket, outline_ticket: ticket,
+});
+
+it('keeps live line addresses independent of the snapshot rendering budget', () => {
+  const content = '\r\n'.repeat(12_000) + 'last';
+  expect(completeSourceLines(content, false)).toBe(12_001);
+  expect(completeSourceLines(content, true)).toBe(12_000);
+  expect(completeSourceLines(content + '\n', true)).toBe(12_001);
+  expect(completeSourceLines('', false)).toBe(1);
+  expect(completeSourceLines('', true)).toBe(0);
+  expect(requestedSourceLine('12001', 12_001)).toBe(12_001);
+  expect(requestedSourceLine('12001', 12_000)).toBeNull();
+  expect(requestedSourceLine('1', Number.MAX_SAFE_INTEGER + 1)).toBeNull();
+  expect(requestedSourceLine('0', 1)).toBeNull();
+  expect(requestedSourceLine('12001\n', 12_001)).toBeNull();
+  expect(requestedSnapshotLine('12001', 12_001)).toBeNull();
+  expect(snapshotFile(file(content), 'none')).toBeNull();
 });
 
 describe('a source snapshot is display-only', () => {

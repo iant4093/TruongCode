@@ -6,6 +6,7 @@ import {
 } from '../contract';
 import { useDialogKeyboard } from '../lib/dialogKeyboard';
 import { reviewRates } from '../lib/sideQuestion';
+import { reviewAtEnd } from '../lib/reviewScroll';
 import {
   goalApprovalTarget, goalContext, goalError, goalFailure, goalLabel, validGoalView, type GoalSession,
 } from '../lib/goal';
@@ -163,8 +164,7 @@ export function GoalDialog({ session, busy, blocked, current, canReview, onEdit,
 
   function readable() {
     const node = body.current;
-    return !!node && !document.hidden && node.clientHeight > 0 &&
-      node.scrollTop + node.clientHeight >= node.scrollHeight - 1;
+    return !!node && !document.hidden && node.clientHeight > 0 && reviewAtEnd(node);
   }
 
   // Require a newly painted, visible approval and a complete pass through

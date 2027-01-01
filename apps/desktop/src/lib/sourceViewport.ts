@@ -1,4 +1,66 @@
 import { useLayoutEffect, useRef, type RefObject } from 'react';
+import { sourceRow } from './sourceRanges';
+
+export interface SourceLayout { width: number; height: number; scale: number; wrap: boolean }
+
+function measure(code: HTMLElement, frame: HTMLElement) {
+  const view = frame.getBoundingClientRect();
+  const scale = frame.currentCSSZoom || (frame.offsetWidth && view.width / frame.offsetWidth) || 1;
+  const width = frame.clientWidth * scale || view.width;
+  const height = frame.clientHeight * scale || view.height;
+  const wrap = code.classList.contains('is-wrapped');
+  return { view, layout: { width, height, scale, wrap } };
+}
+
+function changed(a: SourceLayout, b: SourceLayout) {
+  return a.width !== b.width || a.height !== b.height || a.scale !== b.scale || a.wrap !== b.wrap;
+}
+
+/** Remember geometry only if the user left the marker visible. */
+export function sourceLayout(code: HTMLElement, line: number) {
+  const frame = code.parentElement;
+  const row = sourceRow(code, line);
+  if (!frame || !row || !code.isConnected || !row.hasAttribute('data-jump')) return;
+  const { view, layout } = measure(code, frame);
+  const at = row.getBoundingClientRect();
+  if (layout.height && at.height && at.top >= view.top - 1 && at.top < view.top + layout.height) return layout;
+}
+
+/** Cancel a pending viewport correction as soon as the user moves on,
+ * even if the read fingerprint resolves after a second input. */
+export function pendingSourceReturn(code: HTMLElement) {
+  const doc = code.ownerDocument;
+  const controller = new AbortController();
+  const options = { capture: true, passive: true, signal: controller.signal };
+  const cancel = () => controller.abort();
+  for (const name of ['wheel', 'pointerdown', 'keydown', 'touchstart']) doc.addEventListener(name, cancel, options);
+  window.addEventListener('blur', cancel, { signal: controller.signal });
+  return {
+    cancel,
+    restore(line: number, before: SourceLayout, position: { top: number; left: number }) {
+      if (controller.signal.aborted) return;
+      cancel();
+      const frame = code.parentElement;
+      const panel = code.closest('.file-viewer-panel');
+      const row = sourceRow(code, line);
+      if (!frame || !row || !panel || !doc.hasFocus() || !row.hasAttribute('data-jump') ||
+          !doc.activeElement?.matches('.file-tab-label[aria-selected="true"]') || !panel.contains(doc.activeElement) ||
+          panel.querySelector('.file-find-bar, .file-outline, [data-source-editor]') ||
+          doc.getSelection()?.isCollapsed === false) return;
+      // FileViewer has already restored the ordinary scroll offset. Respect
+      // any later native scrolling, including a drag of the scrollbar.
+      const top = Math.min(position.top, Math.max(0, frame.scrollHeight - frame.clientHeight));
+      const left = Math.min(position.left, Math.max(0, frame.scrollWidth - frame.clientWidth));
+      if (Math.abs(frame.scrollTop - top) > 1 || Math.abs(frame.scrollLeft - left) > 1) return;
+      const { view, layout } = measure(code, frame);
+      if (!layout.height || !changed(before, layout)) return;
+      const at = row.getBoundingClientRect();
+      if (at.height && (at.top >= view.top + layout.height || at.bottom <= view.top)) {
+        frame.scrollTop += (at.top - view.top - Math.max(0, (layout.height - at.height) / 2)) / layout.scale;
+      }
+    },
+  };
+}
 
 // Preserve just the focus endpoint, even across thousands of selected lines.
 // Its private collapsed range never replaces or changes the user's selection.
@@ -46,16 +108,13 @@ function observeEndpoint(code: HTMLElement, point: Endpoint, available: () => bo
   if (!frame) return;
   let live = true;
   let visible = false;
-  let prior: { width: number; height: number; scale: number; wrap: boolean } | undefined;
+  let prior: SourceLayout | undefined;
   const update = () => {
     if (!live || !point.current()) return;
-    const view = frame.getBoundingClientRect();
-    const scale = frame.currentCSSZoom || (frame.offsetWidth && view.width / frame.offsetWidth) || 1;
-    const width = frame.clientWidth * scale || view.width;
-    const height = frame.clientHeight * scale || view.height;
-    const wrap = code.classList.contains('is-wrapped');
-    const resized = prior && (prior.width !== width || prior.height !== height || prior.scale !== scale || prior.wrap !== wrap);
-    prior = { width, height, scale, wrap };
+    const { view, layout } = measure(code, frame);
+    const { scale, width, height, wrap } = layout;
+    const resized = prior && changed(prior, layout);
+    prior = layout;
     // Only an unwrapped source can have code behind its sticky numbers.
     const left = view.left + (wrap ? 0 : point.gutter?.getBoundingClientRect().width ?? 0);
     const right = view.left + width;

@@ -9037,3 +9037,62 @@ async fn run_binary_files_guard_budget_media_links_and_text_only_flags_before_st
     assert!(!env.state_home.join("opencode-rs").exists());
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incomplete_pdf_is_kept_locally_but_not_sent_or_replayed_to_the_model() {
+    let env = TestEnv::new();
+    env.write_project_config("ask");
+    let partial = b"%PDF-1.7\npartial data";
+    let whole = pdf_read_fixture(&[&["Valid document"]]);
+    let bad = opencode_core::encode_base64(partial);
+    let good = opencode_core::encode_base64(&whole);
+    std::fs::write(env.workspace.join("private.pdf"), partial).unwrap();
+    std::fs::write(env.workspace.join("whole.pdf"), whole).unwrap();
+    let server = MockCassetteServer::start(write_cassette(
+        &env,
+        "pdf-replay",
+        &[text_turn("Received."), text_turn("Understood.")],
+    ))
+    .await;
+    env.write_models(server.base_url());
+    let first = env
+        .run_cli(
+            &[
+                "run",
+                "Summarize both.",
+                "--file",
+                "private.pdf",
+                "--file",
+                "whole.pdf",
+                "--json",
+            ],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&first, 0, "mixed PDF upload");
+    let id = first_session_id(&parse_events(&stdout_of(&first)));
+    set_title(&env, id, "Documents");
+    let second = env
+        .run_cli(
+            &["run", "--continue", "What was missing?", "--json"],
+            Some(TEST_API_KEY),
+            None,
+        )
+        .await;
+    assert_exit(&second, 0, "continue after partial PDF");
+    assert_eq!(first_session_id(&parse_events(&stdout_of(&second))), id);
+    let requests = server.recorded_requests();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        let messages = &request.json()["messages"];
+        let wire = messages.to_string();
+        assert!(wire.contains("Summarize both.") && wire.contains("PDF omitted:"));
+        assert!(wire.contains(&good));
+        assert!(!wire.contains(&bad) && !wire.contains("private.pdf"));
+    }
+    let messages = env.repository().load_messages(id).unwrap();
+    assert!(matches!(&messages[0].parts[1], MessagePart::Document{data, ..} if *data==bad));
+    assert!(matches!(&messages[0].parts[2], MessagePart::Document{data, ..} if *data==good));
+    server.shutdown().await;
+}

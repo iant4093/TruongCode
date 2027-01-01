@@ -3,10 +3,12 @@ import { X } from 'lucide-react';
 import {
   approveAsideLookup, askAsideLookup, prepareAsideLookup, type AsidePreview, type AsideTarget, type AsideThread,
 } from '../contract';
+import { reviewAtEnd } from '../lib/reviewScroll';
 import {
   asideFailure, lookupReply, lookupReview, reviewRates, type LookupPlan, type LookupReview, type SideExchange,
 } from '../lib/sideQuestion';
 import { watchVisibility, windowVisible } from '../lib/visibility';
+import { startSideRequest, type SideRequestInfo } from './SideRequest';
 import { SideLiteral } from './SideLiteral';
 import { getContextMenuRequest } from './ContextMenu';
 
@@ -24,7 +26,7 @@ interface Props {
   current: () => boolean;
   onClose: () => void;
   onBack: (message?: string) => void;
-  onAnswer: (text: string, reviewId: string) => void;
+  onAnswer: (text: string, reviewId: string, info: SideRequestInfo) => void;
 }
 
 type Proposal = { kind: 'proposal'; review: LookupReview; plan: LookupPlan };
@@ -138,7 +140,7 @@ export function SideLookup({ view, target, current, onClose, onBack, onAnswer }:
       element.textContent === expected && !element.closest('[hidden],[inert],[aria-hidden="true"]') &&
       element.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) !== false;
     return !!node && !!text && !!visible(literal.current, text) && !!visible(details.current, summary) &&
-      node.scrollTop + node.clientHeight >= node.scrollHeight - 1;
+      reviewAtEnd(node);
   }
 
   useLayoutEffect(() => {
@@ -170,13 +172,15 @@ export function SideLookup({ view, target, current, onClose, onBack, onAnswer }:
         return;
       }
       transition({ kind: 'asking' });
+      const finish = startSideRequest(phase.review);
       const value = await askAsideLookup(request, phase.review.review_id);
+      const info = finish();
       if (!owned()) return cancel(stale);
       const reply = lookupReply(value, phase.review);
       if (!reply) return cancel(asideFailure(null, true));
       if (reply.kind === 'answer') {
         live.current = false;
-        onAnswer(reply.answer, phase.review.review_id);
+        onAnswer(reply.answer, phase.review.review_id, info);
       } else {
         transition({ kind: 'proposal', review: phase.review, plan: reply }, reply.approval_id);
       }

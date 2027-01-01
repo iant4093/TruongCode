@@ -1,6 +1,7 @@
 import { validNativeTicket, type WorkspaceFileContent } from '../contract';
 import { isMediaPreviewKind, previewKindByExtension, type FilePreviewKind } from './fileKind';
 import { completeFileText, filePaths, matchesFileLabel } from './filePathCopy';
+import { requestedSourceLine } from './sourceRanges';
 import { validTabPath } from './fileTabs';
 import type { TreePosition } from './fileTree';
 
@@ -52,9 +53,7 @@ export function snapshotLineCount(content: string): number {
 
 /** A single complete, one-based line in this particular displayed file. */
 export function requestedSnapshotLine(value: string, count: number) {
-  if (!/^[1-9][0-9]{0,3}$/.test(value) || count > MAX_LINES || !Number.isSafeInteger(count)) return null;
-  const line = Number(value);
-  return line <= count ? line : null;
+  return count > MAX_LINES ? null : requestedSourceLine(value, count);
 }
 
 /** Only normal, complete, owner-checked local previews. Neither native ticket

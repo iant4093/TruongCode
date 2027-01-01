@@ -156,6 +156,7 @@ pub struct AnthropicProvider {
     thinking_updates: bool,
     config: AnthropicConfig,
     provider_id: Option<String>,
+    check_pdf_attachments: bool,
     retry: RetryPolicy,
     client: Result<reqwest::Client, ProviderError>,
     timeouts: ProviderTimeouts,
@@ -173,6 +174,7 @@ impl AnthropicProvider {
         Self {
             config,
             provider_id: None,
+            check_pdf_attachments: false,
             tool_history: Default::default(),
             thinking_titles: false,
             thinking_updates: false,
@@ -193,6 +195,14 @@ impl AnthropicProvider {
     /// Claude models. On other routes the configured display is unchanged.
     pub fn with_thinking_updates(mut self, enabled: bool) -> Self {
         self.thinking_updates = enabled;
+        self
+    }
+
+    /// Replace incomplete user PDFs on each request, including attachments
+    /// replayed from saved sessions. Raw transport clients can instead handle
+    /// invalid files themselves before constructing their request.
+    pub fn with_pdf_preflight(mut self) -> Self {
+        self.check_pdf_attachments = true;
         self
     }
 
@@ -441,6 +451,9 @@ impl AnthropicProvider {
     ) -> Result<ProviderStream, ProviderError> {
         self.timeouts.validate()?;
         crate::tool_ids::across_models(&mut request)?;
+        if self.check_pdf_attachments {
+            crate::pdf::project(&mut request.messages);
+        }
         let (mut prepared, report_speed) = self.prepare(&request, fast)?;
         if let Some(schema) = schema {
             prepared

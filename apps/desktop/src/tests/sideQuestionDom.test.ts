@@ -3,9 +3,11 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { getContextMenuRequest, hideContextMenu } from '../components/ContextMenu';
+import { startSideRequest } from '../components/SideRequest';
 import { SideQuestionDialog } from '../components/SideQuestionDialog';
 import type { AsidePreview } from '../contract';
 import { asideTarget, type SideQuestion } from '../lib/sideQuestion';
+import { reviewAtEnd } from '../lib/reviewScroll';
 import { stateFromSnapshot } from '../lib/workbench';
 import { MESSAGE_ID_2, snapshot } from './fixtures';
 
@@ -139,6 +141,65 @@ it.each(['rate', 'changed text', 'hidden text', 'owner', 'blur', 'scroll'])(
     expect(host.ask).not.toHaveBeenCalled();
   },
 );
+
+it('requires a visible final line to account for fractional review scroll rounding', () => {
+  const node = document.createElement('div');
+  const tail = document.createElement('pre');
+  node.append(tail);
+  panel.append(node);
+  Object.defineProperties(node, {
+    currentCSSZoom: { value: 1.2, configurable: true }, clientHeight: { value: 100 }, scrollHeight: { value: 650 },
+  });
+  node.getBoundingClientRect = () => new DOMRect(0, 120, 480, 120);
+  tail.getBoundingClientRect = () => new DOMRect(10, 20, 454, 208);
+  node.scrollTop = 548.5;
+  expect(reviewAtEnd(node)).toBe(true);
+  node.scrollTop = 548;
+  expect(reviewAtEnd(node)).toBe(false);
+  node.scrollTop = 548.5;
+  tail.hidden = true;
+  expect(reviewAtEnd(node)).toBe(false);
+  tail.hidden = false;
+  tail.getBoundingClientRect = () => new DOMRect(10, 20, 454, 220.1);
+  expect(reviewAtEnd(node)).toBe(false);
+  tail.getBoundingClientRect = () => new DOMRect(10, 20, 454, 185);
+  Object.defineProperty(node, 'currentCSSZoom', { value: 1, configurable: true });
+  expect(reviewAtEnd(node)).toBe(false);
+  Object.defineProperty(node, 'currentCSSZoom', { value: 1.2 });
+  Object.defineProperty(tail, 'scrollHeight', { value: 2 });
+  expect(reviewAtEnd(node)).toBe(false);
+  tail.remove();
+  expect(reviewAtEnd(node)).toBe(false);
+});
+
+it.each([false, true])('reviews a zoomed request with selection %s and rechecks on click', async selection => {
+  if (selection) await withSelection();
+  await click('Review request');
+  const node = body();
+  Object.defineProperties(node, {
+    currentCSSZoom: { value: 1.2 }, clientHeight: { value: 100 }, scrollHeight: { value: 650 },
+  });
+  node.getBoundingClientRect = () => new DOMRect(0, 120, 480, 120);
+  node.querySelector('pre')!.getBoundingClientRect = () => new DOMRect(10, 20, 454, 208);
+  const scroll = (top: number) => act(async () => {
+    node.scrollTop = top;
+    node.dispatchEvent(new Event('scroll'));
+  });
+  await scroll(548);
+  expect(button('Scroll to review').disabled).toBe(true);
+  await scroll(548.5);
+  expect(button('Ask once').disabled).toBe(false);
+  expect(host.ask).not.toHaveBeenCalled();
+  if (!selection) {
+    node.scrollTop = 548;
+    await click('Ask once');
+    expect(host.ask).not.toHaveBeenCalled();
+    expect(button('Scroll to review').disabled).toBe(true);
+    await scroll(548.5);
+  }
+  await click('Ask once');
+  expect(host.ask).toHaveBeenCalledOnce();
+});
 
 it('discards a delayed selected reply after the source is replaced', async () => {
   let valid = true;
@@ -703,17 +764,23 @@ it('offers only the visible selection or exact request on explicit copy and reje
 
 it('forgets the dismissed menu owner after explicit focus, another pointer gesture or a blocked view', async () => {
   const events = vi.spyOn(document, 'addEventListener');
+  const retired = vi.spyOn(document, 'removeEventListener');
   const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
   try {
     await click('Review request');
     await click('Ask once');
     const region = reply();
-    const select = events.mock.calls.filter(([name]) => name === 'selectstart').at(-1)?.[1];
-    if (typeof select !== 'function') throw new Error('No select handler');
+    // A reply and its request label both own selection. Dispatch once
+    // to every mounted region, in registration order as in a WebView.
+    const removed = new Set(retired.mock.calls.filter(([name]) => name === 'selectstart').map(([, fn]) => fn));
+    const handlers = events.mock.calls.filter(([name, fn]) => name === 'selectstart' && !removed.has(fn));
+    expect(handlers.length).toBeGreaterThan(1);
     const attempt = () => {
       const preventDefault = vi.fn();
       const event: Partial<Event> = { target: document.body, isTrusted: true, cancelable: true, preventDefault };
-      select.call(document, event as Event);
+      for (const [, handler] of handlers) {
+        if (typeof handler === 'function') handler.call(document, event as Event);
+      }
       return preventDefault.mock.calls.length;
     };
     for (const step of ['new focus', 'pointer', 'hidden', 'retired', 'current']) {
@@ -742,6 +809,7 @@ it('forgets the dismissed menu owner after explicit focus, another pointer gestu
     expect(host.ask).toHaveBeenCalledOnce();
   } finally {
     events.mockRestore();
+    retired.mockRestore();
     focus.mockRestore();
   }
 });
@@ -811,5 +879,91 @@ it('reports a refused copy and revokes a delayed question copy on hiding earlier
   expect(button('Copy previous question 1').title).toBe('Copy previous question 1');
   expect(panel.querySelector('textarea')?.value).toBe(more);
   expect(host.copy).toHaveBeenCalledTimes(2);
+  expect(host.ask).toHaveBeenCalledOnce();
+});
+
+it('keeps timing with its completed request and excludes it from review, copy and the next question', async () => {
+  let now = 300;
+  const timer = vi.spyOn(performance, 'now').mockImplementation(() => now);
+  try {
+    const first = review();
+    const next = follow();
+    host.prepare.mockResolvedValueOnce(first).mockResolvedValueOnce(next);
+    host.ask.mockImplementationOnce(async () => { now += 1250; return answer; })
+      .mockImplementationOnce(async () => { now += 119980; return 'Next'; });
+    const info = () => Array.from(panel.querySelectorAll('.aside-request'), node => node.textContent);
+    await click('Review request');
+    expect(info()).toEqual([]);
+    now += 40000;
+    await click('Ask once');
+    const timing = first.model + ' · Request 1.3s';
+    expect(info()).toEqual([timing]);
+    const note = panel.querySelector<HTMLElement>('.aside-request')!;
+    expect(note.tabIndex).toBe(-1);
+    note.focus();
+    document.getSelection()!.selectAllChildren(note);
+    note.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    const menu = getContextMenuRequest()!;
+    expect(menu.anchor).toBe(note);
+    hideContextMenu();
+    expect(menu.textActions!.nativeCopy()).toBe(timing);
+    expect(reply().textContent).toBe(answer);
+    await click('Copy answer');
+    expect(host.copy.mock.calls[0][0]).toBe(answer);
+    await click('Follow up');
+    expect(menu.textActions!.nativeCopy()).toBeUndefined();
+    expect(info()).toEqual([]);
+    await typeQuestion(more);
+    await click('Show previous exchanges (1)');
+    expect(info()).toEqual([timing]);
+    await click('Review request');
+    expect(info()).toEqual([]);
+    expect(body().querySelector('pre')!.textContent).toBe(next.body);
+    await click('Ask once');
+    const latest = next.model + ' · Request 2m';
+    expect(info()).toEqual([latest]);
+    await click('Show previous exchanges (1)');
+    expect(info()).toEqual([latest, timing]);
+    await click('New question');
+    expect(info()).toEqual([]);
+    expect(JSON.stringify(host.prepare.mock.calls)).not.toContain('1.3s');
+  } finally {
+    timer.mockRestore();
+  }
+});
+
+it('omits a bad or unavailable clock without losing the approved model or exposing lookup sources', () => {
+  const timer = vi.spyOn(performance, 'now');
+  const approved = { ...review(), lookups: { choices: ['read'], sources: ['PRIVATE content'] } };
+  try {
+    for (const [start, end] of [[40, 39], [20, 20], [NaN, 1], [-1, 20], [10, Infinity], [0, 1e20]]) {
+      timer.mockReturnValueOnce(start).mockReturnValueOnce(end);
+      const elapsed = startSideRequest(approved)();
+      expect(elapsed).toEqual({ model: approved.model, elapsed: null, afterLookup: true });
+    }
+    timer.mockImplementationOnce(() => { throw new Error('no timer'); });
+    expect(startSideRequest(approved)().elapsed).toBeNull();
+  } finally {
+    timer.mockRestore();
+  }
+});
+
+it.each(['failed', 'target changed', 'closed'])('withholds the answer receipt for a %s request', async change => {
+  let complete!: (value: string) => void;
+  host.ask.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
+  await click('Review request');
+  await click('Ask once');
+  expect(panel.querySelector('.aside-request')).toBeNull();
+  if (change === 'closed') await act(async () => root.render(null));
+  if (change === 'target changed') {
+    await act(async () => root.render(createElement(SideQuestionDialog, {
+      session: { ...session, target: { ...target, created_at: target.created_at + 1 } },
+      current: () => true, onClose: host.close,
+    })));
+  }
+  await act(async () => complete(change === 'failed' ? '' : answer));
+  expect(panel.querySelector('.aside-request,[data-side-answer]')).toBeNull();
+  if (change === 'failed') expect(phase()).toBe('failed');
+  if (change === 'target changed') expect(phase()).toBe('edit');
   expect(host.ask).toHaveBeenCalledOnce();
 });

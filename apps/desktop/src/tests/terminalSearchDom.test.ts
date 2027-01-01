@@ -79,9 +79,13 @@ const xterm = vi.hoisted(() => {
     selectAllCalls = 0;
     addons: unknown[] = [];
     selection: string | null = null;
-    parsed: (() => void) | undefined;
+    private parsers = new Set<() => void>();
+    parsed() {
+      for (const changed of this.parsers) changed();
+    }
     onWriteParsed(changed: () => void) {
-      this.parsed = changed;
+      this.parsers.add(changed);
+      return { dispose: () => this.parsers.delete(changed) };
     }
     constructor(options: Record<string, unknown>) {
       this.options = { ...options };
@@ -183,6 +187,7 @@ const xterm = vi.hoisted(() => {
       this.emit(result.resultIndex, result.resultCount);
       return result.resultCount > 0;
     }
+    clearActiveDecoration = vi.fn();
     clearDecorations(): void {
       this.clearCalls += 1;
     }
@@ -518,6 +523,130 @@ describe('keyboard selection inside xterm', () => {
     expect(select).not.toHaveBeenCalled();
     expect(field.sent).toHaveBeenCalledTimes(4);
   });
+});
+
+describe('Find while a terminal streams output', () => {
+  beforeEach(() => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] }));
+  afterEach(() => vi.useRealTimers());
+  function stream(index = 0, steps = 10) {
+    act(() => {
+      for (let i = 0; i < steps; i++) {
+        terminal(index).parsed();
+        vi.advanceTimersByTime(75);
+      }
+    });
+  }
+
+  it('coalesces sustained output in the active pane and leaves short bursts to the search addon', async () => {
+    render();
+    await flush();
+    clickTestId('terminal-split-button');
+    clickTestId('terminal-split-new');
+    await flush();
+    await openSearchViaButton();
+    const active = searchAddon(1);
+    active.autoResult = { resultIndex: -1, resultCount: 0 };
+    typeQuery('ready');
+    expect(statusText()).toBe('No matches');
+    expect(byTestId<HTMLButtonElement>('terminal-search-next')?.disabled).toBe(true);
+    stream(0);
+    terminal(1).parsed();
+    act(() => vi.advanceTimersByTime(800));
+    expect(active.findPreviousCalls).toHaveLength(0);
+    active.autoResult = { resultIndex: 1, resultCount: 2 };
+    const find = active.findPrevious.bind(active);
+    vi.spyOn(active, 'findPrevious').mockImplementation((term, opts) => {
+      terminal(1).buffer.active.viewportY = 77;
+      return find(term, opts);
+    });
+    terminal(1).buffer.active.viewportY = 18;
+    stream(1, 9);
+    expect(statusText()).toBe('No matches');
+    stream(1, 1);
+    expect(statusText()).toBe('2 / 2');
+    expect(byTestId<HTMLButtonElement>('terminal-search-next')?.disabled).toBe(false);
+    expect(active.findPreviousCalls).toHaveLength(1);
+    expect(terminal(1).buffer.active.viewportY).toBe(18);
+    expect(document.activeElement).toBe(searchInput());
+    stream(1, 20);
+    expect(active.findPreviousCalls).toHaveLength(3);
+    expect(searchAddon(0).findPreviousCalls).toHaveLength(0);
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+  });
+
+  it('tracks a surviving match through trim and leaves an evicted match unselected until user navigation', async () => {
+    render();
+    await flush();
+    await openSearchViaButton();
+    const shell = terminal();
+    const addon = searchAddon();
+    const marker = { line: 4, isDisposed: false, dispose: vi.fn() };
+    let row = 4;
+    Object.assign(shell, {
+      getSelectionPosition: () => shell.hasSelection()
+        ? { start: { x: 1, y: row }, end: { x: 4, y: row } } : undefined,
+      registerMarker: () => marker,
+    });
+    shell.selection = 'hit';
+    addon.autoResult = { resultIndex: 1, resultCount: 4 };
+    typeQuery('hit');
+    row = marker.line = 3;
+    addon.autoResult = { resultIndex: 0, resultCount: 5 };
+    stream();
+    expect(statusText()).toBe('1 / 5');
+    expect(shell.selection).toBe('hit');
+    expect(marker.dispose).not.toHaveBeenCalled();
+    row = 2;
+    shell.selection = 'own';
+    stream();
+    expect(addon.findPreviousCalls).toHaveLength(1);
+    expect(shell.selection).toBe('own');
+    marker.isDisposed = true;
+    marker.line = -1;
+    row = 6;
+    shell.selection = 'hit';
+    act(() => addon.emit(5, 6));
+    expect(statusText()).toBe('6 matches');
+    expect(shell.hasSelection()).toBe(false);
+    expect(marker.dispose).toHaveBeenCalledOnce();
+    expect(addon.clearActiveDecoration).toHaveBeenCalledOnce();
+    act(() => addon.emit(6, 7));
+    expect(statusText()).toBe('7 matches');
+    addon.autoResult = { resultIndex: 0, resultCount: 7 };
+    pressInput({ key: 'Enter' });
+    expect(statusText()).toBe('1 / 7');
+    expect(document.activeElement).toBe(searchInput());
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+  });
+
+  it.each(['blur', 'escape', 'switch', 'query', 'hidden', 'exit', 'chat', 'modal', 'composition'])(
+    'cancels a pending live search on %s without redirecting the scan to another shell', async change => {
+      render();
+      await flush();
+      clickTestId('terminal-new-tab');
+      await flush();
+      await openSearchViaButton();
+      typeQuery('hit');
+      stream(1, 9);
+      switch (change) {
+        case 'blur': act(() => tabButtons()[0].focus()); break;
+        case 'escape': pressInput({ key: 'Escape' }); break;
+        case 'switch': act(() => tabButtons()[0].click()); break;
+        case 'query': typeQuery('new'); break;
+        case 'hidden': render({ visible: false }); break;
+        case 'exit': act(() => listeners.exit?.({ id: 'term-2', code: 0, signal: null })); break;
+        case 'chat': render({ chat: { sessionId: 'next', createdAt: 8, parentId: null } }); break;
+        case 'modal': render({ pasteBlocked: true }); break;
+        case 'composition': searchInput()?.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); break;
+      }
+      const focus = document.activeElement;
+      act(() => vi.advanceTimersByTime(800));
+      expect(document.activeElement).toBe(focus);
+      expect(searchAddon(0).findPreviousCalls).toHaveLength(0);
+      expect(searchAddon(1).findPreviousCalls).toHaveLength(0);
+      expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe('terminal control key repeats', () => {
@@ -1502,6 +1631,46 @@ describe('TerminalPanel — T103 terminal search', () => {
     act(() => addon.emit(0, 4));
     expect(statusText()).toBe('1 / 4');
     expect(byTestId<HTMLButtonElement>('terminal-search-next')?.disabled).toBe(false);
+  });
+
+  it.each([false, true])('steps only the focused terminal Find bar with fixed match keys (Mac %s)', async mac => {
+    Object.defineProperty(window.navigator, 'platform', { value: mac ? 'MacIntel' : 'Win32', configurable: true });
+    const keymap = effectiveKeymap({ findNext: ['Shift+F3'], findPrevious: ['F3'] }, mac);
+    render({ keymap });
+    await flush();
+    const shell = attachFindInput();
+    const ctrl = { key: 'g', code: 'KeyG', ctrlKey: true };
+    const next = { key: 'g', code: 'KeyG', ctrlKey: !mac, metaKey: mac };
+    const previous = { ...next, key: 'G', shiftKey: true };
+    expect(shell.press(ctrl).defaultPrevented).toBe(false);
+    expect(shell.sent.mock.calls).toEqual([['g']]);
+    await openSearchViaButton();
+    typeQuery('needle');
+    const addon = searchAddon();
+    expect(byTestId('terminal-search-next')?.getAttribute('aria-keyshortcuts'))
+      .toBe(mac ? 'Meta+G Control+G' : 'Control+G');
+    expect(byTestId('terminal-search-previous')?.title).toContain(mac ? '⇧⌘G' : 'Ctrl+Shift+G');
+    expect(pressInput({ key: 'F3', code: 'F3', shiftKey: true }).defaultPrevented).toBe(false);
+    expect(pressInput({ key: 'F3', code: 'F3' }).defaultPrevented).toBe(false);
+    expect(pressInput({ ...next, isComposing: true }).defaultPrevented).toBe(false);
+    expect(pressInput({ ...next, keyCode: 229 }).defaultPrevented).toBe(false);
+    expect(pressInput({ ...next, altKey: true }).defaultPrevented).toBe(false);
+    expect(pressInput(next).defaultPrevented).toBe(true);
+    expect(pressInput({ ...next, repeat: true }).defaultPrevented).toBe(true);
+    expect(pressInput(previous).defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(searchInput());
+    const toggle = byTestId('terminal-search-case')!;
+    act(() => toggle.focus());
+    expect(pressInput(next).defaultPrevented).toBe(true);
+    expect(dispatchKey(toggle, ctrl).defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(toggle);
+    expect(addon.findNextCalls.map(call => call.term)).toEqual(['needle', 'needle', 'needle']);
+    expect(addon.findPreviousCalls.map(call => call.term)).toEqual(['needle']);
+    render({ keymap, pasteBlocked: true });
+    dispatchKey(toggle, ctrl);
+    expect(addon.findNextCalls).toHaveLength(3);
+    expect(shell.sent).toHaveBeenCalledOnce();
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
   });
 
   it('passes Case sensitive / Regex / Whole word toggles as addon options and restarts the search from the top', async () => {
@@ -4347,6 +4516,143 @@ describe('live terminals across workbench projects', () => {
     expect(contractMock.closeTerminal).not.toHaveBeenCalled();
     expect(action('Close unavailable…')).toBeTruthy();
     expect(liveTerminalPanes()).toHaveLength(1);
+  });
+
+  function pendingClose() {
+    let finish!: (result: 'closed' | 'gone' | 'rejected' | 'malformed') => void;
+    contractMock.closeTerminal.mockImplementationOnce(() => new Promise((resolve, reject) => {
+      finish = result => result === 'rejected' ? reject(new Error('private failure'))
+        : resolve(result === 'malformed' ? null : result === 'closed');
+    }));
+    clickTestId('terminal-tab-close');
+    return finish;
+  }
+
+  it.each(['rejected', 'malformed'] as const)(
+    'keeps an attached shell detached and counted after a %s Close until verified Retry', async result => {
+      await visit();
+      const host = container.querySelector('.terminal-session')!;
+      const shell = terminal();
+      const finish = pendingClose();
+      await flush();
+      expect(host.isConnected).toBe(false);
+      expect(liveTerminalPanes()).toHaveLength(1);
+      expect(container.textContent).toContain('Closing terminals');
+      expect(shell.disposed).toBe(false);
+      await visit(home, false);
+      await visit();
+      expect(container.querySelector('.terminal-projects button')).toBeNull();
+      expect(contractMock.resumeTerminals).not.toHaveBeenCalled();
+      act(() => {
+        shell.dataCb?.('stale');
+        listeners.output?.({ id: 'term-1', data_base64: btoa('detached output 992') });
+      });
+      finish(result);
+      await flush();
+      await visit(home, false);
+      await visit();
+      expect(container.querySelector('.terminal-projects [role="status"]')?.textContent).toContain('Close unconfirmed');
+      expect(container.textContent).not.toContain('private failure');
+      expect(container.textContent).not.toContain('Terminal 1');
+      expect(container.textContent).not.toContain('detached output 992');
+      expect(liveTerminalPanes()).toHaveLength(1);
+      expect(contractMock.openTerminal).toHaveBeenCalledTimes(1);
+      expect(contractMock.closeTerminal.mock.calls).toEqual([['term-1']]);
+      expect(contractMock.resumeTerminals).not.toHaveBeenCalled();
+      const verify = deferResume();
+      act(() => action('Retry').click());
+      shell.dataCb?.('before verification');
+      expect(contractMock.resumeTerminals.mock.calls).toEqual([[['term-1'], home]]);
+      expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+      expect(host.isConnected).toBe(false);
+      verify(['term-1']);
+      await flush();
+      expect(host.isConnected).toBe(true);
+      expect(new TextDecoder().decode(Uint8Array.from(shell.output))).toBe('detached output 992');
+      shell.dataCb?.('after verification');
+      expect(contractMock.writeTerminal.mock.calls).toEqual([['term-1', 'after verification']]);
+      expect(liveTerminalPanes()).toHaveLength(1);
+      expect(container.textContent).not.toContain('Close unconfirmed');
+    },
+  );
+
+  it.each(['closed', 'gone', 'rejected'] as const)(
+    'ignores a late %s receipt after an exit and numeric tab key reuse', async result => {
+      await visit();
+      const finish = pendingClose();
+      exit('term-1');
+      expect(terminal().disposed).toBe(true);
+      expect(liveTerminalPanes()).toHaveLength(0);
+      clickTestId('terminal-new-tab');
+      await flush();
+      const survivor = tabButtons()[0];
+      expect(survivor.id).toBe('terminal-tab-1');
+      expect(survivor.textContent).toBe('Terminal 2');
+      finish(result);
+      await flush();
+      expect(tabButtons()[0]).toBe(survivor);
+      expect(container.textContent).not.toContain('Close unconfirmed');
+      expect(liveTerminalPanes()).toHaveLength(1);
+      expect(terminal(1).disposed).toBe(false);
+      terminal(1).dataCb?.('successor');
+      expect(contractMock.writeTerminal.mock.calls).toEqual([['term-2', 'successor']]);
+      expect(contractMock.closeTerminal.mock.calls).toEqual([['term-1']]);
+    },
+  );
+
+  it('separates concurrent closes across a project switch, then asks before retrying the unseen Close', async () => {
+    await split();
+    const first = pendingClose();
+    const second = pendingClose();
+    await visit(other, false);
+    await visit(other);
+    expect(byTestId<HTMLButtonElement>('terminal-other-projects')?.disabled).toBe(true);
+    expect(liveTerminalPanes()).toHaveLength(3);
+    second('gone');
+    await flush();
+    expect(terminal(1).disposed).toBe(true);
+    expect(terminal(0).disposed).toBe(false);
+    await visit(home, false);
+    await visit();
+    expect(container.textContent).toContain('Closing terminals');
+    expect(contractMock.resumeTerminals).not.toHaveBeenCalled();
+    first('rejected');
+    await flush();
+    expect(container.textContent).toContain('Close unconfirmed');
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(3);
+    expect(liveTerminalPanes()).toHaveLength(2);
+    contractMock.resumeTerminals.mockResolvedValueOnce([]);
+    act(() => action('Retry').click());
+    await flush();
+    expect(contractMock.resumeTerminals.mock.calls).toEqual([[['term-1'], home]]);
+    expect(container.querySelector('.terminal-session')).toBeNull();
+    act(() => action('Close unavailable…').click());
+    act(() => action('Cancel').click());
+    expect(contractMock.closeTerminal.mock.calls).toEqual([['term-1'], ['term-2']]);
+    contractMock.closeTerminal.mockResolvedValueOnce(false);
+    act(() => action('Close unavailable…').click());
+    act(() => action('Close 1 terminal').click());
+    await flush();
+    expect(contractMock.closeTerminal.mock.calls).toEqual([['term-1'], ['term-2'], ['term-1']]);
+    expect(terminal(0).disposed).toBe(true);
+    expect(terminal(2).disposed).toBe(false);
+    expect(liveTerminalPanes()).toHaveLength(1);
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(3);
+    expect(contractMock.writeTerminal).not.toHaveBeenCalled();
+  });
+
+  it('retires a detached closing emulator on panel teardown without restoring it on a late failure', async () => {
+    await visit();
+    const finish = pendingClose();
+    act(() => root.render(null));
+    expect(terminal().disposed).toBe(true);
+    expect(contractMock.closeAllTerminals.mock.calls).toEqual([[['term-1']]]);
+    finish('rejected');
+    await flush();
+    expect(contractMock.closeTerminal.mock.calls).toEqual([['term-1']]);
+    expect(contractMock.openTerminal).toHaveBeenCalledTimes(1);
+    expect(contractMock.resumeTerminals).not.toHaveBeenCalled();
+    expect(liveTerminalPanes()).toHaveLength(0);
   });
 
   it.each(['resolve', 'reject'])('never resumes a shell during a reviewed asynchronous close (%s)', async result => {

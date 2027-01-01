@@ -5,6 +5,7 @@ import { ACCESS_MODE_STORAGE_KEY } from '../lib/accessMode';
 import { DRAFTS_STORAGE_KEY } from '../lib/drafts';
 import { FOLLOWUPS_STORAGE_KEY } from '../lib/followups';
 import { validSideDraft, type SideDraft, type SideExchange } from '../lib/sideQuestion';
+import { reviewAtEnd } from '../lib/reviewScroll';
 import { watchVisibility, windowVisible } from '../lib/visibility';
 import { SideLiteral } from './SideLiteral';
 import { getContextMenuRequest } from './ContextMenu';
@@ -113,7 +114,7 @@ export function SideHandoff({ view, target, current, back, onBack, onClose }: Pr
       pre.firstChild instanceof Text && pre.textContent === text &&
       !pre.closest('[hidden],[inert],[aria-hidden="true"]') &&
       pre.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) !== false &&
-      node.scrollTop + node.clientHeight >= node.scrollHeight - 1;
+      reviewAtEnd(node);
   }
 
   useLayoutEffect(() => {

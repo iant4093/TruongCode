@@ -124,6 +124,44 @@ describe('temporary source tab Find', () => {
 });
 
 describe('temporary linked lines', () => {
+  it('lets the latest tab own a marker when two reads return before either fingerprint settles', async () => {
+    const state = memory();
+    state.source(read, tabs)!.reference.remember(2);
+    const firstVisit = state.source({ ...read }, tabs)!.reference;
+    const secondVisit = state.source({ ...read }, tabs)!.reference;
+    const prior = firstVisit.restore();
+    const latest = secondVisit.restore();
+    expect(await prior).toBeNull();
+    expect(await latest).toEqual({ line: 2 });
+    const stale = vi.fn(() => undefined);
+    firstVisit.capture!(stale);
+    expect(stale).not.toHaveBeenCalled();
+  });
+
+  it('keeps only visible layout dimensions on the verified read that last owned the marker', async () => {
+    const state = memory();
+    const prior = state.source(first, tabs, true)!.reference;
+    prior.remember(2, 3);
+    const layout = { width: 400, height: 180, scale: 1.2, wrap: true };
+    prior.capture!(() => ({ ...layout, owner: 'discard this extra field' }));
+    const same = state.source(read, tabs)!.reference;
+    expect(await same.restore()).toEqual({ line: 2, endLine: 3, layout });
+    const stale = vi.fn(() => undefined);
+    prior.capture!(stale);
+    expect(stale).not.toHaveBeenCalled();
+    const latest = state.source({ ...read }, tabs)!.reference;
+    expect(await latest.restore()).toEqual({ line: 2, endLine: 3, layout });
+    latest.capture!(() => undefined);
+    expect(await latest.restore()).toEqual({ line: 2, endLine: 3 });
+    latest.capture!(() => ({ ...layout, height: NaN }));
+    expect(await latest.restore()).toEqual({ line: 2, endLine: 3 });
+    latest.capture!(() => layout);
+    state.retain({ ...tabs, root: 'another-owner' });
+    latest.capture!(stale);
+    expect(stale).not.toHaveBeenCalled();
+    expect(await state.source(read, tabs)!.reference.restore()).toBeNull();
+  });
+
   it('shares proof but keeps a Find dismissal and a linked marker independent', async () => {
     const state = memory();
     const prior = state.source(first, tabs, true)!;

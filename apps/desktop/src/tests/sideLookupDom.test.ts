@@ -140,6 +140,28 @@ it('does not dismiss a shorter result or press the next action on a double click
   expect(native.cancelAside).not.toHaveBeenCalled();
 });
 
+it('accepts an explicitly reviewed second request at the fractional Chromium scroll limit', async () => {
+  await start();
+  await confirm('Ask once');
+  await confirm('Read once');
+  const node = body();
+  Object.defineProperties(node, {
+    currentCSSZoom: { value: 1.2 }, clientHeight: { value: 231 }, scrollHeight: { value: 325 },
+  });
+  node.getBoundingClientRect = () => new DOMRect(0, 0, 480, 277.5);
+  node.querySelector('pre')!.getBoundingClientRect = () => new DOMRect(10, -60, 454, 326);
+  node.scrollTop = 92;
+  act(() => { node.dispatchEvent(new Event('scroll')); });
+  expect(button('Scroll to review').disabled).toBe(true);
+  node.scrollTop = 92.5;
+  act(() => { node.dispatchEvent(new Event('scroll')); });
+  expect(button('Ask again').disabled).toBe(false);
+  expect(native.askAsideLookup).toHaveBeenCalledOnce();
+  await confirm('Ask again');
+  expect(native.askAsideLookup.mock.calls).toEqual([[request(), first.review_id], [request(), second.review_id]]);
+  expect(native.approveAsideLookup).toHaveBeenCalledExactlyOnceWith(request(), proposal.approval_id);
+});
+
 it('requires a full second review even after an instant reply and refocuses each new step', async () => {
   await start();
   const region = body();
@@ -283,4 +305,47 @@ it('lets each lookup review own a literal selection, revoking its menu before a 
   expect(native.cancelAside).toHaveBeenCalledExactlyOnceWith(request());
   expect(native.approveAsideLookup).not.toHaveBeenCalled();
   expect(native.askAsideLookup).toHaveBeenCalledOnce();
+});
+
+it('shows only time spent on the final accepted model call after a reviewed lookup', async () => {
+  let now = 500;
+  const timer = vi.spyOn(performance, 'now').mockImplementation(() => now);
+  try {
+    native.askAsideLookup.mockReset()
+      .mockImplementationOnce(async () => { now += 7500; return proposal; })
+      .mockImplementationOnce(async () => { now += 75; return answer; });
+    native.approveAsideLookup.mockImplementationOnce(async () => { now += 1800; return second; });
+    await start();
+    await confirm('Ask once');
+    expect(host.querySelector('.aside-request')).toBeNull();
+    now += 30000;
+    await confirm('Read once');
+    expect(host.querySelector('.aside-request')).toBeNull();
+    now += 32000;
+    await confirm('Ask again');
+    const summary = second.model + ' · Final request 75ms';
+    expect(host.querySelector('.aside-request')?.textContent).toBe(summary);
+    expect(host.querySelector('[data-side-answer]')?.textContent).toBe(answer.answer);
+    expect(host.textContent).not.toContain('PRIVATE');
+    await click('Follow up');
+    expect(host.querySelector('.aside-request')).toBeNull();
+    await click('Show previous exchanges (1)');
+    expect(host.querySelector('.aside-request')?.textContent).toBe(summary);
+    expect(native.askAsideLookup).toHaveBeenCalledTimes(2);
+    expect(native.approveAsideLookup).toHaveBeenCalledTimes(1);
+  } finally {
+    timer.mockRestore();
+  }
+});
+
+it('does not attach timing or answer data when a pending lookup request loses focus', async () => {
+  let complete!: (value: typeof answer) => void;
+  native.askAsideLookup.mockReset().mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
+  await start();
+  await confirm('Ask once');
+  await act(async () => window.dispatchEvent(new Event('blur')));
+  await act(async () => complete(answer));
+  expect(host.querySelector('.aside-request,[data-side-answer]')).toBeNull();
+  expect(host.querySelector('[role=alert]')).not.toBeNull();
+  expect(native.cancelAside).toHaveBeenCalledExactlyOnceWith(request());
 });

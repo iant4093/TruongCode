@@ -4,6 +4,7 @@ import {
   cancelAside, deleteAsideThread, listAsideThreads, openAsideThread, saveAsideThread,
   type AsideKey, type AsideSummary, type AsideTarget, type AsideThread, type SavedAside,
 } from '../contract';
+import { reviewAtEnd } from '../lib/reviewScroll';
 import { savedRevision, validAsideList, validSavedAside, type SideExchange } from '../lib/sideQuestion';
 import { SideLiteral } from './SideLiteral';
 import { SidePrompt } from './SidePrompt';
@@ -146,8 +147,7 @@ export function SavedSideQuestions({ view, target, current, back, onBack, onClos
   }
 
   function atEnd() {
-    const node = body.current;
-    return !!node && node.scrollTop + node.clientHeight >= node.scrollHeight - 1;
+    return reviewAtEnd(body.current);
   }
 
   async function keep() {

@@ -202,8 +202,8 @@ export function terminalSearchDirectionForKey(
  * - invalid regex → the validation message
  * - zero results → `No matches`
  * - one-based `current / total` when the active match is tracked
- * - `N matches` when the addon reports results but no active index (the match
- *   lies beyond the highlight limit, so the index is -1 while the count is > 0)
+ * - `N matches` when the active hit is untracked or has left scrollback
+ * - `N+` for a lower bound, since the last highlighted match need not be the last hit
  */
 export function terminalSearchStatus(
   query: string,
@@ -212,12 +212,15 @@ export function terminalSearchStatus(
 ): TerminalSearchStatus {
   if (error !== null) return { text: error, tone: 'error' };
   if (query.length === 0) return { text: 'Type to search', tone: 'idle' };
-  if (result.resultCount <= 0) return { text: 'No matches', tone: 'no-match' };
-  if (result.resultIndex >= 0) {
-    const current = Math.min(result.resultIndex + 1, result.resultCount);
-    return { text: `${current} / ${result.resultCount}`, tone: 'match' };
+  const { resultCount, resultIndex } = result;
+  if (!Number.isSafeInteger(resultCount) || resultCount <= 0) return { text: 'No matches', tone: 'no-match' };
+  const capped = resultCount >= TERMINAL_SEARCH_HIGHLIGHT_LIMIT;
+  const total = capped ? `${resultCount}+` : String(resultCount);
+  if (Number.isSafeInteger(resultIndex) && resultIndex >= 0 && (!capped || resultIndex < resultCount)) {
+    const current = Math.min(resultIndex + 1, resultCount);
+    return { text: `${current} / ${total}`, tone: 'match' };
   }
-  return { text: `${result.resultCount} matches`, tone: 'match' };
+  return { text: resultCount === 1 ? '1 match' : `${total} matches`, tone: 'match' };
 }
 
 // Dark Terminal highlights: dark amber match background + gold border so the

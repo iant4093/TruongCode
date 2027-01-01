@@ -450,3 +450,52 @@ it('rechecks a completed goal that disappeared while the command palette was ope
   expect(field().value).toBe(parked);
   checkPrivate();
 });
+
+it.each(['resume', 'clear'])('checks the visible last line before enabling a zoomed %s review', async (kind) => {
+  saved = progress;
+  await mount();
+  await type(field(), parked);
+  await type(field(), '/goal ' + kind);
+  await key(field(), 'Enter');
+  const frames = new Map<number, FrameRequestCallback>();
+  let next = 0;
+  vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+    frames.set(++next, cb);
+    return next;
+  });
+  vi.stubGlobal('cancelAnimationFrame', (handle: number) => frames.delete(handle));
+  const paint = () => act(async () => {
+    const callbacks = [...frames.values()];
+    frames.clear();
+    callbacks.forEach(fn => fn(performance.now()));
+  });
+  const trigger = modal().querySelector<HTMLButtonElement>('[data-intent=' + kind + ']')!;
+  await act(async () => trigger.click());
+  const button = modal().querySelector<HTMLButtonElement>('footer .button-primary')!;
+  const node = find('.goal-body');
+  const tail = node.lastElementChild as HTMLElement;
+  Object.defineProperties(node, {
+    currentCSSZoom: { value: 1.2 }, clientHeight: { value: 160 }, scrollHeight: { value: 610 },
+  });
+  node.getBoundingClientRect = () => new DOMRect(80, 50, 420, 192);
+  tail.getBoundingClientRect = () => new DOMRect(93, 208, 385, 22);
+  const scroll = (value: number) => act(async () => {
+    node.scrollTop = value;
+    node.dispatchEvent(new Event('scroll'));
+  });
+  await scroll(448.5);
+  expect(button.disabled).toBe(true);
+  await paint();
+  expect(button.disabled).toBe(true);
+  await paint();
+  expect(button.disabled).toBe(false);
+  await scroll(448);
+  expect(button.disabled).toBe(true);
+  tail.getBoundingClientRect = () => new DOMRect(93, 208, 385, 35);
+  await scroll(448.5);
+  expect(button.disabled).toBe(true);
+  expect(calls('approve_goal')).toHaveLength(0);
+  await key(node, 'Escape');
+  expect(calls('cancel_goal_review')).toHaveLength(1);
+  checkPrivate();
+});

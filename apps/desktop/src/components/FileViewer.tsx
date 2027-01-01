@@ -214,6 +214,7 @@ import { OfficeReader } from './OfficeReader';
 import { useFileOutline, type OutlineJump } from './FileOutline';
 import { useFileDefinition } from './FileDefinition';
 import { FileFindBar, FileFindButton, useFileFind } from './FileFindBar';
+import { useSourceLineJump } from './SourceLineJump';
 import { useTableCellMenu } from './TableCellMenu';
 import { TableCellAction } from './TableCellAction';
 import { TableBody, TableHighlights, tableText } from './TableFind';
@@ -1137,7 +1138,24 @@ export function FileViewer({
   // FileSource consumes the jump in its layout effect. Never replay it
   // when toggling back to Source, refreshing or reopening the tab.
   useLayoutEffect(() => { if (symbolJump) setSymbolJump(undefined); }, [symbolJump]);
-  const lookupBusy = commentOpen || !!command || find.open || !!request || headingTarget;
+  const lineJump = useSourceLineJump({
+    panel: panelRef, owner: previewOwner, find,
+    file: ready && !file.binary && mode === 'source' ? file : null,
+    blocked: viewerInert || commentOpen || !!request || refreshing || checkingPreview ||
+      freshness !== 'current' || (!!tabs && !sourceReady),
+    current: () => {
+      const panel = panelRef.current;
+      return !!panel?.isConnected && currentSource() && windowVisible() && !unavailableRef.current &&
+        !panel.closest('[inert], [hidden], [aria-hidden="true"]') &&
+        !panel.querySelector('[data-source-editor], .file-outline') &&
+        !Array.from(document.querySelectorAll('dialog[open], [aria-modal="true"]')).some(d => !d.contains(panel));
+    },
+    jump: destination => {
+      setLine(undefined);
+      setSymbolJump(destination);
+    },
+  });
+  const lookupBusy = commentOpen || !!command || find.open || lineJump.editing || !!request || headingTarget;
   const lookupCurrent = () => !refreshInFlightRef.current && activePathRef.current === path && !!currentFile?.();
   const outline = useFileOutline({
     file: sourceReady && currentFile ? file : null, kind: previewKind,
@@ -1179,6 +1197,7 @@ export function FileViewer({
   useFileViewerKeys({
     tabs, suspended: viewerInert, onClose, panel: panelRef, expandedVideo, sourceEscape,
     handleFind: event => {
+      if (lineJump.handleKey(event)) return true;
       if (definition.handleKey(event) || outline.escape(event) || readerOutline.escape(event)) return true;
       if (event.key === 'Escape' && event.target instanceof HTMLElement &&
           event.target.hasAttribute('data-table-cell-copy') && event.target === document.activeElement &&
@@ -2062,6 +2081,7 @@ export function FileViewer({
           </div>
           <div className="file-viewer-actions">
             <FileFindButton find={find} />
+            {!outline.panel && !definition.panel && lineJump.button}
             {readerOutline.buttons}
             {outline.button}
             {definition.button}
@@ -2204,6 +2224,7 @@ export function FileViewer({
         </header>
 
         <FileFindBar find={find} />
+        {lineJump.field}
         {liveStatusVisible && (
           <div
             className="file-viewer-live"
@@ -2302,6 +2323,7 @@ export function FileViewer({
                 </div>
               )}
               <FileSource file={file} context={fileContext} initialLine={line}
+                tabPosition={position?.mode === 'source' ? position : undefined}
                 tabReference={initialColumn === undefined && !fileContext?.comments?.reveal ? findSource?.reference : undefined}
                 currentSource={currentSource} sourceEscape={sourceEscape} readRevision={mediaRefreshKey} refreshing={refreshing}
                 suspended={suspended || (unavailable && !commentOpen)}

@@ -203,6 +203,18 @@ export function FileTabsBar(controls: FileTabControls & { suspended?: boolean })
     current?.parentElement?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   }, [paths, active]);
 
+  // WebKit can leave focus on the body after a mouse click. Establish
+  // the return target before Quick Open or the reopen read takes over.
+  function focusTool(event: ReactMouseEvent<HTMLButtonElement>) {
+    const button = event.currentTarget;
+    const doc = button.ownerDocument;
+    if (!event.detail || event.defaultPrevented || suspended || doc.activeElement !== doc.body ||
+        !doc.hasFocus() || !button.isConnected || button.closest('[hidden], [inert], [aria-hidden="true"]') ||
+        getContextMenuRequest() || Array.from(doc.querySelectorAll('dialog[open], [aria-modal="true"]'))
+          .some(dialog => !dialog.contains(button))) return;
+    button.focus({ preventScroll: true });
+  }
+
   function menu(path: string, index: number, anchor: HTMLElement, point: { x: number; y: number }) {
     showContextMenu({
       ...point, anchor, label: 'File tab actions', header: { title: path },
@@ -294,13 +306,13 @@ export function FileTabsBar(controls: FileTabControls & { suspended?: boolean })
           );
         })}
       </div>
-      <button type="button" className="icon-button" onClick={onNew}
+      <button type="button" className="icon-button" onClickCapture={focusTool} onClick={onNew}
         aria-label="Open another file" title={newKey ? 'Open another file ' + formatChord(newKey, isMac) : 'Open another file'}
         aria-keyshortcuts={newKey ? ariaKeyshortcutsForChord(newKey, isMac) ?? undefined : undefined}>
         <Plus size={15} aria-hidden="true" />
       </button>
       {closed[0] && (
-        <button type="button" className="icon-button" onClick={() => onAction({ type: 'reopen' })}
+        <button type="button" className="icon-button" onClickCapture={focusTool} onClick={() => onAction({ type: 'reopen' })}
           aria-label={'Reopen ' + closed[0]} title={('Reopen ' + closed[0] + ' ' + reopenHint).trim()}>
           <RotateCcw size={14} aria-hidden="true" />
         </button>

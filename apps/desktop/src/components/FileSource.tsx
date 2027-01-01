@@ -7,9 +7,9 @@ import type { LinkedLines, SourceFind } from '../lib/fileFindMemory';
 import type { FindOverlayRect } from '../lib/findDom';
 import { clusterAt, graphemes } from '../lib/grapheme';
 import {
-  FLAT_SOURCE_LINES, SOURCE_GROUP_SIZE, SOURCE_RUN_SIZE, sourceGroup, sourceRow, sourceRunRange, sourceRuns,
+  FLAT_SOURCE_LINES, SOURCE_GROUP_SIZE, SOURCE_RUN_SIZE, firstVisible, sourceGroup, sourceRow, sourceRunRange, sourceRuns,
 } from '../lib/sourceRanges';
-import { useSourceViewport } from '../lib/sourceViewport';
+import { pendingSourceReturn, sourceLayout, useSourceViewport } from '../lib/sourceViewport';
 import { reviewLanguageForPath, tokenizeLines } from '../lib/reviewHighlight';
 import { HighlightedLine, useCodeHighlight } from './CodeTokens';
 import { beginSyntaxPointer, useSyntaxPaint } from '../lib/syntaxPointer';
@@ -279,16 +279,6 @@ function hitRange(root: HTMLElement, hit: FileHit): Range | null {
     offset = end;
   }
   return null;
-}
-
-/** Binary search source order. A single logical line may occupy many rows. */
-function firstVisible(lo: number, hi: number, before: (index: number) => boolean): number {
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    if (before(mid)) lo = mid + 1;
-    else hi = mid;
-  }
-  return lo;
 }
 
 // WebKit can allocate a compositing layer for each sticky row, even far
@@ -576,7 +566,7 @@ export function selectedSourceRange(root: HTMLElement): SourceRange | null {
 export function FileSource({
   file, context, initialLine, initialColumn, initialEndLine, suspended, find, wrapLines = false, commentsReady,
   onSelectionCommands, symbolJump, onCommentOpen, passiveJump, tabReference, currentSource, sourceEscape,
-  readRevision, refreshing,
+  readRevision, refreshing, tabPosition,
 }: {
   file: WorkspaceFileContent;
   context?: FileContextActions;
@@ -585,6 +575,7 @@ export function FileSource({
   /** In the dock, scroll to the source but let the caller transfer focus. */
   passiveJump?: boolean;
   tabReference?: SourceFind['reference'];
+  tabPosition?: { left: number; top: number };
   currentSource?: () => boolean;
   sourceEscape?: Ref<SourceEscape>;
   readRevision?: number;
@@ -633,9 +624,9 @@ export function FileSource({
   const [fromOutline, setFromOutline] = useState(false);
   const [requestedLine, setRequestedLine] = useState(suspended ? undefined : initialLine);
   const complete = file.truncated && !file.content.endsWith('\n') ? lines.length - 1 : lines.length;
-  // The explicit jump is consumed on mount. A tab return may only repaint
-  // the old marker. It must not move focus, change the gutter cursor, scroll,
-  // or create a selection that could be quoted or annotated.
+  // A verified marker can correct the restored viewport after reflow.
+  // It never moves focus, changes the cursor or creates a selection.
+  const pendingReturn = useRef<ReturnType<typeof pendingSourceReturn>>(undefined);
   const tab = useMemo(() => Symbol(), [tabReference]);
   const [returned, setReturned] = useState<{ owner: symbol; lines: LinkedLines }>();
   const linked = returned?.owner === tab && !suspended && !fromOutline && !selection
@@ -643,21 +634,31 @@ export function FileSource({
   const target = requestedLine ?? linked?.line;
   const targetEnd = initialEndLine ?? linked?.endLine;
   useLayoutEffect(() => {
+    const code = root.current;
+    if (!tabReference || !code) return;
+    return () => tabReference.capture?.(line => sourceLayout(code, line));
+  }, [tabReference]);
+  useLayoutEffect(() => {
     if (!tabReference || suspended || !currentSource?.()) return;
     if (initialLine !== undefined) {
       if (initialLine <= complete) tabReference.remember(initialLine, initialEndLine);
       return;
     }
     let disposed = false;
+    const pending = root.current && tabPosition ? pendingSourceReturn(root.current) : undefined;
+    pendingReturn.current = pending;
     void tabReference.restore().then(saved => {
       if (disposed || !saved || !currentSource() || !root.current?.isConnected ||
-          root.current.closest('[inert],[hidden],[aria-hidden="true"]') || selectedSourceRange(root.current)) return;
+          root.current.closest('[inert],[hidden],[aria-hidden="true"]') || selectedSourceRange(root.current)) {
+        pending?.cancel();
+        return;
+      }
       setReturned({ owner: tab, lines: saved });
     });
-    return () => { disposed = true; };
+    return () => { disposed = true; pending?.cancel(); };
   }, []);
   useLayoutEffect(() => {
-    if (tabReference && (selection || fromOutline)) {
+    if (tabReference && selection) {
       tabReference.forget();
       setReturned(undefined);
       if (!fromOutline) setRequestedLine(undefined);
@@ -722,6 +723,15 @@ export function FileSource({
   useSourceViewport(root, read, !suspended && !refreshing && !editingComment, wrapLines,
     button => currentRead() && (button ? !!gutterLine(button) && !!sameGutterOwner() : !!sourceReady()));
 
+  useLayoutEffect(() => {
+    if (!returned) return;
+    const pending = pendingReturn.current;
+    pendingReturn.current = undefined;
+    if (linked?.layout && tabPosition && !find && currentRead() && sourceReady()) {
+      pending?.restore(linked.line, linked.layout, tabPosition);
+    } else pending?.cancel();
+  }, [returned]);
+
   // Jump once on opening. A subsequent disk refresh or a selection must
   // never move keyboard focus back to this line or silently quote it.
   useLayoutEffect(() => {
@@ -737,13 +747,21 @@ export function FileSource({
   // comment selection, path to follow or reason to re-read the file.
   useLayoutEffect(() => {
     if (!symbolJump || symbolJump.file !== file || suspended || editingComment || !symbolJump.current()) return;
+    if (symbolJump.rememberLine && (!currentRead() || symbolJump.line > complete)) return;
     const row = sourceRow(root.current, symbolJump.line);
     if (!row) return;
     if (symbolJump.clearSelection) {
-      // Only a confirmed definition move consumes the lookup selection.
-      // Never leave Add to chat armed on the previous symbol.
+      // A confirmed definition or line jump retires the old selection.
+      // Never leave Add to chat armed on the previous location.
       if (root.current && selectedSourceRange(root.current)) document.getSelection()?.removeAllRanges();
       setSelection(null);
+    }
+    // Replace any linked range with a single passive line. A symbol
+    // lookup must not revive the previous reference on a later tab visit.
+    if (tabReference) {
+      setReturned(undefined);
+      if (symbolJump.rememberLine) tabReference.remember(symbolJump.line);
+      else tabReference.forget();
     }
     setFromOutline(true);
     setRequestedLine(symbolJump.line);
@@ -1233,6 +1251,7 @@ export function FileSource({
       )}
       <div className="file-viewer-code-wrap">
         <div ref={root} className={wrapLines ? 'file-viewer-code is-wrapped' : 'file-viewer-code'}
+          data-source-cursor={selection?.focus ?? (find && activeHit) ?? linked?.line ?? cursor}
           data-gutter-window={windowGutter || undefined}
           role="region" aria-label={'Contents of ' + file.path} aria-description={reference}
           data-source-column={column}

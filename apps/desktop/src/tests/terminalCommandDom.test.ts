@@ -18,14 +18,14 @@ vi.mock('../components/TerminalPanel', async () => {
   return {
     TerminalPanel({
       newTabRef, onConnected, open, newTabShortcut, onOpenFile, onOpenWebLink, inputRef,
-      projectChanging, workspacePath, projectVisit,
+      projectChanging, workspacePath, projectVisit, retainProjects,
     }: TerminalPanelProps) {
       react.useLayoutEffect(() => { openFile = onOpenFile; return () => { openFile = undefined; }; }, [onOpenFile]);
       react.useImperativeHandle(newTabRef, () => warm);
       react.useLayoutEffect(() => { onConnected?.(); }, [onConnected]);
       return react.createElement('div', {
         className: 'terminal-panel', hidden: !open, inert: projectChanging, 'data-workspace': workspacePath,
-        'data-visit': projectVisit,
+        'data-visit': projectVisit, 'data-retained': retainProjects,
         'data-actions': newTabRef || inputRef || onOpenFile || onOpenWebLink ? 'enabled' : 'none',
       }, newTabShortcut);
     },
@@ -91,6 +91,7 @@ it('uses cold open once, creates from a warm panel and skips repeats, IME and Al
   await key(composer());
   await vi.waitFor(() => expect(panel()).not.toBeNull());
   expect(panel()?.textContent).toBe('Ctrl+Alt+T');
+  expect(panel()?.dataset.retained).toBe('true');
   expect(warm).not.toHaveBeenCalled();
   await key(panel()!);
   await key(panel()!, { repeat: true });
@@ -100,6 +101,7 @@ it('uses cold open once, creates from a warm panel and skips repeats, IME and Al
   await key(composer());
   expect(panel()?.hidden).toBe(false);
   expect(warm.mock.calls).toEqual([[project], [project]]);
+  expect(panel()?.dataset.retained).toBe('true');
   expect(composer().value).toBe('unsent note');
 });
 it('honors a custom shortcut and opens another terminal from the command palette', async () => {
@@ -135,6 +137,7 @@ it('requires a fresh terminal command after switching projects with the panel op
   await key(composer());
   expect(panel()?.hidden).toBe(false);
   expect(warm.mock.calls).toEqual([[other]]);
+  expect(panel()?.dataset.retained).toBe('true');
 });
 
 const source = {

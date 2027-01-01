@@ -3882,6 +3882,7 @@ fn build_provider(
             )
             .with_timeouts(preferences.timeouts)
             .with_provider_id(&provider.id)
+            .with_pdf_preflight()
             .with_thinking_titles(preferences.anthropic_thinking_titles)
             .with_thinking_updates(preferences.anthropic_thinking_updates),
         ),
@@ -3896,6 +3897,7 @@ fn build_provider(
             )
             .with_timeouts(preferences.timeouts)
             .with_provider_id(&provider.id)
+            .with_pdf_preflight()
             .with_concise_responses(preferences.openai_concise_responses)
             .with_model_aliases(&provider.model_aliases)
             .with_cache_workspace(workspace_root),

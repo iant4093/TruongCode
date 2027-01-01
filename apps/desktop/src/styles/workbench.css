@@ -15204,6 +15204,7 @@ html:is([data-text-rendering='legibility'], [data-text-rendering='precision'])
 }
 
 .workspace-access-dialog {
+  width: min(440px, calc(100% - 32px));
   max-height: calc(100% - 32px);
   overflow-y: auto;
   line-height: 1.45;
@@ -15280,7 +15281,8 @@ html[data-zoom] #root > .palette-backdrop > .palette-panel,
 html[data-zoom] #root > div:not(.app-window-frame, [hidden], [inert], [aria-hidden="true"]) > .palette-backdrop > .message-nav,
 html[data-zoom] #root > .model-picker-backdrop > .model-picker-panel,
 html[data-zoom] #root > .modal-backdrop > :is(.rename-dialog, .delete-dialog[aria-labelledby="delete-session-title"],
-    .side-question, .move-session-dialog, .fork-review, .workspace-dialog, .secret-prompt-dialog) {
+    .side-question, .goal-dialog, .move-session-dialog, .fork-review, .workspace-dialog, .secret-prompt-dialog,
+    .workspace-stats, .context-usage-dialog, .diagnostics-dialog, .workspace-access-dialog) {
   zoom: var(--ui-zoom, 1);
 }
 
@@ -18370,6 +18372,7 @@ html[data-resolved-scheme='light'] .file-viewer-layer {
 }
 
 .file-wrap-toggle[aria-pressed='true'],
+.source-line-toggle[aria-expanded='true'],
 .reader-width[aria-pressed='true'],
 .file-find-toggle[aria-expanded='true'] {
   background: var(--surface-input);
@@ -22774,9 +22777,10 @@ html[data-resolved-scheme='light'] .mcp-import-check {
 }
 
 .terminal-search-status {
-  flex: 0 1 auto;
+  /* Keep the trailing + visible for capped results as the active hit changes. */
+  flex: 0 0 96px;
   min-width: 0;
-  max-width: 148px;
+  text-align: right;
   overflow: hidden;
   padding: 0 3px;
   color: #9a9a9a;
@@ -22860,7 +22864,7 @@ html[data-resolved-scheme='light'] .mcp-import-check {
   color: #ededed;
 }
 
-@container term-panes (width < 390px) {
+@container term-panes (width < 420px) {
   .terminal-search {
     height: auto;
     flex-wrap: wrap;
@@ -22868,13 +22872,10 @@ html[data-resolved-scheme='light'] .mcp-import-check {
   }
 
   .terminal-search-input {
-    flex-basis: calc(100% - 104px);
+    /* Share the first row with the icon and the full result count. */
+    flex-basis: calc(100% - 120px);
     min-width: 50px;
-  }
-
-  .terminal-search-status {
-    flex: 0 0 80px;
-    text-align: right;
+    height: 24px;
   }
 
   .terminal-search-toggles {
@@ -38708,6 +38709,13 @@ body > .chat-window-close {
 }
 
 .side-question .side-answer { margin-top: 10px; }
+.side-question .aside-request {
+  display: block;
+  margin-top: 6px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
 .side-question .side-answer .button {
   border-color: var(--border-subtle);
   min-height: 24px;

@@ -10,6 +10,7 @@ pub mod anthropic;
 mod context_window;
 mod fast;
 pub mod openai_compat;
+mod pdf;
 mod response_error;
 mod stream_limits;
 mod timeout;
