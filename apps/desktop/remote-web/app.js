@@ -94,6 +94,23 @@
 
   var homePane = $('homePane');
 
+  var questionBtn = $('questionBtn');
+  var questionOverlay = $('questionOverlay');
+  var questionSheet = questionOverlay.querySelector('.question-sheet');
+  var questionBody = $('questionBody');
+  var questionFields = $('questionFields');
+  var questionCloseBtn = $('questionCloseBtn');
+  var questionSubmit = $('questionSubmit');
+  var questionSkip = $('questionSkip');
+  var questionConfirm = $('questionConfirm');
+  var questionSkipConfirm = $('questionSkipConfirm');
+  var questionBack = $('questionBack');
+  var questionError = $('questionError');
+
+  var questionReview = null;
+  var questionPress = null;
+  var questionAwaitingRefresh = false;
+
   var permissionOverlay = $('permissionOverlay');
   var permissionDialog = permissionOverlay.querySelector('.permission-dialog');
   var permissionTitle = $('permissionTitle');
@@ -162,11 +179,12 @@
     homePromptSelection: null,
     sending: null,
     sendPress: null,
-    openDetails: {},
     pinnedToBottom: true,
     scrollAdjusting: false,
+    jumpFrom: null,
     scrollAdjustTimer: null,
     transcriptSig: null,
+    transcriptViewport: null,
     navSig: null,
     homeSig: null,
     homePressEpoch: 0,
@@ -984,6 +1002,79 @@
     };
   }
 
+  // Match the host's ordinary-question contract. In particular, reject
+  // extra fields (including MCP forms) instead of rendering a partial form.
+  function hasOnlyFields(value, keys) {
+    return !!value && typeof value === 'object' && !Array.isArray(value) &&
+      Object.keys(value).every(function (key) { return keys.indexOf(key) !== -1; });
+  }
+
+  function questionText(value, limit, multiline) {
+    if (typeof value !== 'string' || !value || value.length > 2 * limit ||
+        value.trim() !== value || Array.from(value).length > limit) return false;
+    return (multiline || !/[\t\n]/.test(value)) && validQuestionControls(value);
+  }
+
+  function validQuestionControls(value) {
+    // Keep ZWNJ and ZWJ for Persian, Indic and joined emoji.
+    return !/[\x00-\x08\x0b-\x1f\x7f-\x9f\xad\u034f\u061c\u180e\u200b\u200e\u200f\u2028-\u202e\u2060-\u206f\ud800-\udfff\ufeff\ufff9-\ufffb\u{e0001}\u{e0020}-\u{e007f}]/u.test(value);
+  }
+
+  function ordinaryQuestion(prompt) {
+    if (!hasOnlyFields(prompt, ['question', 'header', 'options', 'multiple', 'custom']) ||
+        !questionText(prompt.question, 500, true) ||
+        (prompt.header !== undefined && !questionText(prompt.header, 30)) ||
+        (prompt.multiple !== undefined && typeof prompt.multiple !== 'boolean') ||
+        (prompt.custom !== undefined && typeof prompt.custom !== 'boolean') ||
+        !Array.isArray(prompt.options) || prompt.options.length > 8 ||
+        (!prompt.options.length && prompt.custom === false)) return false;
+    var labels = [];
+    return prompt.options.every(function (choice) {
+      if (!hasOnlyFields(choice, ['label', 'description']) || !questionText(choice.label, 80) ||
+          labels.indexOf(choice.label) !== -1 ||
+          (choice.description !== undefined && !questionText(choice.description, 200))) return false;
+      labels.push(choice.label);
+      return true;
+    });
+  }
+
+  function visibleQuestion(raw, snap) {
+    var request = raw && raw.pendingQuestion;
+    if (!request || !Array.isArray(raw.pendingPermissions) || raw.pendingPermissions.length ||
+        !hasOnlyFields(request, ['id', 'session_id', 'created_at', 'questions'])) return null;
+    var source = raw.snapshot;
+    var target = actionTarget(snap);
+    var uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+    var active = reviewField(source, 'runningSessionIds', 'running_session_ids');
+    var session = source.session;
+    if (!target || source.busy !== true || !session || typeof session.id !== 'string' ||
+        !uuid.test(session.id) || session.id !== request.session_id ||
+        typeof request.id !== 'string' || !uuid.test(request.id) ||
+        !Number.isSafeInteger(request.created_at) || request.created_at <= 0 ||
+        !Number.isSafeInteger(snap.pickerCreatedAt) || snap.pickerCreatedAt <= 0 ||
+        reviewField(session, 'createdAt', 'created_at') !== snap.pickerCreatedAt ||
+        reviewField(session, 'parentId', 'parent_id') !== null || session.mode !== source.mode ||
+        ['build', 'plan', 'explore'].indexOf(source.mode) === -1 ||
+        typeof source.agent !== 'string' || !source.agent.trim() ||
+        reviewField(source, 'workspacePath', 'workspace_path') !== target.chat.workspace ||
+        reviewField(source, 'modelId', 'model_id') !== target.chat.model ||
+        !uuid.test(target.turn) || reviewField(source, 'activeTurnId', 'active_turn_id') !== target.turn ||
+        reviewField(source, 'runningSessionId', 'running_session_id') !== session.id ||
+        !Array.isArray(active) || active.indexOf(session.id) === -1 ||
+        !Array.isArray(request.questions) || !request.questions.length || request.questions.length > 8 ||
+        !request.questions.every(ordinaryQuestion)) return null;
+    // Preserve selection and draft controls across harmless metadata polls.
+    return {
+      target: target,
+      request: request,
+      owner: JSON.stringify([target, snap.pickerCreatedAt, request.id, request.created_at,
+        request.questions.map(function (prompt) {
+          return [prompt.header, prompt.question, !!prompt.multiple, prompt.custom !== false,
+            prompt.options.map(function (option) { return [option.label, option.description]; })];
+        })]),
+    };
+  }
+
   function buildState(raw) {
     var snapRaw = raw && raw.snapshot && typeof raw.snapshot === 'object' ? raw.snapshot : {};
     var homeRaw = raw && raw.home && typeof raw.home === 'object' ? raw.home : {};
@@ -1012,6 +1103,7 @@
     var rawEffort = pickField(snapRaw, 'reasoningEffort', 'reasoning_effort');
     snapshot.reasoningEffort = rawEffort == null ? null : String(rawEffort);
     snapshot.modelFallback = modelFallback(snapRaw, snapshot);
+    snapshot.transcriptOwner = transcriptOwner(snapRaw, snapshot);
     var home = Object.assign({}, homeRaw);
     home.workspacePath = str(pickField(homeRaw, 'workspacePath', 'workspace_path'), snapshot.workspacePath);
     home.projects = Array.isArray(homeRaw.projects) ? homeRaw.projects.filter(function (p) {
@@ -1023,7 +1115,7 @@
     var pending = Array.isArray(raw && raw.pendingPermissions) ? raw.pendingPermissions.filter(function (p) {
       return p && typeof p === 'object' && p.id != null;
     }) : [];
-    return { snapshot: snapshot, home: home, pendingPermissions: pending };
+    return { snapshot: snapshot, home: home, pendingPermissions: pending, question: visibleQuestion(raw, snapshot) };
   }
 
   /* ============================================================== state views */
@@ -1093,8 +1185,8 @@
     return effortLabel(current);
   }
 
-  function messagesForActive() {
-    var snap = snapshot();
+  function messagesForActive(snap) {
+    snap = snap || snapshot();
     if (!snap) return [];
     var list = Array.isArray(snap.messages) ? snap.messages : [];
     var sid = snap.session && snap.session.id != null ? String(snap.session.id) : '';
@@ -1797,7 +1889,6 @@
   function buildToolRow(detailKey, call, result, busy) {
     var details = el('details', 'tool-row');
     details.setAttribute('data-key', detailKey);
-    if (state.openDetails[detailKey]) details.open = true;
     var name = str(call && call.name) || str(result && result.name) || 'tool';
     var args = call ? call.args : undefined;
     var summary = el('summary');
@@ -1856,10 +1947,6 @@
       detail.appendChild(el('p', 'tool-empty', 'No result was recorded for this call.'));
     }
     details.appendChild(detail);
-    details.addEventListener('toggle', function () {
-      if (details.open) state.openDetails[detailKey] = true;
-      else delete state.openDetails[detailKey];
-    });
     return details;
   }
 
@@ -1908,7 +1995,6 @@
     if (!text.trim()) return null;
     var details = el('details', 'reasoning');
     details.setAttribute('data-key', key);
-    if (state.openDetails[key]) details.open = true;
     var summary = el('summary');
     summary.appendChild(icon('sparkles', 'reason-icon'));
     summary.appendChild(el('span', '', 'Reasoning'));
@@ -1919,10 +2005,6 @@
     var body = el('div', 'reasoning-body md');
     body.appendChild(renderMarkdown(text));
     details.appendChild(body);
-    details.addEventListener('toggle', function () {
-      if (details.open) state.openDetails[key] = true;
-      else delete state.openDetails[key];
-    });
     return details;
   }
 
@@ -1930,7 +2012,6 @@
     var summaryText = str(pick(part, 'summary', 'text'));
     var details = el('details', 'compaction');
     details.setAttribute('data-key', key);
-    if (state.openDetails[key]) details.open = true;
     var summary = el('summary');
     summary.appendChild(icon('layers'));
     summary.appendChild(el('span', '', 'Context compacted'));
@@ -1940,10 +2021,6 @@
     if (summaryText.trim()) body.appendChild(renderMarkdown(summaryText));
     else body.appendChild(el('p', '', 'Earlier context was compacted into a summary.'));
     details.appendChild(body);
-    details.addEventListener('toggle', function () {
-      if (details.open) state.openDetails[key] = true;
-      else delete state.openDetails[key];
-    });
     return details;
   }
 
@@ -2040,7 +2117,7 @@
     return row;
   }
 
-  function buildUserMessage(msg, msgKey) {
+  function buildUserMessage(msg) {
     var parts = partsOf(msg);
     var bubble = el('div', 'user-bubble');
     var md = el('div', 'md');
@@ -2059,7 +2136,6 @@
     bubble.appendChild(md);
     var article = el('article', 'msg msg-user');
     article.setAttribute('aria-label', 'You');
-    article.setAttribute('data-msg-key', msgKey);
     article.appendChild(bubble);
     return article;
   }
@@ -2132,7 +2208,6 @@
     if (!body.childNodes.length) return null;
     var article = el('article', 'msg msg-assistant');
     article.setAttribute('aria-label', 'TruongCode');
-    article.setAttribute('data-msg-key', msgKey);
     article.appendChild(body);
     return article;
   }
@@ -2188,22 +2263,103 @@
     return article;
   }
 
+  function finishTranscriptScroll() {
+    window.clearTimeout(state.scrollAdjustTimer);
+    state.scrollAdjusting = false;
+    state.jumpFrom = null;
+    evaluateScrollPosition();
+  }
+
+  function interruptTranscriptJump() {
+    if (state.jumpFrom === null) return;
+    // Stop a pending native smooth scroll at the reader's current position.
+    transcriptScroll.scrollTop = transcriptScroll.scrollTop;
+    finishTranscriptScroll();
+  }
+
+  function visibleTranscriptRow(nodes, top) {
+    var height = transcriptScroll.clientHeight;
+    if (!height) return null;
+    // Both offsets and scrollTop use layout pixels, including at zoom.
+    // Only nodes retained by the current render can anchor that render.
+    // The live list is already in layout order. Avoid scanning the whole
+    // conversation on each scroll event, especially near the bottom.
+    var first = 0;
+    if (nodes === transcriptEl.children) {
+      var end = nodes.length;
+      while (first < end) {
+        var mid = Math.floor((first + end) / 2);
+        var node = nodes[mid];
+        if (node.offsetParent !== transcriptScroll) break;
+        if (node.offsetTop + node.offsetHeight <= top) first = mid + 1;
+        else end = mid;
+      }
+    }
+    for (var i = first; i < nodes.length; i++) {
+      var row = nodes[i];
+      if (row.tagName !== 'ARTICLE' || row.parentNode !== transcriptEl ||
+          row.offsetParent !== transcriptScroll) continue;
+      var start = row.offsetTop;
+      if (start < top + height && start + row.offsetHeight > top) {
+        return { row: row, offset: start - top };
+      }
+    }
+    return null;
+  }
+
+  function viewportOwner() {
+    var snap = snapshot();
+    return state.authenticated && state.view === 'session' && !document.hidden &&
+      !pendingPermissions().length && snap ? snap.transcriptOwner : null;
+  }
+
+  // A resize callback runs after line wrapping has changed. Remember only
+  // the live article and its offset while this conversation is displayed.
+  function rememberTranscriptViewport() {
+    var owner = viewportOwner();
+    state.transcriptViewport = owner && transcriptScroll.clientHeight ? {
+      owner: owner,
+      width: transcriptScroll.clientWidth,
+      height: transcriptScroll.clientHeight,
+      anchor: state.pinnedToBottom ? null : visibleTranscriptRow(transcriptEl.children, transcriptScroll.scrollTop),
+    } : null;
+  }
+
+  function resizeTranscript() {
+    var saved = state.transcriptViewport;
+    if (!saved || saved.owner !== viewportOwner()) {
+      state.transcriptViewport = null;
+      return false;
+    }
+    if (!transcriptScroll.clientHeight || (saved.width === transcriptScroll.clientWidth &&
+        saved.height === transcriptScroll.clientHeight)) return false;
+    if (state.pinnedToBottom) {
+      scrollToBottom(false);
+    } else if (saved.anchor) {
+      var row = saved.anchor.row;
+      if (row.parentNode === transcriptEl && row.offsetParent === transcriptScroll) {
+        // The same paragraph may have become shorter after a rotation.
+        var offset = Math.max(saved.anchor.offset, Math.min(0, 20 - row.offsetHeight));
+        transcriptScroll.scrollTop = row.offsetTop - offset;
+      }
+    }
+    evaluateScrollPosition();
+    return true;
+  }
+
   function scrollToBottom(smooth) {
     if (state.view !== 'session') return;
     state.scrollAdjusting = true;
+    state.jumpFrom = smooth ? transcriptScroll.scrollTop : null;
     try {
       transcriptScroll.scrollTo({ top: transcriptScroll.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
     } catch (_) {
       transcriptScroll.scrollTop = transcriptScroll.scrollHeight;
     }
     window.clearTimeout(state.scrollAdjustTimer);
-    state.scrollAdjustTimer = window.setTimeout(
-      function () {
-        state.scrollAdjusting = false;
-        evaluateScrollPosition();
-      },
-      smooth ? 420 : 70
-    );
+    // Long jumps can still be in motion when another poll lands. Wait
+    // for native completion, with a fallback for engines without scrollend.
+    state.scrollAdjustTimer = window.setTimeout(finishTranscriptScroll, smooth ? 2000 : 70);
   }
 
   function updateJumpButton() {
@@ -2224,6 +2380,7 @@
     } else if (!state.scrollAdjusting) {
       state.pinnedToBottom = false;
     }
+    rememberTranscriptViewport();
     updateJumpButton();
   }
 
@@ -2247,7 +2404,149 @@
     }
   }
 
-  function renderTranscript() {
+  // The paired action target can change during a single chat. Disclosure
+  // instead follows the original workspace, chat generation and message.
+  function transcriptOwner(raw, snap) {
+    var session = raw.session;
+    if (!session || !snap.workspacePath || !snap.session || typeof session.id !== 'string' || !session.id ||
+        reviewField(raw, 'workspacePath', 'workspace_path') !== snap.workspacePath ||
+        reviewField(session, 'parentId', 'parent_id') !== snap.session.parentId ||
+        !Number.isSafeInteger(snap.pickerCreatedAt) || snap.pickerCreatedAt <= 0 ||
+        reviewField(session, 'createdAt', 'created_at') !== snap.pickerCreatedAt ||
+        ((session.workspacePath !== undefined || session.workspace_path !== undefined) &&
+         reviewField(session, 'workspacePath', 'workspace_path') !== snap.workspacePath)) return null;
+    return JSON.stringify([snap.workspacePath, session.id, snap.session.parentId, snap.pickerCreatedAt]);
+  }
+
+  function transcriptIndex(messages, sessionId) {
+    var rows = new Map();
+    var results = new Map();
+    messages.forEach(function (msg) {
+      if (!msg || typeof msg !== 'object') return;
+      var key = 'm' + msg.id;
+      var created = reviewField(msg, 'createdAt', 'created_at');
+      var parts = partsOf(msg);
+      var trusted = typeof msg.id === 'string' && msg.id && msg.id[0] !== '#' && !rows.has(key) &&
+        ['user', 'assistant', 'tool', 'system'].indexOf(msg.role) !== -1 &&
+        reviewField(msg, 'sessionId', 'session_id') === sessionId &&
+        Number.isSafeInteger(created) && created > 0 && Array.isArray(msg.parts) && parts.length === msg.parts.length;
+      rows.set(key, trusted ? { created: created, role: msg.role, parts: parts } : null);
+      parts.forEach(function (part, index) {
+        if (partType(part) !== 'tool_result') return;
+        var id = str(pick(part, 'call_id', 'callId'));
+        if (!id) return;
+        var match = id === reviewField(part, 'callId', 'call_id') && !results.has(id);
+        results.set(id, match ? { key: key, index: index, part: part } : null);
+      });
+    });
+    return { rows: rows, results: results };
+  }
+
+  // These indexes live only for this render. Never retain detached nodes
+  // or let their delayed toggle events change a newer disclosure.
+  function transcriptContinuity(previous, snap, messages) {
+    if (!previous || !snap || !snap.transcriptOwner || previous.snapshot.transcriptOwner !== snap.transcriptOwner ||
+        previous.pendingPermissions.length || pendingPermissions().length) return null;
+    var id = snap.session.id;
+    var before = transcriptIndex(messagesForActive(previous.snapshot), id);
+    var after = transcriptIndex(messages, id);
+    var rows = new Map();
+    before.rows.forEach(function (old, key) {
+      var next = after.rows.get(key);
+      if (old && next && old.created === next.created && old.role === next.role) {
+        rows.set(key, { old: old.parts, next: next.parts });
+      }
+    });
+    return { rows: rows, before: before.results, after: after.results, current: after.rows };
+  }
+
+  function sameToolDisclosure(part, continuity) {
+    var id = reviewField(part, 'callId', 'call_id');
+    if (typeof id !== 'string' || !id) return false;
+    var before = continuity.before.get(id);
+    var after = continuity.after.get(id);
+    if (before === null || after === null) return false;
+    // A waiting call can receive its first result. An existing result
+    // cannot silently become a different message or a different output.
+    if (!before) return !after || !!continuity.current.get(after.key);
+    return !!after && before.key === after.key && before.index === after.index &&
+      continuity.rows.has(before.key) && JSON.stringify(before.part) === JSON.stringify(after.part);
+  }
+
+  function liveDisclosures(continuity) {
+    var saved = new Map();
+    if (!continuity) return saved;
+    transcriptEl.querySelectorAll('details[data-key]').forEach(function (details) {
+      var focused = details.firstElementChild === document.activeElement;
+      if (!details.open && !focused) return;
+      var key = details.getAttribute('data-key');
+      var colon = key.lastIndexOf(':');
+      var row = continuity.rows.get(key.slice(0, colon));
+      if (!row) return;
+      var index = Number(key.slice(colon + 1));
+      var part = row.old[index];
+      if (!part || JSON.stringify(part) !== JSON.stringify(row.next[index])) return;
+      if (partType(part) === 'tool_call' && !sameToolDisclosure(part, continuity)) return;
+      saved.set(key, { open: details.open, focused: focused });
+    });
+    return saved;
+  }
+
+  function reusableTranscriptRows(continuity) {
+    var current = new Map();
+    if (!continuity) return current;
+    Array.from(transcriptEl.children).forEach(function (article) {
+      var key = article.getAttribute('data-msg-key');
+      var row = continuity.rows.get(key);
+      if (!row || JSON.stringify(row.old) !== JSON.stringify(row.next)) return;
+      var tools = false;
+      for (var i = 0; i < row.next.length; i++) {
+        var kind = partType(row.next[i]);
+        if (kind === 'tool_call' || kind === 'tool_result') {
+          if (!sameToolDisclosure(row.next[i], continuity)) return;
+          tools = true;
+        }
+      }
+      current.set(key, { article: article, tools: tools });
+    });
+    return current;
+  }
+
+  // The same call can gain a result from a later message, or its status
+  // can change when the turn finishes. Always re-evaluate consumption and
+  // compare tool groups before retaining their surrounding message.
+  function sameToolGroups(before, after) {
+    var old = before.querySelectorAll('.tool-group');
+    var next = after.querySelectorAll('.tool-group');
+    return old.length === next.length && Array.from(old).every(function (group, i) {
+      return group.isEqualNode(next[i]);
+    });
+  }
+
+  function showTranscriptRows(nodes) {
+    // Even moving a node into a temporary fragment drops native selection,
+    // focused Copy controls and nested scroll positions. Keep stable rows
+    // connected, then insert each new run before the next retained row.
+    var live = new Set(nodes);
+    Array.from(transcriptEl.children).forEach(function (node) {
+      if (!live.has(node)) node.remove();
+    });
+    var cursor = transcriptEl.firstElementChild;
+    var added = document.createDocumentFragment();
+    nodes.forEach(function (node) {
+      if (node.parentNode !== transcriptEl) {
+        added.appendChild(node);
+        return;
+      }
+      if (added.firstChild) transcriptEl.insertBefore(added, cursor);
+      if (cursor === node) cursor = cursor.nextElementSibling;
+      else transcriptEl.insertBefore(node, cursor);
+    });
+    if (added.firstChild) transcriptEl.appendChild(added);
+  }
+
+  function renderTranscript(previous) {
+    resizeTranscript();
     var snap = snapshot();
     var loading = !snap;
     var messages = messagesForActive();
@@ -2258,10 +2557,14 @@
     } else {
       try {
         sig = JSON.stringify([
-          state.draftKey,
-          busy,
+          state.draftKey, busy,
+          // Empty-state starters have their own held-press and ownership
+          // checks. Keep those controls mounted while their state updates.
+          messages.length ? [snap.transcriptOwner, snap.workspacePath, snap.pickerCreatedAt, snap.activeTurnId,
+            snap.session && [snap.session.id, snap.session.parentId], pendingPermissions().length > 0] : null,
           messages.map(function (m) {
-            return [m.id != null ? m.id : '', m.role || '', m.parts || []];
+            return m && [m.id, m.role, reviewField(m, 'sessionId', 'session_id'),
+              reviewField(m, 'createdAt', 'created_at'), m.parts];
           }),
         ]);
       } catch (_) {
@@ -2274,27 +2577,22 @@
     }
     var wasPinned = state.pinnedToBottom;
     var prevTop = transcriptScroll.scrollTop;
-    var focusKey = null;
-    var active = document.activeElement;
-    if (active && transcriptEl.contains(active)) {
-      var holder = active.closest ? active.closest('[data-key]') : null;
-      if (holder) focusKey = holder.getAttribute('data-key');
-    }
-    state.transcriptSig = sig;
-
-    var frag = document.createDocumentFragment();
+    var continuity = transcriptContinuity(previous, snap, messages);
+    var saved = liveDisclosures(continuity);
+    var current = reusableTranscriptRows(continuity);
+    var restored = null;
+    var nodes = [];
     if (loading) {
       var wait = el('div', 'transcript-loading');
       wait.appendChild(el('span', 'spinner'));
       wait.appendChild(el('span', '', 'Loading your session…'));
-      frag.appendChild(wait);
+      nodes.push(wait);
     } else if (!messages.length) {
       if (!busy) {
         var nav = deriveNavigation();
         var wsName = baseName(nav.workspacePath) || 'your workspace';
-        frag.appendChild(buildEmptyState(snap, wsName));
+        nodes.push(buildEmptyState(snap, wsName));
       }
-      if (busy) frag.appendChild(buildTypingRow());
     } else {
       var results = {};
       messages.forEach(function (msg) {
@@ -2309,33 +2607,48 @@
       messages.forEach(function (msg, msgIndex) {
         if (!msg || typeof msg !== 'object') return;
         var msgKey = 'm' + (msg.id != null ? String(msg.id) : '#' + msgIndex);
+        var prior = current.get(msgKey);
+        if (prior && !prior.tools) {
+          nodes.push(prior.article);
+          return;
+        }
         var role = str(msg.role, 'assistant').toLowerCase();
         var built = null;
-        if (role === 'user') built = buildUserMessage(msg, msgKey);
+        if (role === 'user') built = buildUserMessage(msg);
         else if (role === 'tool') built = buildToolMessage(msg, msgKey, results, consumed, busy);
         else if (role === 'system') built = buildSystemMessage(msg, msgKey);
         else built = buildAssistantMessage(msg, msgKey, results, consumed, busy);
-        if (built) frag.appendChild(built);
+        if (!built) return;
+        built.setAttribute('data-msg-key', msgKey);
+        built.querySelectorAll('details[data-key]').forEach(function (details) {
+          var disclosure = saved.get(details.getAttribute('data-key'));
+          if (!disclosure) return;
+          details.open = disclosure.open;
+          if (disclosure.focused) restored = details.firstElementChild;
+        });
+        nodes.push(prior && sameToolGroups(prior.article, built) ? prior.article : built);
       });
-      if (busy) frag.appendChild(buildTypingRow());
     }
-    transcriptEl.replaceChildren(frag);
+    if (busy) {
+      var typing = continuity && snap.activeTurnId && previous.snapshot.activeTurnId === snap.activeTurnId
+        ? transcriptEl.querySelector('.typing-row') : null;
+      nodes.push(typing || buildTypingRow());
+    }
+    var anchor = !wasPinned && continuity && state.view === 'session' && !document.hidden
+      ? visibleTranscriptRow(nodes, prevTop) : null;
+    state.transcriptViewport = null;
+    showTranscriptRows(nodes);
+    state.transcriptSig = sig;
 
     if (state.view === 'session') {
       if (wasPinned) {
         scrollToBottom(false);
       } else {
-        transcriptScroll.scrollTop = prevTop;
+        transcriptScroll.scrollTop = anchor ? anchor.row.offsetTop - anchor.offset : prevTop;
       }
     }
-    if (focusKey) {
-      var restored = transcriptEl.querySelector('[data-key="' + (window.CSS && CSS.escape ? CSS.escape(focusKey) : focusKey.replace(/"/g, '\\"')) + '"] > summary');
-      if (restored) {
-        try {
-          restored.focus({ preventScroll: true });
-        } catch (_) {}
-      }
-    }
+    if (restored && restored.isConnected && !overlayContainer()) restored.focus({ preventScroll: true });
+    rememberTranscriptViewport();
     updateJumpButton();
   }
 
@@ -2445,10 +2758,11 @@
     else if (state.authenticated && state.connection === 'offline') statusMsg = 'Offline';
     else if (state.authenticated && state.connection === 'reconnecting') statusMsg = 'Reconnecting…';
     else if (state.authenticated && state.connection === 'connecting') statusMsg = 'Connecting…';
-    composerWorking.hidden = !statusMsg;
+    syncQuestion();
+    composerWorking.hidden = !statusMsg || !questionBtn.hidden;
     composerWorkingText.textContent = statusMsg;
     composerHint.hidden = !(live && !busy && !sending && state.actionInFlight === null);
-    composerForm.setAttribute('aria-busy', busy || sending ? 'true' : 'false');
+    composerForm.setAttribute('aria-busy', (busy && questionBtn.hidden) || sending ? 'true' : 'false');
     updateJumpButton();
   }
 
@@ -2769,9 +3083,13 @@
     opts = opts || {};
     var next = view === 'home' ? 'home' : 'session';
     var previous = state.view;
-    if (next === 'home' && previous === 'session') state.homePromptSelection = promptSelection();
+    if (next === 'home' && previous === 'session') {
+      interruptTranscriptJump();
+      state.homePromptSelection = promptSelection();
+    }
     state.view = next;
     updateHeader();
+    if (previous !== next) rememberTranscriptViewport();
     renderNavigation();
     renderHome();
     updateComposer();
@@ -2816,7 +3134,8 @@
   }
 
   function overlayIsOpen() {
-    return !permissionOverlay.hidden || !modelOverlay.hidden || !variantOverlay.hidden || !renameOverlay.hidden;
+    return !permissionOverlay.hidden || !questionOverlay.hidden || !modelOverlay.hidden ||
+      !variantOverlay.hidden || !renameOverlay.hidden;
   }
 
   function syncInert() {
@@ -3593,6 +3912,296 @@
     }
   }
 
+  /* ====================================================== agent questions */
+
+  // Keep the actual fields while this exact request is open, even during
+  // polls. Detach them on dismissal and discard every copy on owner loss.
+  function questionRow(prompt, index, saved) {
+    var field = el('fieldset');
+    var legend = el('legend');
+    var number = 'Question ' + (index + 1);
+    if (prompt.header) number += ' · ' + prompt.header;
+    legend.appendChild(el('span', 'question-note', number));
+    var body = el('span', '', prompt.question);
+    body.dir = 'auto';
+    legend.appendChild(body);
+    field.appendChild(legend);
+    if (prompt.multiple && prompt.options.length) {
+      field.appendChild(el('span', 'question-note', 'Choose all that apply.'));
+    }
+    function choice(label, description, checked) {
+      var wrapper = el('label', 'question-option');
+      var input = el('input');
+      input.type = prompt.multiple ? 'checkbox' : 'radio';
+      input.name = 'question-option-' + index;
+      input.checked = checked;
+      var text = el('span', '', label);
+      text.dir = 'auto';
+      if (description) text.appendChild(el('span', 'question-note', description)).dir = 'auto';
+      wrapper.append(input, text);
+      field.appendChild(wrapper);
+      return input;
+    }
+    var options = prompt.options.map(function (option, i) {
+      return choice(option.label, option.description, saved.selected.indexOf(i) !== -1);
+    });
+    var other = null;
+    var custom = null;
+    if (prompt.custom !== false) {
+      if (options.length) other = choice('Write an answer', '', saved.other);
+      custom = el('textarea', 'question-text');
+      custom.dir = 'auto';
+      custom.rows = 3;
+      custom.spellcheck = false;
+      custom.autocomplete = 'off';
+      custom.setAttribute('aria-label', 'Your answer to question ' + (index + 1));
+      custom.placeholder = 'Your answer (up to 500 characters)';
+      custom.hidden = !!other && !other.checked;
+      custom.value = saved.custom;
+      field.appendChild(custom);
+      field.addEventListener('change', function () {
+        if (other) custom.hidden = !other.checked;
+      });
+    }
+    questionFields.appendChild(field);
+    return { options: options, other: other, custom: custom };
+  }
+
+  function readQuestionRow(row) {
+    var selected = [];
+    row.options.forEach(function (input, i) { if (input.checked) selected.push(i); });
+    return {
+      selected: selected,
+      other: !!row.custom && (!row.other || row.other.checked),
+      custom: row.custom ? row.custom.value : '',
+    };
+  }
+
+  function clearInvalidAnswer() {
+    var field = questionFields.querySelector('[aria-invalid]');
+    if (!field) return;
+    field.removeAttribute('aria-invalid');
+    field.removeAttribute('aria-describedby');
+    questionConfirm.after(questionError);
+  }
+
+  function questionAnswers(review) {
+    clearInvalidAnswer();
+    var answers = [];
+    for (var i = 0; i < review.rows.length; i++) {
+      var row = review.rows[i];
+      var draft = readQuestionRow(row);
+      var answer = { selected: draft.selected };
+      if (draft.other && draft.custom.trim()) answer.custom = draft.custom.trim();
+      var invalid = draft.other && (!validQuestionControls(draft.custom) ||
+        (answer.custom && !questionText(answer.custom, 500, true)));
+      if (invalid || (!draft.selected.length && !answer.custom)) {
+        var field = draft.other ? row.custom : row.options[0];
+        field.setAttribute('aria-invalid', 'true');
+        field.setAttribute('aria-describedby', questionError.id);
+        (field.closest('label') || field).after(questionError);
+        review.error = 'Question ' + (i + 1) + (invalid
+          ? ' accepts up to 500 characters without hidden formatting.'
+          : ' needs an answer.');
+        syncQuestionControls();
+        field.focus();
+        return null;
+      }
+      answers.push(answer);
+    }
+    return answers;
+  }
+
+  function syncQuestionControls() {
+    var review = questionReview;
+    if (!review || questionOverlay.hidden) return;
+    var skipping = review.skipping;
+    var submitting = state.actionInFlight === 'question';
+    var waiting = connectionIssueMessage() || (questionAwaitingRefresh && !submitting ? 'Checking this question…' : '');
+    var message = waiting || review.error || '';
+    if (questionError.textContent !== message) questionError.textContent = message;
+    questionError.hidden = !message;
+    questionFields.hidden = questionSubmit.hidden = questionSkip.hidden = skipping;
+    questionConfirm.hidden = questionBack.hidden = questionSkipConfirm.hidden = !skipping;
+    questionFields.inert = submitting;
+    questionCloseBtn.disabled = questionSkip.disabled = questionBack.disabled = submitting;
+    questionSubmit.disabled = questionSkipConfirm.disabled = !!waiting || !canMutate() || review.composing;
+    questionSheet.setAttribute('aria-busy', submitting ? 'true' : 'false');
+    var title = skipping
+      ? (review.ticket.request.questions.length === 1 ? 'Skip this question?' : 'Skip all questions?')
+      : questionBtn.textContent;
+    if ($('questionTitle').textContent !== title) $('questionTitle').textContent = title;
+  }
+
+  function closeQuestion(restoreFocus, deliberate) {
+    if (questionOverlay.hidden) return;
+    questionOverlay.hidden = true;
+    questionBtn.setAttribute('aria-expanded', 'false');
+    clearInvalidAnswer();
+    questionFields.replaceChildren();
+    questionError.textContent = '';
+    if (questionReview) {
+      questionReview.saved = questionReview.rows.map(readQuestionRow);
+      questionReview.rows = null;
+      questionReview.composing = false;
+      questionReview.skipping = false;
+    }
+    syncInert();
+    if (deliberate !== undefined) finishDismissal('question', deliberate);
+    if (restoreFocus && !overlayContainer()) {
+      if (!questionBtn.hidden && !questionBtn.disabled) questionBtn.focus({ preventScroll: true });
+      else focusTranscript();
+    }
+  }
+
+  function syncQuestion() {
+    var ticket = state.authenticated && state.data && state.data.question;
+    if (questionReview && (!ticket || ticket.owner !== questionReview.ticket.owner)) {
+      var focused = !questionOverlay.hidden || questionBtn === document.activeElement;
+      cancelQuestionPress();
+      questionReview = null;
+      closeQuestion(false, false);
+      if (focused && !overlayContainer() && state.view === 'session') focusTranscript();
+    }
+    if (ticket && !questionReview) {
+      questionReview = { ticket: ticket, saved: [], skipping: false, composing: false };
+      var multiple = ticket.request.questions.length > 1;
+      questionBtn.textContent = multiple ? 'Answer questions' : 'Answer question';
+      questionSubmit.textContent = multiple ? 'Send answers' : 'Send answer';
+      questionSkipConfirm.textContent = multiple ? 'Skip questions' : 'Skip question';
+    }
+    questionBtn.hidden = !ticket || state.view !== 'session';
+    questionBtn.disabled = !canMutate() || questionAwaitingRefresh;
+    syncQuestionControls();
+  }
+
+  function openQuestion(review) {
+    if (overlayContainer() || !canMutate() || questionAwaitingRefresh) return;
+    review.rows = review.ticket.request.questions.map(function (prompt, i) {
+      return questionRow(prompt, i, review.saved[i] || { selected: [], other: false, custom: '' });
+    });
+    review.saved = [];
+    questionOverlay.hidden = false;
+    questionBtn.setAttribute('aria-expanded', 'true');
+    syncQuestionControls();
+    syncInert();
+    questionBody.scrollTop = 0;
+    questionSheet.focus({ preventScroll: true });
+  }
+
+  async function sendQuestion(review) {
+    if (!canMutate() || questionAwaitingRefresh || !state.data.question ||
+        review.ticket.owner !== state.data.question.owner || pendingPermissions().length) return;
+    var ticket = review.ticket;
+    var skipping = review.skipping;
+    var body = {
+      target: ticket.target, questionId: ticket.request.id, createdAt: ticket.request.created_at,
+      action: skipping ? 'skip' : 'answer',
+    };
+    if (!skipping) {
+      body.answers = questionAnswers(review);
+      if (!body.answers) return;
+    }
+    // On a missing receipt, wait for a fresh poll to confirm the same
+    // request before enabling retry. Never replay a reply automatically.
+    questionAwaitingRefresh = true;
+    review.error = '';
+    var completed = false;
+    await performAction('question', '/api/question', body, {
+      silent: true,
+      onState: function (data) {
+        var receipt = data.questionResult;
+        if (review !== questionReview || !hasOnlyFields(receipt, ['id', 'status']) ||
+            receipt.id !== ticket.request.id || receipt.status !== (skipping ? 'skipped' : 'answered') ||
+            (data.pendingQuestion && data.pendingQuestion.id === ticket.request.id)) return;
+        completed = true;
+        questionReview = null;
+        closeQuestion(false);
+        applyState(data);
+        finishDismissal('question', true);
+      },
+    });
+    if (completed) {
+      if (!overlayContainer() && state.view === 'session') focusTranscript();
+      announce(skipping ? 'Questions skipped.' : 'Answers sent.');
+    } else if (review === questionReview) {
+      // The transport or host error may contain submitted text.
+      review.error = 'Couldn’t confirm your reply. Check the question and try again.';
+      syncQuestionControls();
+      questionError.focus();
+    }
+  }
+
+  function cancelQuestionPress() {
+    if (questionPress) questionPress = { cancelled: true };
+  }
+
+  function bindQuestionUi() {
+    function bind(button, activate) {
+      function remember() {
+        questionPress = { button: button, review: questionReview };
+      }
+      button.addEventListener('pointerdown', remember);
+      button.addEventListener('pointercancel', cancelQuestionPress);
+      button.addEventListener('keydown', function (event) {
+        if (event.key !== 'Enter' && event.key !== ' ') return;
+        if (event.repeat || event.isComposing || event.keyCode === 229) event.preventDefault();
+        else remember();
+      });
+      button.addEventListener('click', function (event) {
+        var press = questionPress;
+        questionPress = null;
+        var review = questionReview;
+        if (!review || review.composing || document.hidden || state.view !== 'session' ||
+            button.disabled || button.closest('[hidden]') ||
+            (event.detail > 1 && (button === questionSubmit || button === questionSkipConfirm)) ||
+            (press && (press.cancelled || press.button !== button || press.review !== review))) return;
+        if (button !== questionBtn && overlayContainer().root !== questionSheet) return;
+        activate(review);
+        if (plainTap(event) && !questionOverlay.hidden) review.tap = pendingTap('question', event);
+      });
+    }
+    function confirmSkip(review) {
+      clearInvalidAnswer();
+      review.skipping = !review.skipping;
+      review.error = '';
+      syncQuestionControls();
+      questionBody.scrollTop = 0;
+      questionSheet.focus({ preventScroll: true });
+    }
+    bind(questionBtn, openQuestion);
+    bind(questionCloseBtn, function () { closeQuestion(true, true); });
+    bind(questionSubmit, sendQuestion);
+    bind(questionSkip, confirmSkip);
+    bind(questionBack, confirmSkip);
+    bind(questionSkipConfirm, sendQuestion);
+    questionOverlay.addEventListener('click', function (event) {
+      if (event.target === questionOverlay && !questionCloseBtn.disabled && questionReview &&
+          !questionReview.composing) closeQuestion(true, true);
+    });
+    questionFields.addEventListener('input', function () {
+      cancelQuestionPress();
+      if (questionReview && questionReview.error) {
+        clearInvalidAnswer();
+        questionReview.error = '';
+        syncQuestionControls();
+      }
+    });
+    ['compositionstart', 'compositionend'].forEach(function (name) {
+      questionFields.addEventListener(name, function () {
+        cancelQuestionPress();
+        if (!questionReview) return;
+        questionReview.composing = name === 'compositionstart';
+        syncQuestionControls();
+      });
+    });
+    questionBody.addEventListener('focusin', function (event) {
+      if (event.target !== questionBody && event.target.scrollIntoView) {
+        event.target.scrollIntoView({ block: 'nearest' });
+      }
+    });
+  }
+
   function syncPendingUi() {
     syncRenamePending();
     if (!modelOverlay.hidden) renderModelList();
@@ -3975,6 +4584,19 @@
     if (!plainTap(event)) return;
     var overlay = overlayContainer();
     if (overlay) {
+      // The same point may become a Skip confirmation after the first tap.
+      if (overlay.kind === 'question' && questionReview && questionReview.tap) {
+        var previous = questionReview.tap;
+        questionReview.tap = null;
+        if ((event.target === questionSubmit || event.target === questionSkipConfirm) &&
+            event.timeStamp - previous.at <= 400 &&
+            Math.hypot(event.clientX - previous.x, event.clientY - previous.y) <= 24) {
+          questionPress = null;
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
+      }
       if (overlay.kind !== 'permission') {
         state.dismissalTap = pendingTap(overlay.kind, event);
       }
@@ -4333,6 +4955,7 @@
     var prevSnap = prev && prev.snapshot ? prev.snapshot : null;
     var prevBusy = !!(prevSnap && prevSnap.busy);
     state.data = buildState(raw);
+    if (!document.hidden) questionAwaitingRefresh = false;
     state.epoch += 1;
     var snap = state.data.snapshot;
     // A partial poll cannot silently downgrade an already guarded page.
@@ -4357,6 +4980,7 @@
       if (!variantOverlay.hidden) renderVariantList();
     }
     if (staleSendPress()) cancelSendPress();
+    if (prevSnap && prevSnap.transcriptOwner !== snap.transcriptOwner) state.pinnedToBottom = true;
     var newKey = draftKeyFor(snap);
     if (newKey !== state.draftKey || replacedConflict(newKey, snap)) {
       // Failed edits stay in memory with their owner. Never replay a
@@ -4367,7 +4991,6 @@
         silent: true, renew: true, keepSelection: confirmedSend && confirmedSend.edited,
       });
       state.pinnedToBottom = true;
-      state.openDetails = {};
       state.transcriptSig = null;
     } else if (newKey && (confirmedSend || (prevSnap && prevSnap.pickerCreatedAt !== snap.pickerCreatedAt))) {
       closeDraftReview();
@@ -4378,13 +5001,15 @@
     updateHeader();
     renderNavigation();
     renderHome();
-    renderTranscript();
+    renderTranscript(prev);
     renderBanners();
     renderPermission();
     updateComposer();
     updateDocumentTitle();
     if (prevSnap) {
-      if (!prevBusy && snap.busy) announce('TruongCode is working.');
+      if (state.data.question && (!prev.question || prev.question.owner !== state.data.question.owner) &&
+          state.view === 'session' && !overlayContainer()) announce('A question is ready in this chat.');
+      else if (!prevBusy && snap.busy) announce('TruongCode is working.');
       else if (prevBusy && !snap.busy) announce('TruongCode finished working.');
     }
   }
@@ -4587,6 +5212,7 @@
   }
 
   function enterLoggedOut(notice) {
+    interruptTranscriptJump();
     state.authenticated = false;
     state.actionInFlight = null;
     state.epoch += 1;
@@ -4598,6 +5224,8 @@
     forgetDismissalTap();
     closeAllOverlays();
     clearAllDrafts();
+    state.transcriptViewport = null;
+    transcriptEl.replaceChildren();
     state.data = null;
     state.transcriptSig = null;
     state.navSig = null;
@@ -4606,7 +5234,6 @@
     state.draftKey = null;
     state.sending = null;
     state.pinnedToBottom = true;
-    state.openDetails = {};
     state.actionError = null;
     state.view = 'session';
     state.pollFailures = 0;
@@ -4623,6 +5250,9 @@
   }
 
   function closeAllOverlays() {
+    questionReview = null;
+    questionPress = null;
+    closeQuestion(false, false);
     closeDrawer(false);
     closeModelSheet(false);
     closeVariantSheet(false);
@@ -4693,7 +5323,6 @@
     state.draftKey = null;
     state.sending = null;
     state.pinnedToBottom = true;
-    state.openDetails = {};
     hideLogin();
     syncInert();
     updateStatusPill();
@@ -4789,6 +5418,7 @@
   /* ============================================================ drawer events */
 
   function bindUi() {
+    bindQuestionUi();
     // Login
     pinInput.addEventListener('input', function () {
       var digits = pinInput.value.replace(/\D/g, '').slice(0, 6);
@@ -4916,7 +5546,7 @@
       }
     }, true);
 
-    [remoteApp, modelOverlay, variantOverlay, renameOverlay].forEach(function (root) {
+    [remoteApp, modelOverlay, variantOverlay, renameOverlay, questionOverlay].forEach(function (root) {
       root.addEventListener('click', guardDismissalTap, true);
       root.addEventListener('pointercancel', forgetDismissalTap, true);
       root.addEventListener('wheel', forgetDismissalTap, { capture: true, passive: true });
@@ -4963,6 +5593,7 @@
     sendBtn.addEventListener('pointerdown', rememberSendPress);
     sendBtn.addEventListener('pointercancel', cancelSendPress);
     window.addEventListener('blur', function () {
+      cancelQuestionPress();
       cancelHomePress();
       forgetDismissalTap();
       cancelSuggestionPress();
@@ -5018,11 +5649,25 @@
       }
     });
 
-    // Transcript scroll tracking
+    // Observe the pane as well as the window. Composer growth and opening
+    // a keyboard can change its height without a window resize event.
+    if (window.ResizeObserver) new window.ResizeObserver(resizeTranscript).observe(transcriptScroll);
+    ['wheel', 'pointerdown', 'touchstart', 'keydown'].forEach(function (name) {
+      transcriptScroll.addEventListener(name, function () {
+        if (state.jumpFrom !== null) interruptTranscriptJump();
+        else if (state.scrollAdjusting) finishTranscriptScroll();
+        else rememberTranscriptViewport();
+      }, { passive: true });
+    });
+    transcriptScroll.addEventListener('scrollend', function (event) {
+      if (event.target === transcriptScroll && state.jumpFrom !== null &&
+          transcriptScroll.scrollTop !== state.jumpFrom) finishTranscriptScroll();
+    });
     transcriptScroll.addEventListener(
       'scroll',
       function () {
-        if (state.scrollAdjusting) return;
+        // Some engines emit a scroll from layout before ResizeObserver.
+        if (state.scrollAdjusting || resizeTranscript()) return;
         evaluateScrollPosition();
       },
       { passive: true }
@@ -5035,6 +5680,11 @@
     document.addEventListener('visibilitychange', function () {
       if (!state.authenticated) return;
       if (document.hidden) {
+        interruptTranscriptJump();
+        state.transcriptViewport = null;
+        cancelQuestionPress();
+        questionAwaitingRefresh = true;
+        syncQuestion();
         cancelHomePress();
         forgetDismissalTap();
         cancelSuggestionPress();
@@ -5042,6 +5692,7 @@
         renderDraftNotice();
         schedulePoll(HIDDEN_POLL_MS);
       } else {
+        rememberTranscriptViewport();
         checkStoredDraft();
         schedulePoll(0);
       }
@@ -5062,12 +5713,14 @@
         scrollRaf = 0;
         if (!isMobile() && state.drawerOpen) closeDrawer(false);
         syncInert();
+        resizeTranscript();
       });
     });
   }
 
   function overlayContainer() {
     if (!permissionOverlay.hidden) return { root: permissionDialog, kind: 'permission' };
+    if (!questionOverlay.hidden) return { root: questionSheet, kind: 'question' };
     if (!renameOverlay.hidden) return { root: renameDialog, kind: 'rename' };
     if (!variantOverlay.hidden) return { root: variantSheet, kind: 'variant' };
     if (!modelOverlay.hidden) return { root: modelSheet, kind: 'model' };
@@ -5128,10 +5781,16 @@
       e.preventDefault();
       return;
     }
+    if (!questionOverlay.hidden && (e.isComposing || e.keyCode === 229 || (questionReview && questionReview.composing))) return;
     if (e.key === 'Escape') {
       if (!permissionOverlay.hidden) {
         // A pending permission is blocking: Escape must not silently deny or dismiss it.
         e.preventDefault();
+        return;
+      }
+      if (!questionOverlay.hidden) {
+        e.preventDefault();
+        if (!questionCloseBtn.disabled) closeQuestion(true, true);
         return;
       }
       if (!renameOverlay.hidden) {

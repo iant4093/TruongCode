@@ -176,6 +176,47 @@ describe('source navigation history', () => {
     expect(history.destination(other, -1)).toBeUndefined();
   });
 
+  it.each([-1, 1] as const)('previews the nearest surviving location in direction %i before retention', async direction => {
+    const { history, left, right } = await started();
+    const last = (await sourceLocator(workspace, file(c), false))!;
+    history.record(tabs(c), last, { line: 4 });
+    if (direction === 1) {
+      const end = tabs(c);
+      expect(history.accept(end, history.begin(end, -1, last)!, right)).toBe(true);
+      expect(history.accept(other, history.begin(other, -1, right)!, left)).toBe(true);
+    }
+    const [before, here, next, path] = direction === 1
+      ? [files, left, last, c] as const : [tabs(c), last, left, a] as const;
+    const remaining = { ...before, paths: [a, c], closed: [b] };
+    const original = history.current;
+    expect(history.destination(remaining, direction)?.path).toBe(path);
+    expect(history.destination(before, direction)?.path).toBe(b);
+    expect(history.destination({ ...remaining, root: 'elsewhere' }, direction)).toBeUndefined();
+    expect(history.current).toBe(original);
+    const pending = history.begin(remaining, direction, here)!;
+    expect(pending.to.path).toBe(path);
+    expect(history.accept(remaining, pending, right)).toBe(false);
+    expect(history.current).toBe(original);
+    expect(history.accept(remaining, history.begin(remaining, direction, here)!, next)).toBe(true);
+    expect(history.current?.path).toBe(path);
+    history.retain(tabs(path));
+    expect(history.destination(tabs(path), direction === 1 ? -1 : 1)).toBe(original);
+  });
+
+  it('skips an equal neighbor exposed by closing a tab without consuming a pending read', async () => {
+    const { history, left, right } = await started();
+    history.record(files, left, { line: 2, column: 4 });
+    const pending = history.begin(files, -1, left)!;
+    const remaining = { ...files, paths: [a, c], closed: [b] };
+    expect(history.destination(remaining, -1)).toBeUndefined();
+    expect(history.accept(files, pending, right)).toBe(true);
+    expect(history.current?.path).toBe(b);
+    expect(history.accept(other, history.begin(other, -1, right)!, left)).toBe(true);
+    expect(history.destination(remaining, 1)).toBeUndefined();
+    history.retain(remaining);
+    expect(history.begin(remaining, 1, left)).toBeUndefined();
+  });
+
   it('drops closed paths, collapsing equal neighbors without resurrecting them on reopen', async () => {
     const { history, left } = await started();
     history.record(files, left, { line: 2, column: 4 });

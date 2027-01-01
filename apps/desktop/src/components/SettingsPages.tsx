@@ -1597,6 +1597,16 @@ export function AppearancePanel({
           />
         </Row>
         <Row
+          title="Pinch and wheel zoom"
+          description="Pinch or hold Ctrl while scrolling to zoom the workbench and Settings. Keyboard shortcuts always work."
+        >
+          <ToggleSwitch
+            label="Pinch and wheel zoom"
+            checked={preferences.pinchZoom}
+            onChange={(pinchZoom) => onChangePreferences({ pinchZoom })}
+          />
+        </Row>
+        <Row
           title="Screen reader"
           description={preferences.screenReader === 'on'
             ? 'Announce turn progress and keep typing shortcuts out of the transcript.'

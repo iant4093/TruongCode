@@ -158,3 +158,14 @@ it('counts parked review comments without revealing them, rejects a replacement 
   expect(currentUpdateWork(review, state, { ...input, reviewDrafts: [{ ...first }] })).toBe(false);
   expect(currentUpdateWork(review, state, { ...input, reviewDrafts: [] })).toBe(false);
 });
+
+it('includes inactive trays without exposing details and rechecks replacements with identical counts', () => {
+  const row = { files: ['Private file'], quotes: { cards: ['Private quote'] } };
+  const inputs = pending();
+  const state = { ...editing(), parkedAttachments: [row], inactiveAttachments: [row, row] };
+  const review = reviewUpdateWork(state, inputs);
+  expect(review.items).toEqual(['3 unsent attachments', '3 unsent quotes']);
+  expect(JSON.stringify(review)).not.toContain('Private');
+  expect(currentUpdateWork(review, state, inputs)).toBe(true);
+  expect(currentUpdateWork(review, { ...state, inactiveAttachments: [row, row] }, inputs)).toBe(false);
+});

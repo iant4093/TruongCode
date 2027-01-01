@@ -291,6 +291,7 @@ import {
   missingFileReference,
   readDiagnosticFile,
   regenerateRemotePin,
+  setRemoteScreenActive,
   startRemote,
   stopRemote,
   type RemoteStatus,
@@ -983,7 +984,7 @@ import {
 import { acceptedDelivery, queueDelivery, writeSavedQueueChange } from './lib/queueDelivery';
 import { queueEditContent, QueueEdits, reviewableEdit, type QueueEdit } from './lib/queueEdits';
 import { currentQueueChoice, firstQueueChoice, type QueueSource, type SelectQueued } from './lib/queueSearch';
-import { QUEUE_UNDO_MS, removeForUndo } from './lib/queueUndo';
+import { QUEUE_UNDO_MS, removedQueueText, removeForUndo } from './lib/queueUndo';
 import { moveToDraft, ordinaryDraft } from './lib/queueDraft';
 import { ArchiveSync, mergeSessionArchives } from './lib/archive';
 import {
@@ -1017,9 +1018,10 @@ import {
   queueFiles, type QueuedFiles,
 } from './lib/queuedFiles';
 import {
-  afterExternalEdit, appendedFiles, canHoldFiles, currentParkedFiles, heldAfterExternalEdit, heldFiles, ownsHeldFollowUp,
-  reconcileAttachments, retainSavedSubmission, stillSaved, visibleForHold, withoutQuotes, type ParkedFiles,
+  afterExternalEdit, appendedFiles, canHoldFiles, canKeepMoveHolds, currentParkedFiles, heldAfterExternalEdit, heldFiles, ownsHeldFollowUp,
+  retainSavedSubmission, stillSaved, visibleForHold, withoutQuotes, type ParkedFiles,
 } from './lib/parkedAttachments';
+import { reconcileProjectTrays } from './lib/inactiveAttachments';
 import {
   holdQuotes, inheritQuoteOrigin, isHeldQuote, rememberAddedExcerpt, rememberQuoteOrigin,
   sameQuoteSources, verifyHeldQuotes, verifyParkedQuotes,
@@ -1281,6 +1283,7 @@ function restartChanged(prior: AppState, next: AppState): boolean {
     prior.board.activeSession?.created_at !== next.board.activeSession?.created_at ||
     prior.historyDraft !== next.historyDraft || prior.sendingTurnId !== next.sendingTurnId ||
     prior.rejected !== next.rejected || prior.parkedAttachments !== next.parkedAttachments ||
+    prior.inactiveAttachments !== next.inactiveAttachments ||
     prior.sourceComments !== next.sourceComments ||
     prior.board.busy !== next.board.busy ||
     prior.board.streamingTurnId !== next.board.streamingTurnId ||
@@ -1304,12 +1307,19 @@ interface NotificationTarget {
   prompt?: WeakRef<PermissionRequest | PendingQuestion>;
 }
 
+interface HeldMoveReview {
+  owner: string;
+  revision: number;
+  messages: WeakRef<readonly UnsentMessage[]>;
+}
+
 interface ToastAction {
   startupUpdate?: true;
   terminalLink?: { anchor: HTMLElement; current: () => boolean };
   queueReview?: true;
-  queueUndo?: { key: string; index: number };
+  queueUndo?: { key: string; index: number; recovery?: { revision: number; restore?: () => void } };
   heldUndo?: true;
+  heldMove?: true;
   windowUndo?: boolean;
   archive?: boolean;
   label: string;
@@ -1384,6 +1394,8 @@ interface AppState {
   pendingAttachments: PendingAttachment[];
   /** Returning to a saved root can offer its unchanged files, never stage them automatically. */
   parkedAttachments: readonly ParkedFiles[];
+  /** Hidden until the original workspace confirms the same saved owner and draft. */
+  inactiveAttachments: readonly ParkedFiles[];
   attachmentRead: symbol | null;
   composerOwner: number;
   /** One native textarea per draft. A confirmed first send keeps its editor. */
@@ -1694,6 +1706,7 @@ interface AppState {
     /** Bound only when the user opened Move for the displayed primary chat. */
     creationOwner?: string;
     parkedOwner?: { workspace: string; created: number };
+    keepHolds?: HeldMoveReview;
   } | null;
   /** T89: move_session IPC in flight. */
   moving: boolean;
@@ -2369,11 +2382,17 @@ function ownsMoveCreation(s: AppState): boolean {
 function moveSourceChanged(s: AppState) {
   const target = s.moveTarget;
   if (!target) return false;
+  if (target.keepHolds && (target.keepHolds.messages.deref() !== s.rejected ||
+      target.keepHolds.revision !== s.composerRevision)) return true;
   if (target.creationOwner) return !ownsMoveCreation(s);
   const parked = target.parkedOwner;
   if (!parked) return false;
+  if (s.board.workspacePath !== parked.workspace) {
+    const owner = closedOwner(s, target.sessionId);
+    return owner?.workspace !== parked.workspace || owner.createdAt !== parked.created;
+  }
   const rows = s.board.sessions.filter(row => row.id === target.sessionId);
-  return s.board.workspacePath !== parked.workspace || rows.length !== 1 ||
+  return rows.length !== 1 ||
     rows[0].parent_id !== null || rows[0].created_at !== parked.created;
 }
 
@@ -2630,6 +2649,7 @@ function initialAppState(): AppState {
     historyDraft: '',
     pendingAttachments: [],
     parkedAttachments: [],
+    inactiveAttachments: [],
     attachmentRead: null,
     composerOwner: 0,
     composerEditor: 0,
@@ -2858,8 +2878,12 @@ export function App() {
     return () => window.removeEventListener('storage', sync);
   }, []);
   const ref = useRef<AppState>(state);
-  useWheelZoom(stepZoom, { enabled: state.phase === 'ready' && !state.setupReconfigure });
+  useWheelZoom(stepZoom, {
+    enabled: state.phase === 'ready' && !state.setupReconfigure,
+    gestures: state.preferences.pinchZoom,
+  });
   const setupRefresh = useRef(0);
+  const remoteRead = useRef(0);
   const [mcpDrafts] = useState(() => new McpDrafts());
   const [selectedCommands] = useState(() => new SelectedCommands());
   // Keep menu identity separate from the unsent message. It can only veto a
@@ -3675,14 +3699,19 @@ export function App() {
         next.pendingAttachments.some((file) => file.mentions?.length)) {
       next = { ...next, pendingAttachments: plainAttachments(next.pendingAttachments) };
     }
-    if ((changedOwner && (previous.pendingAttachments.length || previous.quotes.length)) || (next.parkedAttachments.length &&
-        (changedOwner || changedInputs(previous, next) || previous.historyCursor !== next.historyCursor ||
-          previous.historyDraft !== next.historyDraft || previous.sendingTurnId !== next.sendingTurnId ||
-          previous.retainedSubmission !== next.retainedSubmission || previous.rejected !== next.rejected ||
-          previous.pendingDelete !== next.pendingDelete || previous.sessionUi !== next.sessionUi ||
-          previous.board.sessions !== next.board.sessions || previous.board.activeSession !== next.board.activeSession))) {
-      const parkedAttachments = reconcileAttachments(previous, next, draftForSession, historyMarks.current);
-      if (parkedAttachments !== next.parkedAttachments) next = { ...next, parkedAttachments };
+    const reviewOwnersChanged = promptOwnerChanged || previous.pendingDelete !== next.pendingDelete ||
+      previous.board.sessions !== next.board.sessions || previous.sessionUi !== next.sessionUi ||
+      previous.board.activeSession !== next.board.activeSession;
+    if ((changedOwner && (previous.pendingAttachments.length || previous.quotes.length)) ||
+        (reviewOwnersChanged && (next.parkedAttachments.length || next.inactiveAttachments.length)) ||
+        (next.parkedAttachments.length && (changedInputs(previous, next) ||
+          previous.historyCursor !== next.historyCursor || previous.historyDraft !== next.historyDraft ||
+          previous.sendingTurnId !== next.sendingTurnId || previous.retainedSubmission !== next.retainedSubmission ||
+          previous.rejected !== next.rejected))) {
+      const trays = reconcileProjectTrays(previous, next, draftForSession, historyMarks.current);
+      if (trays.parkedAttachments !== next.parkedAttachments || trays.inactiveAttachments !== next.inactiveAttachments) {
+        next = { ...next, ...trays };
+      }
     }
     if (next.historyCursor === null) {
       recall.current = null;
@@ -3949,14 +3978,15 @@ export function App() {
     if (next.retainedSubmission && (promptOwnerChanged || changedInputs(previous, next))) {
       next = { ...next, retainedSubmission: undefined };
     }
-    const reviewOwnersChanged = promptOwnerChanged || previous.pendingDelete !== next.pendingDelete ||
-      previous.board.sessions !== next.board.sessions || previous.sessionUi !== next.sessionUi ||
-      previous.board.activeSession !== next.board.activeSession;
     if (next.rejected.length && (reviewOwnersChanged || previous.rejected !== next.rejected)) {
       const remaining = next.rejected.filter(row => row.activeSessionId === null
         ? !row.heldForReview && ownsRejectedDraft(next, row)
         : retainSavedSubmission(next, row));
       if (remaining.length !== next.rejected.length) next = { ...next, rejected: remaining };
+    }
+    if ((promptOwnerChanged || next.composerRevision !== previous.composerRevision ||
+        next.rejected !== previous.rejected || next.moveTarget) && next.toasts.some(t => t.action?.heldMove)) {
+      next = { ...next, toasts: next.toasts.filter(t => !t.action?.heldMove) };
     }
     // Keep a single brief Undo within the old recovery budget. A new
     // list or a change of owner retires it synchronously, even before paint.
@@ -4029,9 +4059,6 @@ export function App() {
     }
     if (next.openingChat && next.openingChat.id !== next.pendingSessionId) next = { ...next, openingChat: undefined };
     const reviewSnapshot = sourceBelowReview(next.workspaceDock);
-    if (reviewSource.current && (!next.fileViewerOpen || !sameFileOwner(previous, next) ||
-        previous.board.agent !== next.board.agent || previous.board.mode !== next.board.mode ||
-        reviewSource.current.dataset.reviewSourcePath !== next.fileViewerPath)) reviewSource.current = null;
     if (reviewSnapshot && !next.sourceSnapshot) next = retireSnapshot(next);
     // Scoped file history is a child of the saved Files label that opened
     // it. Keep that exact strip mounted through cancellation, never a pending
@@ -4047,6 +4074,17 @@ export function App() {
         (reviewSnapshot && previous.board.mode !== next.board.mode) ||
         previous.preferences.rememberChatPanels !== next.preferences.rememberChatPanels)) {
       next = dockSource(next) ? retireSnapshot(next) : { ...next, treePosition: undefined };
+    }
+    if (reviewSource.current) {
+      // The same source can move between its viewer and a lower Review
+      // pane. A Files preview, replacement read, or new Review cannot inherit it.
+      const held = sourceBelowReview(next.workspaceDock) ? next.sourceSnapshot : undefined;
+      const path = next.fileViewerOpen ? next.fileViewerPath : held?.file.path;
+      if (!path || reviewSource.current.dataset.reviewSourcePath !== path ||
+          (held && !previous.fileViewerOpen && held !== previous.sourceSnapshot) ||
+          previous.reviewRefreshKey !== next.reviewRefreshKey || previous.reviewFile !== next.reviewFile ||
+          previous.reviewChange !== next.reviewChange || !sameFileOwner(previous, next) ||
+          previous.board.agent !== next.board.agent || previous.board.mode !== next.board.mode) reviewSource.current = null;
     }
     if (next.panelReturn && (!next.workspaceDock.open || next.workspaceDock.expanded ||
         next.view !== 'workbench' || next.setupReconfigure || next.findOpen ||
@@ -7100,6 +7138,82 @@ export function App() {
     return true;
   }
 
+  // A valid Undo can still fail at the storage write. Keep the typed text
+  // available for one short, explicit recovery, never as a new queue row.
+  function offerRemovedText(
+    owner: DraftOwner, text: string, index: number, count: number, keyboard: boolean,
+  ) {
+    const id = owner.sessionId;
+    const key = queueStorageKey(id);
+    const scope = workspacePanelOwner(ref.current);
+    const revision = ref.current.composerRevision;
+    const generation = queueClient.current.revision;
+    const start = Date.now();
+    function current() {
+      const now = ref.current;
+      const age = Date.now() - start;
+      return age >= 0 && age < QUEUE_UNDO_MS && queueClient.current.mounted &&
+        queueClient.current.revision === generation && workspacePanelOwner(now) === scope &&
+        sameQueueTarget(owner, displayedQueueTarget(now.board)) && queueRemovalAvailable(now) &&
+        snapshotAllowed(now) && !now.pendingDelete?.hiddenIds.includes(id) &&
+        windowVisible() && document.hasFocus() && visibleForHold(id) &&
+        matchesSavedQueues(withoutPending(queuesRef.current));
+    }
+    if (!current()) return false;
+    function empty() {
+      const s = ref.current;
+      return count === 1 && text.length <= MAX_DRAFT_LENGTH && s.composerRevision === revision &&
+        !s.draft && !s.unverifiedDraft && !draftForSession(id) && acceptsQueueDraft(s) &&
+        !sendInFlightRef.current && !mcpPromptBusyRef.current && !pendingDraft.current &&
+        !!visibleHoldEditor(s) && !document.querySelector(
+          '.dictation-status, .composer-popup, .prompt-history, [data-queue-lifted], [aria-modal="true"], [role="menu"]',
+        );
+    }
+    const active = () => ref.current.toasts.some(toast => toast.id === notice) && current();
+    let pending = false;
+    async function restore() {
+      if (pending || !active() || !empty()) return;
+      pending = true;
+      const saved = await saveMatchingDraft(owner.workspace, id, '', text, () => active() && empty(), () => {
+        dismissToast(notice);
+        queueTransferEpoch.current++;
+        update(s => ({ ...s, draft: text, authoredDraft: undefined, historyCursor: null,
+          historyDraft: '', focusSignal: s.focusSignal + 1 }));
+        movedDraftRevision.current = ref.current.composerRevision;
+      });
+      pending = false;
+      if (!saved && active()) pushToast('warning', 'Could not restore the draft. Copy the removed text instead.');
+    }
+    async function copy() {
+      if (pending || !active()) return;
+      pending = true;
+      const source = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
+      const copied = await copyToClipboard(text, active, source, { exact: true });
+      pending = false;
+      if (!active()) return;
+      if (copied) dismissToast(notice);
+      pushToast(copied ? 'success' : 'warning', copied ? 'Removed text copied.' : 'Could not copy the removed text.');
+    }
+    const remaining = queuesRef.current[key]?.length;
+    if (remaining) heldQueuesRef.current.add(key);
+    const message = count === 1 ? 'Could not restore the queued prompt.'
+      : 'Could not restore ' + count + ' queued prompts.';
+    const notice = pushToast('warning', remaining ? message + ' Queue paused.' : message, {
+      duration: null,
+      action: {
+        queueUndo: { key, index, recovery: {
+          revision, restore: empty() && savedDraftMatches(ref.current, id, '') ? restore : undefined,
+        } },
+        label: 'Copy', ariaLabel: 'Copy removed text', onClick: copy,
+      },
+    });
+    toastTimersRef.current.set(notice, window.setTimeout(() => dismissToast(notice), QUEUE_UNDO_MS));
+    if (keyboard) queueFocus.current = {
+      controller: ref.current.composerOwner, tab: ref.current.preferences.activeTabId, index, notice,
+    };
+    return true;
+  }
+
   function handleRemoveQueued(id: string | undefined, keyboard = false) {
     const cur = ref.current;
     const owner = displayedQueueTarget(cur.board);
@@ -7132,11 +7246,14 @@ export function App() {
         onClick: () => {
           const now = ref.current;
           if (!now.toasts.some(toast => toast.id === notice) || !queueRemovalAvailable(now)) return;
+          const focused = document.activeElement?.getAttribute('data-queue-undo') === String(notice);
           dismissToast(notice);
           const destination = displayedQueueTarget(now.board);
           const next = controller === now.composerOwner && tab === now.preferences.activeTabId
             ? restore(queuesRef.current, destination) : undefined;
           if (!next || !changeRemovedQueue(next, owner, true)) {
+            const text = next && removedQueueText(next, owner, index, count);
+            if (text && owner.kind === 'chat' && offerRemovedText(owner, text, index, count, focused)) return;
             pushToast('warning', 'Could not restore the removed prompts. Check the saved queue.');
             return;
           }
@@ -13407,6 +13524,25 @@ export function App() {
   }
 
   // --- T89: move session to another project workspace / worktree -----------
+  function offerHeldMove(sessionId: string, review: HeldMoveReview) {
+    for (const toast of ref.current.toasts) if (toast.action?.heldMove) dismissToast(toast.id);
+    const notice = pushToast('warning',
+      'Other chats have held follow-ups. Restore and save them, or keep them here in this window.', {
+        duration: 12_000,
+        action: {
+          heldMove: true, label: 'Keep and review', ariaLabel: 'Keep follow-ups here and review move',
+          onClick: () => {
+            const now = ref.current;
+            if (!now.toasts.some(toast => toast.id === notice)) return;
+            dismissToast(notice);
+            const chat = now.board.activeSession;
+            if (chat?.id !== sessionId || !primaryComposerAvailable(now) || !visibleHoldEditor(now)) return;
+            openMoveDialog(sessionId, sessionTitle(chat), undefined, composeInput.target.current?.field, review);
+          },
+        },
+      });
+  }
+
   // A queue edit can outlive its tab. A move would invalidate its owner
   // and silently drop the editor, even though the saved row still exists.
   function queuedEditBlocksMove(s: AppState, sessionId: string) {
@@ -13436,13 +13572,23 @@ export function App() {
     }
     return true;
   }
-  function blockedByUnsentMove(s: AppState, sessionId: string) {
+  function blockedByUnsentMove(s: AppState, sessionId: string, keep?: HeldMoveReview, manual = false) {
     if (queuedEditBlocksMove(s, sessionId)) return true;
+    if (keep && (keep.owner !== workspacePanelOwner(s) || keep.revision !== s.composerRevision ||
+        keep.messages.deref() !== s.rejected || !windowVisible() || !document.hasFocus() ||
+        !canKeepMoveHolds(s, sessionId))) {
+      pushToast('warning', 'The chat or held messages changed. Review the move again.');
+      return true;
+    }
     if (!s.rejected.length) return false;
     const reason = moveRecoveryBlock(sessionId, closedOwner(s, sessionId),
-      s.board.activeSessionId, s.board.workspacePath, s.rejected);
+      s.board.activeSessionId, s.board.workspacePath, s.rejected, keep?.messages);
     if (!reason) return false;
-    pushToast('warning', reason);
+    if (manual && primaryComposerAvailable(s) && canKeepMoveHolds(s, sessionId)) {
+      offerHeldMove(sessionId, {
+        owner: workspacePanelOwner(s), revision: s.composerRevision, messages: new WeakRef(s.rejected),
+      });
+    } else pushToast('warning', reason);
     return true;
   }
 
@@ -13453,7 +13599,9 @@ export function App() {
    * cross-project rows too (no project switch first). A running/starting
    * target is refused with the same hint the disabled menu item shows.
    */
-  function openMoveDialog(sessionId: string, title: string, proposal?: ProposedMove, anchor?: HTMLElement | null) {
+  function openMoveDialog(
+    sessionId: string, title: string, proposal?: ProposedMove, anchor?: HTMLElement | null, keepHolds?: HeldMoveReview,
+  ) {
     const cur = ref.current;
     if (cur.phase !== 'ready' || cur.setupReconfigure || isUpdateInFlight(cur.update.phase)) {
       return;
@@ -13469,16 +13617,17 @@ export function App() {
       if (proposal) void discardSessionMove(proposal.request_id).catch(() => undefined);
       return;
     }
-    if (blockedByUnsentMove(cur, sessionId)) {
+    if (blockedByUnsentMove(cur, sessionId, keepHolds, !proposal && !keepHolds)) {
       if (proposal) void discardSessionMove(proposal.request_id).catch(() => undefined);
       return;
     }
     const returnToPrompt = proposal ? undefined : sessionActionReturn(anchor, sessionId);
-    const parked = cur.parkedAttachments.find(row => row.session === sessionId);
+    const parked = cur.parkedAttachments.find(row => row.session === sessionId) ??
+      cur.inactiveAttachments.find(row => row.session === sessionId);
     update((s) => ({
       ...s,
       moveTarget: {
-        sessionId, title, proposal, returnToPrompt,
+        sessionId, title, proposal, returnToPrompt, keepHolds,
         creationOwner: !proposal && sessionId === cur.board.activeSessionId && cur.view === 'workbench' &&
           cur.board.activeSession?.parent_id === null ? workspacePanelOwner(cur) : undefined,
         parkedOwner: parked && { workspace: parked.workspace, created: parked.created },
@@ -13623,7 +13772,7 @@ export function App() {
     // Check again against the synchronous store. A replacement with the
     // same counts is a new decision, even before React has repainted.
     if (target !== state.moveTarget || moveSourceChanged(cur) || consent !== moveItems || (consent && !windowVisible()) ||
-        cur.parkedAttachments !== state.parkedAttachments ||
+        cur.parkedAttachments !== state.parkedAttachments || cur.inactiveAttachments !== state.inactiveAttachments ||
         (target.sessionId === cur.board.activeSessionId &&
           (cur.attachmentRead || cur.composerRevision !== state.composerRevision))) {
       void discardSessionMove(reviewId).catch(() => undefined);
@@ -13634,7 +13783,7 @@ export function App() {
     }
     // Recovery may have arrived while the destination was being reviewed.
     // The dialog has marked this ticket submitted, so release it here.
-    if (blockedByUnsentMove(cur, target.sessionId)) {
+    if (blockedByUnsentMove(cur, target.sessionId, target.keepHolds)) {
       void discardSessionMove(reviewId).catch(() => undefined);
       closeMoveDialog();
       return;
@@ -13660,6 +13809,7 @@ export function App() {
         return {
           ...s,
           board: displayedMoved ? { ...nextBoard, diagnostics: {} } : nextBoard,
+          inactiveAttachments: s.inactiveAttachments.filter(row => row.session !== target.sessionId),
           moving: false,
           moveError: null,
           moveTarget: null,
@@ -13687,6 +13837,10 @@ export function App() {
           },
         };
       });
+      if (target.keepHolds && cur.rejected.some(row => row.heldForReview &&
+          row.workspacePath === cur.board.workspacePath && !ref.current.rejected.includes(row))) {
+        pushToast('warning', 'Some held follow-ups could no longer be verified in their original chats.');
+      }
       lastResyncAtRef.current = Date.now();
       lastTurnCountRef.current = 0;
       lastSessionKeyRef.current = null;
@@ -19719,7 +19873,10 @@ export function App() {
         matchesSnapshotSelection(live.board.workspacePath, file, snapshotSelection);
       update((s) => ({
         ...s,
-        ...(highlight && { fileViewerLine: snapshotSelection.first, fileViewerEndLine: snapshotSelection.last }),
+        ...(highlight && {
+          fileViewerLine: snapshotSelection.first, fileViewerColumn: snapshotSelection.column,
+          fileViewerEndLine: snapshotSelection.last > snapshotSelection.first ? snapshotSelection.last : undefined,
+        }),
         fileViewerHeading: jump && s.fileViewerHeading === jump ? { ...jump, file } : undefined,
         fileViewerLoading: false,
         fileViewerFile: file,
@@ -20112,7 +20269,17 @@ export function App() {
       fileViewerLoading: false,
       fileViewerError: null,
     }));
-    if (restoreFocus) restoreShellFocus(anchor);
+    if (!restoreFocus) return;
+    const path = anchor?.dataset.reviewSourcePath;
+    if (!path || !anchor) return restoreShellFocus(anchor);
+    // A pending read can outlive the diff. Recheck just before focus
+    // returns, after the modal has released the rest of the workbench.
+    deferShellFocus(anchor, () => {
+      if (!dockTabOpen(ref.current.workspaceDock, 'review')) return;
+      const target = reviewButtonAvailable(anchor, path) && !anchor.closest('[inert]')
+        ? anchor : document.getElementById('dock-tab-review');
+      if (target && !target.closest('[hidden], [inert], [aria-hidden="true"]')) target.focus();
+    });
   }
 
   function openModelPicker(returnFocus?: HTMLElement, restore?: PickerSearch) {
@@ -23514,11 +23681,15 @@ export function App() {
 
   // --- Remote control (T14) ------------------------------------------------
   async function refreshRemoteStatus(): Promise<void> {
+    if (ref.current.remoteBusy) return;
+    const ticket = ++remoteRead.current;
     update((s) => ({ ...s, remoteLoading: true, remoteError: null }));
     try {
       const status = await getRemoteStatus();
+      if (ticket !== remoteRead.current) return;
       update((s) => ({ ...s, remoteStatus: status, remoteLoading: false, remoteError: null }));
     } catch (reason) {
+      if (ticket !== remoteRead.current) return;
       update((s) => ({
         ...s,
         remoteLoading: false,
@@ -23527,11 +23698,12 @@ export function App() {
     }
   }
 
-  async function runRemoteAction(
-    action: () => Promise<RemoteStatus>,
-    setBusy = true,
-  ): Promise<void> {
-    if (setBusy) update((s) => ({ ...s, remoteBusy: true, remoteError: null }));
+  async function runRemoteAction(action: () => Promise<RemoteStatus>): Promise<void> {
+    if (ref.current.remoteBusy) return;
+    // A slow focus refresh must not restore a disabled server, an old
+    // pairing code or the previous display switch after an explicit action.
+    ++remoteRead.current;
+    update((s) => ({ ...s, remoteBusy: true, remoteLoading: false, remoteError: null }));
     try {
       const status = await action();
       update((s) => ({
@@ -23554,6 +23726,11 @@ export function App() {
   }
   function handleRemoteStart(port: number): void {
     void runRemoteAction(() => startRemote(port));
+  }
+  function handleRemoteScreen(revision: string, enable: boolean): void {
+    const status = ref.current.remoteStatus;
+    if (!status?.running || status.screenRevision !== revision || status.keepScreenActive === enable) return;
+    void runRemoteAction(() => setRemoteScreenActive(revision, enable));
   }
   function handleRemoteStop(): void {
     void runRemoteAction(() => stopRemote());
@@ -26141,14 +26318,33 @@ export function App() {
     }
   }
 
+  // Review keeps its focused button mounted when browsing files. Even
+  // choosing A → B → A while the source is parked retires the original action.
+  useLayoutEffect(() => {
+    const anchor = reviewSource.current;
+    const held = state.sourceSnapshot;
+    if (!held || !anchor) return;
+    const observer = new MutationObserver(() => {
+      if (ref.current.sourceSnapshot === held && reviewSource.current === anchor) reviewSource.current = null;
+    });
+    observer.observe(anchor, { attributes: true, attributeFilter: ['data-review-source-path'] });
+    return () => observer.disconnect();
+  }, [state.sourceSnapshot]);
+
+  function reviewButtonAvailable(anchor: HTMLElement | null, path: string) {
+    // The whole workbench is inert behind its own viewer. Check that
+    // separately at activation or focus return once the modal is gone.
+    return !!anchor?.isConnected && anchor.matches('button:enabled') && anchor.dataset.reviewSourcePath === path &&
+      !!anchor.closest('#dock-panel-review') && !anchor.closest('[hidden], [aria-hidden="true"], [aria-disabled="true"]');
+  }
+
   // A viewer opened via another surface, switched to a sibling file, or
   // orphaned by a Review refresh cannot borrow the original diff's control.
   function reviewSourceOrigin(s: AppState) {
     const dock = s.workspaceDock;
     const anchor = fileViewerReturnFocusRef.current;
     return dockTabOpen(dock, 'review') && !dock.expanded && !dock.split && !dock.sourceBelow &&
-      !!anchor?.isConnected && anchor === reviewSource.current && anchor.dataset.reviewSourcePath === s.fileViewerPath &&
-      !!anchor.closest('#dock-panel-review:not([hidden])');
+      anchor === reviewSource.current && reviewButtonAvailable(anchor, s.fileViewerPath);
   }
 
   function keepSource(snapshot: FileSnapshot, belowReview = false) {
@@ -26197,7 +26393,11 @@ export function App() {
     if (line !== undefined) {
       const path = state.sourceSnapshot?.file.path ?? state.sourceRead?.path;
       if (!path || (snapshotSelection && snapshotSelection.snapshot !== state.sourceSnapshot)) return;
-      fileViewerReturnFocusRef.current = filesButtonRef.current;
+      if (sourceBelowReview(ref.current.workspaceDock)) {
+        const anchor = reviewSource.current;
+        if (!reviewButtonAvailable(anchor, path) || anchor?.closest('[inert]')) reviewSource.current = null;
+        fileViewerReturnFocusRef.current = reviewSource.current ?? document.getElementById('dock-tab-review');
+      } else fileViewerReturnFocusRef.current = filesButtonRef.current;
       void loadFileViewer(path, line, undefined, { snapshotSelection });
       return;
     }
@@ -27530,10 +27730,13 @@ export function App() {
     const receive = (event: StorageEvent) => {
       if (event.key === null || event.key === SESSION_STATE_STORAGE_KEY ||
           event.key === DRAFTS_STORAGE_KEY || event.key === ACCESS_MODE_STORAGE_KEY) retireHeldAction(event);
-      if (ref.current.parkedAttachments.length || ref.current.rejected.length) update(s => {
+      if (ref.current.parkedAttachments.length || ref.current.inactiveAttachments.length ||
+          ref.current.rejected.length) update(s => {
         const parkedAttachments = afterExternalEdit(s.parkedAttachments, event);
+        const inactiveAttachments = afterExternalEdit(s.inactiveAttachments, event);
         const rejected = heldAfterExternalEdit(s.rejected, event);
-        return parkedAttachments === s.parkedAttachments && rejected === s.rejected ? s : { ...s, parkedAttachments, rejected };
+        return parkedAttachments === s.parkedAttachments && inactiveAttachments === s.inactiveAttachments &&
+          rejected === s.rejected ? s : { ...s, parkedAttachments, inactiveAttachments, rejected };
       });
       if (event.key === null || event.key === SESSION_STATE_STORAGE_KEY) {
         pendingChatRead.current = null;
@@ -27847,11 +28050,14 @@ export function App() {
     if (!id) return;
     const current = id === board.activeSessionId
       ? { quotes: state.quotes.length, attachments: state.pendingAttachments.length } : undefined;
-    return moveLoss(id, current, state.parkedAttachments.map(row => ({
+    // Only the moving chat loses its tray. Other trays stay with their
+    // original workspace, even if the move changes the displayed project.
+    const parked = [...state.parkedAttachments, ...state.inactiveAttachments].filter(row => row.session === id);
+    return moveLoss(id, current, parked.map(row => ({
       session: row.session, quotes: row.quotes?.cards.length ?? 0, attachments: row.files.length,
     })));
   }, [state.moveTarget, board.activeSessionId, state.composerRevision, state.parkedAttachments,
-    state.quotes.length, state.pendingAttachments.length]);
+    state.inactiveAttachments, state.quotes.length, state.pendingAttachments.length]);
   const moveSessionWorkspacePath =
     state.moveTarget === null
       ? ''
@@ -30112,6 +30318,7 @@ export function App() {
         remoteBusy={state.remoteBusy}
         onRefreshRemote={handleRemoteRefresh}
         onStartRemote={handleRemoteStart}
+        onRemoteScreen={handleRemoteScreen}
         onStopRemote={handleRemoteStop}
         onRegenerateRemotePin={handleRemoteRegeneratePin}
         onRemoteTailscaleEnable={handleRemoteTailscaleEnable}
@@ -32369,15 +32576,34 @@ export function App() {
       >
         {state.toasts.map((toast) => {
           const Icon = TOAST_ICONS[toast.kind];
+          const recovery = toast.action?.queueUndo?.recovery;
           return (
             <div
               key={toast.id}
               className={`toast toast-${toast.kind}`}
               role={toast.kind === 'error' ? 'alert' : 'status'}
+              onKeyDownCapture={recovery ? event => {
+                if (event.key !== 'Escape') return;
+                event.preventDefault();
+                event.stopPropagation();
+                if (!event.repeat && !event.nativeEvent.isComposing && event.keyCode !== 229 &&
+                    !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey) dismissToast(toast.id);
+              } : undefined}
             >
               <Icon size={15} aria-hidden="true" />
               <span className="toast-text">{toast.text}</span>
-              {toast.action?.heldUndo ? (
+              {recovery && toast.action ? (
+                <>
+                  {recovery.restore && recovery.revision === state.composerRevision && !state.draft &&
+                    acceptsQueueDraft(state) && (
+                      <HeldControl className="toast-action" aria-label="Restore to composer"
+                        disabled={!queueRemovalAvailable(state)} onClick={recovery.restore}>Restore to composer</HeldControl>
+                    )}
+                  <HeldControl className="toast-action" data-queue-undo={toast.id}
+                    aria-label={toast.action.ariaLabel} disabled={!queueRemovalAvailable(state)}
+                    onClick={toast.action.onClick}>{toast.action.label}</HeldControl>
+                </>
+              ) : toast.action?.heldUndo ? (
                 <HeldControl className="toast-action" data-held-undo={toast.id}
                   aria-label={toast.action.ariaLabel} disabled={!heldUndoAvailable(state)}
                   onKeyDownCapture={event => {
@@ -32405,10 +32631,10 @@ export function App() {
                     if (event.relatedTarget !== toast.action?.terminalLink?.anchor) dismissToast(toast.id);
                   } : undefined}
                   onBlur={toast.action.terminalLink ? () => dismissToast(toast.id) : undefined}
-                  onKeyDown={toast.action.terminalLink || toast.action.queueUndo || toast.action.startupUpdate ? event => {
+                  onKeyDown={toast.action.terminalLink || toast.action.queueUndo || toast.action.heldMove || toast.action.startupUpdate ? event => {
                     if ((event.key === 'Enter' || event.key === ' ') &&
                         (event.repeat || event.nativeEvent.isComposing || event.keyCode === 229)) event.preventDefault();
-                    if (toast.action?.queueUndo && event.key === 'Escape') {
+                    if ((toast.action?.queueUndo || toast.action?.heldMove) && event.key === 'Escape') {
                       event.preventDefault();
                       event.stopPropagation();
                       if (!event.repeat && !event.nativeEvent.isComposing && event.keyCode !== 229) dismissToast(toast.id);

@@ -733,3 +733,23 @@ it('does not restore a prior draft selection or a query after a session mismatch
   expect(one('.find-input, mark')).toBeNull();
   expect(document.activeElement).not.toBe(one('textarea'));
 });
+
+it('keeps WebKit pinch inside the detached chat without scaling its caption buttons or writing preferences', async () => {
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  host.subscribe.mockResolvedValueOnce({ ...data, send_token: SESSION_ID_2 });
+  await mount();
+  const count = host.invoke.mock.calls.length;
+  const pinch = (name: string, scale: number) => act(async () => {
+    const event = Object.assign(new Event('gesture' + name, { bubbles: true, cancelable: true }), { scale });
+    one('.chat-window-log').dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+  });
+  await pinch('start', 1);
+  await pinch('change', 0.89);
+  expect(one('.chat-window-log').style.zoom).toBe('0.9');
+  await pinch('change', 0.99);
+  await pinch('end', 0.99);
+  expect(one('.chat-window-log').style.zoom).toBe('1');
+  expect(one('.display-titlebar').style.zoom).toBeFalsy();
+  expect(host.invoke).toHaveBeenCalledTimes(count);
+});

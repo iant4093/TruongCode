@@ -115,9 +115,14 @@ export class SourceJumpHistory {
   }
 
   destination(files: FileTabs, direction: -1 | 1) {
-    if (!this.owns(files) || this.current?.path !== files.active) return;
-    const target = this.entries[this.index + direction];
-    if (target && files.paths.includes(target.path)) return target;
+    const from = this.current;
+    if (!from || !this.owns(files) || from.path !== files.active || (direction !== -1 && direction !== 1)) return;
+    // Render sees the new tabs before the parent's layout effect prunes
+    // history. Preview that same result without retiring an in-flight read.
+    for (let i = this.index + direction; i >= 0 && i < this.entries.length; i += direction) {
+      const target = this.entries[i];
+      if (files.paths.includes(target.path) && !matches(from, target)) return target;
+    }
   }
 
   atCurrentRead(files: FileTabs, origin: SourceLocator) {
@@ -126,9 +131,12 @@ export class SourceJumpHistory {
   }
 
   begin(files: FileTabs, direction: -1 | 1, origin: SourceLocator): SourceStep | undefined {
+    if (this.pending || !this.atCurrentRead(files, origin)) return;
+    // On activation, make the surviving destination an actual neighbor.
+    this.retain(files);
     const from = this.current;
     const to = this.destination(files, direction);
-    if (this.pending || !from || !to || !this.atCurrentRead(files, origin)) return;
+    if (!from || !to) return;
     const step = Object.freeze({ from, to, direction });
     this.pending = { files, step };
     return step;

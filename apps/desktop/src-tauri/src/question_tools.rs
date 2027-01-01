@@ -268,7 +268,7 @@ impl Tool for QuestionTool {
         }
         let wait = self
             .broker
-            .ask(ctx.session_id, ctx.call_id.clone(), questions.clone())
+            .ask_tool(ctx, questions.clone())
             .map_err(|error| ToolError::Other(error.to_string()))?;
         // Keep the guard alive for the whole wait: if the runner drops this
         // future because the turn was cancelled, `Drop` removes the pending

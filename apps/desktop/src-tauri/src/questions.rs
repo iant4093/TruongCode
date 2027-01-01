@@ -486,7 +486,24 @@ impl QuestionEventSink for NullQuestionSink {
     }
 }
 
+/// Companion payload for an ordinary question. The MCP origin, tool call ID
+/// and any other desktop-only fields are deliberately absent.
+#[derive(Clone, Serialize)]
+pub struct PairedQuestion {
+    pub id: Uuid,
+    pub session_id: Uuid,
+    pub created_at: i64,
+    pub questions: Vec<QuestionPrompt>,
+}
+
+struct PairedSource {
+    cancel: tokio_util::sync::CancellationToken,
+    // Bound once, only when actually offered by the displayed turn.
+    turn: Option<Uuid>,
+}
+
 struct PendingEntry {
+    paired: Option<PairedSource>,
     // Private validation contract, never sent across IPC.
     form: Option<Arc<McpForm>>,
     _wait: crate::activity::Lease,
@@ -617,6 +634,83 @@ impl QuestionBroker {
         questions: Vec<QuestionPrompt>,
         form: Option<Arc<McpForm>>,
     ) -> Result<QuestionWait, QuestionError> {
+        self.enqueue(session_id, call_id, questions, form, None)
+    }
+
+    /// Only the live question tool may register a companion-eligible request.
+    /// Direct callers and MCP forms remain desktop-only.
+    pub(crate) fn ask_tool(
+        self: &Arc<Self>,
+        ctx: &opencode_core::tool::ToolContext,
+        questions: Vec<QuestionPrompt>,
+    ) -> Result<QuestionWait, QuestionError> {
+        self.enqueue(
+            ctx.session_id,
+            ctx.call_id.clone(),
+            questions,
+            None,
+            Some(PairedSource {
+                cancel: ctx.cancel.clone(),
+                turn: None,
+            }),
+        )
+    }
+
+    pub(crate) fn has_tool_question(&self, session_id: Uuid) -> bool {
+        self.lock()
+            .pending
+            .iter()
+            .any(|entry| entry.pending.session_id == session_id && entry.paired.is_some())
+    }
+
+    /// Only the oldest question in this chat is eligible. A reply cannot
+    /// register a new offer or transfer one to a later turn.
+    pub(crate) fn paired_question(
+        &self,
+        session_id: Uuid,
+        turn: Uuid,
+        reply: Option<(Uuid, i64)>,
+    ) -> Option<PairedQuestion> {
+        let mut inner = self.lock();
+        let entry = inner
+            .pending
+            .iter_mut()
+            .find(|entry| entry.pending.session_id == session_id)?;
+        let prompt = &entry.pending;
+        let source = entry.paired.as_mut()?;
+        if entry.form.is_some()
+            || prompt.mcp.is_some()
+            || source.cancel.is_cancelled()
+            || entry
+                .responder
+                .as_ref()
+                .is_none_or(|sender| sender.is_closed())
+        {
+            return None;
+        }
+        if let Some(receipt) = reply {
+            if receipt != (prompt.id, prompt.created_at) || source.turn != Some(turn) {
+                return None;
+            }
+        } else if *source.turn.get_or_insert(turn) != turn {
+            return None;
+        }
+        Some(PairedQuestion {
+            id: prompt.id,
+            session_id,
+            created_at: prompt.created_at,
+            questions: prompt.questions.clone(),
+        })
+    }
+
+    fn enqueue(
+        self: &Arc<Self>,
+        session_id: Uuid,
+        call_id: String,
+        questions: Vec<QuestionPrompt>,
+        form: Option<Arc<McpForm>>,
+        paired: Option<PairedSource>,
+    ) -> Result<QuestionWait, QuestionError> {
         if questions.is_empty() {
             return Err(QuestionError::InvalidAnswer(
                 "a question set must contain at least one question".to_owned(),
@@ -640,6 +734,7 @@ impl QuestionBroker {
         };
         let (sender, receiver) = oneshot::channel();
         inner.pending.push(PendingEntry {
+            paired,
             // Bind the pause to the queue entry before publishing the ID.
             // An answer may race the notification after this lock is released.
             form,
@@ -904,6 +999,63 @@ mod tests {
             multiple: false,
             custom: true,
         }
+    }
+
+    #[test]
+    fn paired_question_requires_an_ordinary_live_tool_offer_for_the_same_turn() {
+        let (broker, _) = broker();
+        let session = Uuid::new_v4();
+        let turn = Uuid::new_v4();
+        let desktop = broker
+            .ask(session, "internal".into(), vec![prompt("Internal")])
+            .unwrap();
+        let form=Arc::new(McpForm::from_request(McpFormOrigin{
+            server:"docs".into(),tool:"lookup".into(),transport:opencode_integrations::mcp::McpTransport::Stdio
+        },&serde_json::json!({"message":"Continue?", "requestedSchema":{"type":"object","properties":{}}})).unwrap());
+        let mcp = broker
+            .begin(
+                session,
+                "mcp".to_owned(),
+                vec![prompt("Desktop form")],
+                Some(form),
+            )
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let live = broker
+            .enqueue(
+                session,
+                "ordinary".into(),
+                vec![prompt("Ordinary")],
+                None,
+                Some(PairedSource {
+                    cancel: cancel.clone(),
+                    turn: None,
+                }),
+            )
+            .unwrap();
+        assert!(broker.paired_question(session, turn, None).is_none());
+        assert!(broker.abandon(desktop.id()));
+        assert!(broker.paired_question(session, turn, None).is_none());
+        assert!(broker.abandon(mcp.id()));
+        let expected = broker.pending().remove(0);
+        let receipt = Some((live.id(), expected.created_at));
+        // No submission before an actual offer, even with the right id.
+        assert!(broker.paired_question(session, turn, receipt).is_none());
+        assert!(broker.paired_question(Uuid::new_v4(), turn, None).is_none());
+        let shown = broker.paired_question(session, turn, None).unwrap();
+        assert_eq!(shown.id, live.id());
+        assert_eq!(shown.questions, expected.questions);
+        assert!(broker
+            .paired_question(session, Uuid::new_v4(), None)
+            .is_none());
+        assert!(broker
+            .paired_question(session, Uuid::new_v4(), receipt)
+            .is_none());
+        assert!(broker.paired_question(session, turn, receipt).is_some());
+        cancel.cancel();
+        assert!(broker.paired_question(session, turn, receipt).is_none());
+        assert!(broker.paired_question(session, turn, None).is_none());
+        assert!(broker.abandon(live.id()));
     }
 
     fn broker() -> (Arc<QuestionBroker>, Arc<RecordingSink>) {

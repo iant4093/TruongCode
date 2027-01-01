@@ -87,6 +87,7 @@ export function SettingsWindow() {
   const [destination, setDestination] = useState<SettingsTabId>('preferences');
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
+  const [stoppingGestures, setStoppingGestures] = useState(false);
   const pending = useRef<Change | null>(null);
   const buttons = useRef<(HTMLButtonElement | null)[]>([]);
 
@@ -96,10 +97,15 @@ export function SettingsWindow() {
     const current = request?.queued?.zoom ?? request?.patch.zoom ?? prefs.zoom;
     const zoom = nextInterfaceZoom(current, direction);
     if (zoom !== current) change({ zoom });
-  }, { enabled: !!prefs && !error, keyboard: true });
+  }, { enabled: !!prefs && !error, keyboard: true, gestures: !!prefs?.pinchZoom && !stoppingGestures });
 
   function openInWorkbench() {
     void settingsWindowAction({ type: 'open', tab: destination }).catch(() => setError(disconnected));
+  }
+
+  function finishSaving() {
+    setSaving(false);
+    setStoppingGestures(false);
   }
 
   function change(patch: Partial<DisplayPrefs>) {
@@ -107,6 +113,8 @@ export function SettingsWindow() {
       setError('This display option is unavailable. Retry to reload the saved settings.');
       return;
     }
+    // Don't queue a zoom behind a click that just disabled gestures.
+    if (patch.pinchZoom === false) setStoppingGestures(true);
     // Serialize edits and send only touched fields. Changes to other display
     // options in the workbench can arrive between two clicks here.
     if (pending.current) {
@@ -117,7 +125,7 @@ export function SettingsWindow() {
       if (pending.current !== changeRequest) return;
       window.clearTimeout(changeRequest.timeout);
       pending.current = null;
-      setSaving(false);
+      finishSaving();
       setError(disconnected);
     };
     const changeRequest: Change = { patch, timeout: window.setTimeout(failed, 5000) };
@@ -135,7 +143,7 @@ export function SettingsWindow() {
       window.clearTimeout(timer);
       if (pending.current) window.clearTimeout(pending.current.timeout);
       pending.current = null;
-      setSaving(false);
+      finishSaving();
       setPrefs(null);
       setError(disconnected);
     };
@@ -154,7 +162,7 @@ export function SettingsWindow() {
           if (!request) return;
           window.clearTimeout(request.timeout);
           pending.current = null;
-          setSaving(false);
+          finishSaving();
           if (!matchesDisplay(update.preferences, request.patch)) {
             setError('The workbench did not save that change. Check the current value and retry.');
           } else if (request.queued) change(request.queued);
@@ -189,7 +197,7 @@ export function SettingsWindow() {
             <span>{error}</span>
             <button type="button" className="button" onClick={() => {
               setPrefs(null);
-              setSaving(false);
+              finishSaving();
               setError('');
               retry((count) => count + 1);
             }}>Retry connection</button>

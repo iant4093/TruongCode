@@ -111,6 +111,7 @@ mod language_servers;
 pub(crate) mod markdown_export;
 pub(crate) mod opencode_export;
 pub(crate) mod opencode_settings;
+mod paired_question;
 mod permission_feedback;
 mod picker_owner;
 pub use picker_owner::PickerTarget;

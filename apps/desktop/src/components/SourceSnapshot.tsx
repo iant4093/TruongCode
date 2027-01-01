@@ -10,6 +10,7 @@ import { DockFileTabs, type DockFiles } from './DockFileTabs';
 import { FileFindBar, FileFindButton, useFileFind } from './FileFindBar';
 import { useSourceLineJump } from './SourceLineJump';
 import type { OutlineJump } from './FileOutline';
+import type { SourcePoint } from '../lib/sourceJumpHistory';
 
 export interface SnapshotFindHandle {
   snapshot: FileSnapshot;
@@ -37,6 +38,7 @@ export function SourceSnapshot({ snapshot, files, keymap, findRef, active, showT
   wrapLines: wrap, onWrapLinesChange }: SnapshotProps) {
   const panel = useRef<HTMLElement>(null);
   const opener = useRef<HTMLButtonElement>(null);
+  const captureLocation = useRef<() => SourcePoint | undefined>(null);
   const [jump, setJump] = useState<OutlineJump>();
   function current() {
     return !!panel.current?.isConnected && active() && windowVisible() &&
@@ -130,13 +132,20 @@ export function SourceSnapshot({ snapshot, files, keymap, findRef, active, showT
           if (line === null) return;
           const root = panel.current.querySelector<HTMLElement>('.file-viewer-code');
           const selected = root && selectedSourceRange(root);
-          if (selected) reopen(line, { snapshot, first: selected.anchor, last: selected.focus });
+          if (selected) return reopen(line, { snapshot, first: selected.anchor, last: selected.focus });
+          const point = captureLocation.current?.();
+          // Keep the ordinary viewport fallback separate. Only a fresh,
+          // matching read may carry the more precise destination.
+          if (point) reopen(line, {
+            snapshot, first: point.line, last: point.endLine ?? point.line, column: point.column,
+          });
           else reopen(line);
         }}><Maximize2 size={14} aria-hidden="true" /></button>
     </header>
     <FileFindBar find={find} />
     {lineJump.field}
     <FileSource file={snapshot.file} wrapLines={wrap} initialLine={snapshot.line} passiveJump
+      initialColumn={snapshot.column} initialEndLine={snapshot.endLine} captureLocation={captureLocation}
       find={find.position} symbolJump={jump} currentSource={current} />
   </section>;
 }

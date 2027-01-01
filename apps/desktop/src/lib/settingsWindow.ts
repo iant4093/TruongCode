@@ -8,7 +8,7 @@ import { SETTINGS_TABS, type SettingsTabId } from './settings';
 // Never send that record (or a copy with selected fields removed) to a child.
 const DISPLAY_FIELDS = [
   ...DETAIL_KEYS,
-  'colorScheme', 'themePreset', 'uiFont', 'codeFont', 'textRendering', 'zoom', 'reduceMotion', 'screenReader',
+  'colorScheme', 'themePreset', 'uiFont', 'codeFont', 'textRendering', 'zoom', 'pinchZoom', 'reduceMotion', 'screenReader',
   'timelineWidth', 'highReadability', 'turnTokens', 'wrapCodeBlocks', 'wrapFileLines', 'wrapProseLines', 'foldUserMessages', 'scrollToBottomOnSubmit',
   'rememberTranscriptPosition', 'findPreviews', 'interfaceLayout', 'inboxNeedsAttentionOnly', 'sidebarVisible', 'rememberChatPanels',
 ] as const satisfies readonly (keyof UiPreferences)[];

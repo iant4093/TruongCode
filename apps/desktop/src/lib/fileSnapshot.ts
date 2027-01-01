@@ -2,6 +2,8 @@ import { validNativeTicket, type WorkspaceFileContent } from '../contract';
 import { isMediaPreviewKind, previewKindByExtension, type FilePreviewKind } from './fileKind';
 import { completeFileText, filePaths, matchesFileLabel } from './filePathCopy';
 import { requestedSourceLine } from './sourceRanges';
+import type { SourcePoint } from './sourceJumpHistory';
+import { splitFileLines } from './files';
 import { validTabPath } from './fileTabs';
 import type { TreePosition } from './fileTree';
 
@@ -14,9 +16,8 @@ export interface DockTreePosition extends TreePosition {
   readonly unpaged?: true;
 }
 
-export interface FileSnapshot {
+export interface FileSnapshot extends SourcePoint {
   file: WorkspaceFileContent;
-  line: number;
 }
 
 /** The identity of this object, not the path, determines which request may
@@ -75,18 +76,25 @@ export interface SnapshotSelection {
   snapshot: FileSnapshot;
   first: number;
   last: number;
+  column?: number;
+}
+
+export function validSnapshotColumn(text: string | undefined, column: number) {
+  return text !== undefined && Number.isSafeInteger(column) && column > 0 &&
+    column <= text.length && !/[\uDC00-\uDFFF]/.test(text.charAt(column - 1));
 }
 
 /** A highlight may follow a selection into the viewer only after the normal
  * foreground read confirms the exact complete source and revision. */
 export function matchesSnapshotSelection(
-  workspace: string, file: WorkspaceFileContent, { snapshot, first, last }: SnapshotSelection,
+  workspace: string, file: WorkspaceFileContent, { snapshot, first, last, column }: SnapshotSelection,
 ): boolean {
   const original = snapshot.file;
-  return file.path === original.path && file.mtime_ms === original.mtime_ms &&
-    file.size === original.size && file.content === original.content &&
-    Number.isSafeInteger(first) && Number.isSafeInteger(last) && first > 0 && last >= first &&
-    last <= snapshotLineCount(original.content) && !!sourceFromRead(workspace, original.path, file);
+  if (file.path !== original.path || file.mtime_ms !== original.mtime_ms ||
+      file.size !== original.size || file.content !== original.content ||
+      !Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first <= 0 || last < first ||
+      last > snapshotLineCount(original.content) || !sourceFromRead(workspace, original.path, file)) return false;
+  return column === undefined || (first === last && validSnapshotColumn(splitFileLines(file.content)[first - 1], column));
 }
 
 /** Transfer a visual location only. Never use rendered text as file contents,

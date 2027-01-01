@@ -38722,6 +38722,7 @@ mod open_in;
 mod open_in_project;
 mod opencode_export;
 mod opencode_settings;
+mod paired_question;
 mod permission_feedback;
 mod permission_settings;
 mod picker_owner;

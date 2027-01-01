@@ -65,7 +65,10 @@ it('indexes only the three display panels and hides Sidebar in the top layout', 
     expect(display(term)).toEqual([hit]);
     expect(paletteSettings(term)).toEqual([hit]);
   }
-  expect(display('appearance')).toHaveLength(8);
+  expect(display('appearance').map(hit => hit.label)).toEqual([
+    'Color scheme', 'Theme preset', 'UI Font', 'Code Font', 'Text rendering',
+    'Zoom', 'Pinch and wheel zoom', 'Reduce motion', 'Screen reader',
+  ]);
   expect(display('timeline width')[0].label).toBe('Timeline width');
   expect(display('Ｃｏｄｅ ｆｏｎｔ')[0].label).toBe('Code Font');
   for (const query of ['credential', 'shortcut', 'terminal', 'mcp', 'editor cursor', 'snooze', 'tray', 'secrets']) {
@@ -81,5 +84,21 @@ it('finds installed language formatters through both settings and the command pa
   for (const program of ['clang-format', 'ktlint', 'terraform', 'ocamlformat', 'nixfmt', 'oxfmt']) {
     expect(searchSettings(program).flat()).toEqual([hit]);
     expect(paletteSettings('settings ' + program)).toContainEqual(hit);
+  }
+});
+
+it('finds the remote display request from Settings and quick switch', () => {
+  const server = { tab: 'server', label: 'Server', group: 'Server' };
+  for (const query of ['keep screen active', 'remote control', 'pairing sleep', 'display awake']) {
+    expect(searchSettings(query).flat()).toContainEqual(server);
+    expect(paletteSettings('settings ' + query)).toContainEqual(server);
+  }
+});
+
+it('points gesture searches to the zoom toggle in Appearance', () => {
+  const item = { tab: 'appearance', group: 'Appearance', label: 'Pinch and wheel zoom' };
+  for (const query of ['pinch zoom', 'ctrl wheel', 'trackpad', 'touchpad zoom']) {
+    expect(searchSettings(query).flat()).toContainEqual(item);
+    expect(paletteSettings('settings ' + query)).toContainEqual(item);
   }
 });

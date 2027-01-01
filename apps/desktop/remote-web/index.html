@@ -300,6 +300,7 @@
                 ></textarea>
                 <div class="composer-row">
                   <div class="composer-status">
+                    <button type="button" id="questionBtn" class="button" aria-haspopup="dialog" aria-controls="questionOverlay" aria-expanded="false" hidden>Answer question</button>
                     <span id="composerWorking" class="composer-working" hidden><span class="pulse-dot" aria-hidden="true"></span><span id="composerWorkingText">Working…</span></span>
                     <span id="composerHint" class="composer-hint desktop-only">Enter to send · Shift+Enter for a new line</span>
                   </div>
@@ -363,6 +364,30 @@
             </button>
           </div>
           <p class="permission-foot" id="permissionFoot">Allow once runs this action now. Always allow remembers this target for the project. Nothing runs until you choose.</p>
+        </div>
+      </div>
+
+      <!-- A question never interrupts typing. Open it from the current chat. -->
+      <div id="questionOverlay" class="overlay sheet-overlay" hidden>
+        <div class="sheet question-sheet" role="dialog" aria-modal="true" aria-labelledby="questionTitle" tabindex="-1">
+          <div class="sheet-grab" aria-hidden="true"></div>
+          <header class="sheet-head">
+            <h2 id="questionTitle">Answer question</h2>
+            <button type="button" id="questionCloseBtn" class="icon-button" aria-label="Close questions">
+              <svg class="icon" aria-hidden="true"><use href="#i-x" /></svg>
+            </button>
+          </header>
+          <div class="sheet-body" id="questionBody" tabindex="0" role="region" aria-labelledby="questionTitle">
+            <div id="questionFields"></div>
+            <p id="questionConfirm" hidden>The agent will continue without any of these answers.</p>
+            <div id="questionError" class="form-error" role="alert" tabindex="-1" hidden></div>
+            <div class="question-actions">
+              <button type="button" class="button" id="questionSkip">Skip…</button>
+              <button type="button" class="button button-primary" id="questionSubmit">Send answers</button>
+              <button type="button" class="button" id="questionBack" hidden>Back</button>
+              <button type="button" class="button button-primary" id="questionSkipConfirm" hidden>Skip questions</button>
+            </div>
+          </div>
         </div>
       </div>
 

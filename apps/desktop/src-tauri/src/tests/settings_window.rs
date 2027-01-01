@@ -5,7 +5,7 @@ use tauri::{ipc::InvokeResponseBody, EventTarget};
 fn display() -> Value {
     json!({
         "colorScheme":"dark","themePreset":"default","uiFont":"system","codeFont":"system",
-        "textRendering":"default","zoom":100,"reduceMotion":"system","screenReader":"auto","timelineWidth":"focused",
+        "textRendering":"default","zoom":100,"pinchZoom":true,"reduceMotion":"system","screenReader":"auto","timelineWidth":"focused",
         "highReadability":false,"wrapCodeBlocks":false,"wrapFileLines":true,"wrapProseLines":false,"foldUserMessages":false,
         "timelineShell":"expanded","timelineEdits":"separate","timelineReasoning":"grouped",
         "timelineWorkers":"grouped","timelineNotices":"hidden","timelineTools":"separate",
@@ -106,6 +106,9 @@ async fn isolated_settings_window_reuses_one_child_and_the_live_workbench_channe
     submit(remember.clone()).unwrap();
     assert_eq!(receive(), ("main".to_owned(), 11, remember));
     for enabled in [true, false] {
+        let pinch = json!({"type":"change","patch":{"pinchZoom":enabled}});
+        submit(pinch.clone()).unwrap();
+        assert_eq!(receive(), ("main".to_owned(), 11, pinch));
         let readable = json!({"type":"change","patch":{"highReadability":enabled}});
         submit(readable.clone()).unwrap();
         assert_eq!(receive(), ("main".to_owned(), 11, readable));
@@ -151,6 +154,9 @@ async fn isolated_settings_window_reuses_one_child_and_the_live_workbench_channe
         json!({"type":"change","patch":{"wrapProseLines":"true"}}),
         json!({"type":"change","patch":{"wrapProseLines":1}}),
         json!({"type":"change","patch":{"wrapFileLines":false,"wrapProseLines":null}}),
+        json!({"type":"change","patch":{"pinchZoom":"true"}}),
+        json!({"type":"change","patch":{"pinchZoom":0}}),
+        json!({"type":"change","patch":{"pinchZoom":true,"providerKey":"private"}}),
         json!({"type":"change","patch":{"rememberTranscriptPosition":"true"}}),
         json!({"type":"change","patch":{"rememberTranscriptPosition":{"turn":"private"}}}),
         json!({"type":"change","patch":{"timelineShell":1}}),
@@ -174,7 +180,10 @@ async fn isolated_settings_window_reuses_one_child_and_the_live_workbench_channe
     extra["latestDraft"] = json!("private");
     assert!(sync(extra).is_err());
     let mut missing = display();
-    assert_eq!(missing.as_object().unwrap().len(), 29);
+    assert_eq!(missing.as_object().unwrap().len(), 30);
+    let mut without_pinch = display();
+    without_pinch.as_object_mut().unwrap().remove("pinchZoom");
+    assert!(sync(without_pinch).is_err());
     let mut without_attention = display();
     without_attention
         .as_object_mut()
@@ -247,6 +256,7 @@ async fn even_local_child_webviews_cannot_invoke_workbench_commands_or_plugins()
             "read_user_draft",
             "read_chat_recording",
             "remote_start",
+            "remote_set_screen_active",
             "resolve_permission",
             "open_settings_window",
             "sync_settings_window",

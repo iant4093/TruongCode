@@ -5158,6 +5158,8 @@ export interface RemoteStatus {
   mdns: RemoteMdnsStatus;
   tailscale: RemoteTailscaleStatus;
   pairedClients: number;
+  screenRevision: string | null;
+  keepScreenActive: boolean;
   lastError: string | null;
 }
 
@@ -5169,6 +5171,10 @@ export function getRemoteStatus(): Promise<RemoteStatus> {
 
 export function startRemote(port?: number | null): Promise<RemoteStatus> {
   return invoke<RemoteStatus>('remote_start', { port: port ?? null });
+}
+
+export function setRemoteScreenActive(revision: string, enable: boolean): Promise<RemoteStatus> {
+  return invoke<RemoteStatus>('remote_set_screen_active', { revision, enable });
 }
 
 export function stopRemote(): Promise<RemoteStatus> {

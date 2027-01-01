@@ -7,6 +7,7 @@ import type { WorkspaceFileContent } from '../contract';
 import { searchFile } from '../lib/fileSearch';
 import { pendingSourceReturn, sourceLayout } from '../lib/sourceViewport';
 import type { SourceEscape } from '../lib/fileViewerKeys';
+import type { SourcePoint } from '../lib/sourceJumpHistory';
 import { effectiveKeymap, resolveKeymapAction } from '../lib/keymap';
 import { sourceFingerprint } from '../lib/sourceComments';
 import { FLAT_SOURCE_LINES, SOURCE_GROUP_SIZE, visibleSourceLine } from '../lib/sourceRanges';
@@ -97,6 +98,55 @@ it('locates the visible source page through compact offscreen runs without walki
   expect(visibleSourceLine(code, total)).toBe(center);
   active.dataset.sourceFirst = '0';
   expect(visibleSourceLine(code, total)).toBeNull();
+});
+
+it.each(['visible', 'gutter', 'away', 'passive', 'retired', 'hidden', 'replaced'])(
+  'captures only the visible start of the live Find occurrence for a snapshot (%s)', mode => {
+    const source = { ...file, content: '🕊 search search' };
+    const hits = searchFile([source.content], 'search');
+    const capture = { current: null as (() => SourcePoint | undefined) | null };
+    let current = true;
+    act(() => root.render(createElement(FileSource, {
+      file: source, context, currentSource: () => current, captureLocation: capture,
+      find: { hits, current: 1, passive: mode === 'passive' },
+    })));
+    const frame = container.querySelector<HTMLElement>('.file-viewer-code-wrap')!;
+    frame.getBoundingClientRect = () => new DOMRect(20, 40, 300, 100);
+    line(1).getBoundingClientRect = () => new DOMRect(20, 40, 50, 20);
+    if (mode === 'retired') current = false;
+    if (mode === 'hidden') frame.hidden = true;
+    if (mode === 'replaced') line(1).parentElement!.dataset.line = '2';
+    const original = Object.getOwnPropertyDescriptor(Range.prototype, 'getBoundingClientRect');
+    Object.defineProperty(Range.prototype, 'getBoundingClientRect', {
+      configurable: true, value: () => new DOMRect(mode === 'gutter' ? 35 : 120, mode === 'away' ? 150 : 70, 12, 18),
+    });
+    try {
+      expect(capture.current?.()).toEqual(mode === 'visible' ? { line: 1, column: 11 } : undefined);
+      expect(add).not.toHaveBeenCalled();
+    } finally {
+      if (original) Object.defineProperty(Range.prototype, 'getBoundingClientRect', original);
+      else Reflect.deleteProperty(Range.prototype, 'getBoundingClientRect');
+    }
+  },
+);
+
+it('retains only the visible linked or selected range when switching source surfaces', () => {
+  const capture = { current: null as (() => SourcePoint | undefined) | null };
+  act(() => root.render(createElement(FileSource, {
+    file, context, initialLine: 2, initialEndLine: 4, captureLocation: capture,
+  })));
+  const frame = container.querySelector<HTMLElement>('.file-viewer-code-wrap')!;
+  frame.getBoundingClientRect = () => new DOMRect(0, 0, 480, 160);
+  for (let n = 1; n <= 5; n++) {
+    line(n).parentElement!.getBoundingClientRect = () => new DOMRect(0, n * 20 - frame.scrollTop, 480, 20);
+  }
+  expect(capture.current?.()).toEqual({ line: 2, endLine: 4 });
+  act(() => line(5).click());
+  act(() => { line(4).dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true })); });
+  expect(capture.current?.()).toEqual({ line: 4, endLine: 5 });
+  frame.scrollTop = 130;
+  expect(capture.current?.()).toBeUndefined();
+  expect(add).not.toHaveBeenCalled();
 });
 
 it('retains only a confirmed plain line on the current read, retiring it on selection or symbol navigation', async () => {

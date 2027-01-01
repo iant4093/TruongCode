@@ -52,6 +52,9 @@ use crate::app::{
     TitleTarget, PAIRED_ACTION_CHANGED, PAIRED_PROMPT_CHANGED, WORKER_TRANSCRIPT,
 };
 use crate::dto::{PickerReceipt, SendPromptResult};
+use crate::questions::{PairedQuestion, QuestionAnswerInput};
+
+mod question;
 
 pub const DEFAULT_PORT: u16 = 38421;
 pub const COOKIE_NAME: &str = "truongcode_remote";
@@ -86,6 +89,20 @@ pub trait RemoteBackend: Send + Sync {
     fn snapshot<'a>(&'a self) -> BoxFut<'a, Value>;
     fn home_overview<'a>(&'a self) -> BoxFut<'a, Value>;
     fn pending_permissions<'a>(&'a self) -> BoxFut<'a, Vec<Value>>;
+    /// Hosts without a live ordinary question source offer no remote review.
+    fn pending_question<'a>(&'a self, _target: PairedAction) -> BoxFut<'a, Option<PairedQuestion>> {
+        Box::pin(async { Ok(None) })
+    }
+    /// None represents an explicit skip, never an omitted answer field.
+    fn reply_question<'a>(
+        &'a self,
+        _target: PairedAction,
+        _id: Uuid,
+        _created_at: i64,
+        _answers: Option<Vec<QuestionAnswerInput>>,
+    ) -> BoxFut<'a, bool> {
+        Box::pin(async { Ok(false) })
+    }
     fn send_prompt<'a>(
         &'a self,
         prompt: String,
@@ -145,6 +162,21 @@ impl RemoteBackend for AppRuntime {
         Box::pin(async move {
             let home = self.home_overview().await?;
             serde_json::to_value(home).map_err(|error| format!("failed to encode home: {error}"))
+        })
+    }
+    fn pending_question<'a>(&'a self, target: PairedAction) -> BoxFut<'a, Option<PairedQuestion>> {
+        Box::pin(async move { Ok(self.paired_question(&target).await) })
+    }
+    fn reply_question<'a>(
+        &'a self,
+        target: PairedAction,
+        id: Uuid,
+        created_at: i64,
+        answers: Option<Vec<QuestionAnswerInput>>,
+    ) -> BoxFut<'a, bool> {
+        Box::pin(async move {
+            self.resolve_paired_question(&target, id, created_at, answers.as_deref())
+                .await
         })
     }
     fn pending_permissions<'a>(&'a self) -> BoxFut<'a, Vec<Value>> {
@@ -589,6 +621,40 @@ pub(crate) fn redact_remote_image_parts(snapshot: &mut Value) {
     }
 }
 
+/// Raw answers belong to the local transcript. A paired client needs the
+/// status, never the tool's copy of the user's free-form response. Match the
+/// result itself, since old imports can reuse call IDs and vary by role.
+fn hide_question_replies(snapshot: &mut Value) {
+    let Some(messages) = snapshot.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for row in messages {
+        let Some(parts) = row.get_mut("parts").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for part in parts {
+            if part.get("type").and_then(Value::as_str) == Some("tool_result")
+                && part
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| {
+                        [
+                            crate::QUESTION_TOOL_NAME,
+                            "AskUserQuestion",
+                            "ask_user_question",
+                        ]
+                        .iter()
+                        .any(|alias| name.trim().eq_ignore_ascii_case(alias))
+                    })
+            {
+                if let Some(output) = part.get_mut("output") {
+                    *output = json!("[Question response hidden on paired devices]");
+                }
+            }
+        }
+    }
+}
+
 fn with_cookie(mut response: Response, cookie: &str) -> Response {
     if let Ok(value) = HeaderValue::from_str(cookie) {
         response.headers_mut().insert(header::SET_COOKIE, value);
@@ -624,11 +690,12 @@ impl RemoteContext {
     }
 
     async fn state_response(&self) -> ApiResult {
-        let snapshot = self
+        let mut snapshot = self
             .backend
             .snapshot()
             .await
             .map_err(ApiError::from_backend)?;
+        hide_question_replies(&mut snapshot);
         let home = self
             .backend
             .home_overview()
@@ -639,11 +706,20 @@ impl RemoteContext {
             .pending_permissions()
             .await
             .map_err(ApiError::from_backend)?;
-        Ok(Json(json!({
+        let question = if pending.is_empty() {
+            question::visible(self, &snapshot).await
+        } else {
+            None
+        };
+        let mut response = json!({
             "snapshot": snapshot,
             "home": home,
             "pendingPermissions": pending,
-        })))
+        });
+        if let Some(question) = question {
+            response["pendingQuestion"] = json!(question);
+        }
+        Ok(Json(response))
     }
 }
 
@@ -1400,6 +1476,10 @@ pub fn build_router(ctx: Arc<RemoteContext>) -> Router {
         .route("/api/prompt", post(post_prompt))
         .route("/api/cancel", post(post_cancel))
         .route("/api/permission", post(post_permission))
+        .route(
+            "/api/question",
+            post(question::respond).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
         .route("/api/session/open", post(post_session_open))
         .route("/api/session/new", post(post_session_new))
         .route("/api/session/rename", post(post_session_rename))
@@ -1848,6 +1928,10 @@ pub struct RemoteStatus {
     pub mdns: RemoteMdnsStatus,
     pub tailscale: RemoteTailscaleStatus,
     pub paired_clients: usize,
+    /// Desktop-only revision of this server's display request. Replaced on
+    /// restart or a successful change so delayed gestures cannot switch it.
+    pub screen_revision: Option<Uuid>,
+    pub keep_screen_active: bool,
     pub last_error: Option<String>,
 }
 
@@ -2345,6 +2429,8 @@ fn build_urls(
 
 struct RunningServer {
     port: u16,
+    screen_revision: Uuid,
+    screen_hold: Option<crate::activity::ScreenHold>,
     auth: Arc<RemoteAuth>,
     mdns: MdnsHandle,
     shutdown: Option<watch::Sender<bool>>,
@@ -2362,6 +2448,21 @@ struct RemoteInner {
     lan_ip: Option<String>,
     /// Result of the last LAN `/api/health` self-check.
     lan_check: RemoteLanStatus,
+}
+
+impl RemoteInner {
+    fn screen_target(
+        &mut self,
+        revision: Uuid,
+        enable: bool,
+    ) -> Result<&mut RunningServer, String> {
+        self.running
+            .as_mut()
+            .filter(|active| {
+                active.screen_revision == revision && active.screen_hold.is_some() != enable
+            })
+            .ok_or_else(|| "Remote control changed. Refresh its status and try again.".to_owned())
+    }
 }
 
 struct BoundListeners {
@@ -2510,6 +2611,8 @@ impl RemoteControl {
                 mdns: mdns_status,
                 tailscale,
                 paired_clients: running.auth.paired_clients(),
+                screen_revision: Some(running.screen_revision),
+                keep_screen_active: running.screen_hold.is_some(),
                 last_error: inner.last_error.clone(),
             }
         } else {
@@ -2529,6 +2632,8 @@ impl RemoteControl {
                 },
                 tailscale,
                 paired_clients: 0,
+                screen_revision: None,
+                keep_screen_active: false,
                 last_error: inner.last_error.clone(),
             }
         }
@@ -2632,6 +2737,8 @@ impl RemoteControl {
         let (lan_ip, lan_check) = probe_lan_status(bound_port).await;
         inner.running = Some(RunningServer {
             port: bound_port,
+            screen_revision: Uuid::new_v4(),
+            screen_hold: None,
             auth,
             mdns,
             shutdown: Some(shutdown_tx),
@@ -2667,6 +2774,8 @@ impl RemoteControl {
         let Some(mut running) = inner.running.take() else {
             return;
         };
+        // Release before potentially slow network and mDNS cleanup.
+        running.screen_hold.take();
         running.auth.revoke_all_sessions();
         if let Some(sender) = running.shutdown.take() {
             let _ = sender.send(true);
@@ -2703,6 +2812,29 @@ impl RemoteControl {
                 inner.last_error = Some("Remote control cleanup was interrupted.".to_owned());
             }
         }
+    }
+
+    async fn set_screen_active(
+        &self,
+        revision: Uuid,
+        enable: bool,
+        acquire: impl Future<Output = Result<crate::activity::ScreenHold, String>>,
+    ) -> Result<RemoteStatus, String> {
+        let hold = if enable {
+            // Main-thread exit also takes the server mutex. Never hold it
+            // while awaiting a UI-thread operation.
+            self.inner.lock().await.screen_target(revision, enable)?;
+            Some(acquire.await?)
+        } else {
+            None
+        };
+        {
+            let mut inner = self.inner.lock().await;
+            let running = inner.screen_target(revision, enable)?;
+            running.screen_hold = hold;
+            running.screen_revision = Uuid::new_v4();
+        }
+        Ok(self.status().await)
     }
 
     /// Rotate the six-digit pairing PIN and revoke all paired client sessions.
@@ -2819,6 +2951,18 @@ pub async fn remote_stop(
 }
 
 #[tauri::command]
+pub async fn remote_set_screen_active<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    control: TauriState<'_, Arc<RemoteControl>>,
+    revision: Uuid,
+    enable: bool,
+) -> Result<RemoteStatus, String> {
+    control
+        .set_screen_active(revision, enable, crate::activity::request_screen(app))
+        .await
+}
+
+#[tauri::command]
 pub async fn remote_regenerate_pin(
     control: TauriState<'_, Arc<RemoteControl>>,
 ) -> Result<RemoteStatus, String> {
@@ -2848,7 +2992,7 @@ pub async fn remote_tailscale_refresh(
 
 #[cfg(test)]
 #[path = "remote_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod windows_lan_tests {

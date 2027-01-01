@@ -16,7 +16,7 @@ const CLOSED: &str = "The settings window is closed.";
 const FAILED: &str = "Could not reach the settings window. Reopen it from the workbench.";
 const INVALID: &str = "Invalid settings window request.";
 const DENIED: &str = "This command is unavailable from this window.";
-const PREFERENCE_COUNT: usize = 29;
+const PREFERENCE_COUNT: usize = 30;
 
 fn valid_value(key: &str, value: &Value) -> bool {
     let one_of = |values: &[&str]| value.as_str().is_some_and(|s| values.contains(&s));
@@ -38,6 +38,7 @@ fn valid_value(key: &str, value: &Value) -> bool {
         }
         "interfaceLayout" => one_of(&["side", "top", "inbox"]),
         "highReadability"
+        | "pinchZoom"
         | "wrapCodeBlocks"
         | "wrapFileLines"
         | "wrapProseLines"

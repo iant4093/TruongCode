@@ -2971,3 +2971,123 @@ it('refines a multilingual queue phrase without changing either the row or the a
   expect(field().value).toBe('Working 🪴');
   expect(sends()).toEqual([]);
 });
+
+const copyRemoved = () => get('[aria-label="Copy removed text"]');
+const restoreRemoved = () => get('[aria-label="Restore to composer"]');
+const activateRemoved = (button: HTMLElement) => act(async () => { button.focus(); button.click(); });
+
+async function failQueueUndo(clear = false, typed = '') {
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  await mount();
+  await take('Original queued');
+  await take('Second queued');
+  await click(get(clear ? '[aria-label="Clear queued prompts"]' : '[aria-label="Remove queued prompt 1"]'));
+  if (typed) await edit(typed);
+  const set = Storage.prototype.setItem;
+  const fail = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, key, value) {
+    if (key === FOLLOWUPS_STORAGE_KEY) throw new DOMException('Synthetic quota', 'QuotaExceededError');
+    return set.call(this, key, value);
+  });
+  await activateRemoved(get('[data-queue-undo]'));
+  fail.mockRestore();
+  expect(queued().map(row => row.text)).toEqual(clear ? [] : ['Second queued']);
+  expect(sends()).toEqual([]);
+  expect(field().value).toBe(typed);
+  expect(host.textContent).not.toContain('Original queued');
+  expect(Object.values(localStorage).some(value => value.includes('Original queued'))).toBe(false);
+  expect(document.activeElement).toBe(copyRemoved());
+}
+
+it('keeps ordinary Undo exact and paused without offering removed text recovery', async () => {
+  await mount();
+  await take('Original queued');
+  await take('Second queued');
+  await click(get('[aria-label="Remove queued prompt 1"]'));
+  await click(get('[data-queue-undo]'));
+  expect(queued().map(row => row.text)).toEqual(['Original queued', 'Second queued']);
+  expect(host.textContent).toContain('Queue restored and paused');
+  expect(restoreRemoved()).toBeNull();
+  expect(copyRemoved()).toBeNull();
+  expect(sends()).toEqual([]);
+});
+
+it('offers explicit composer recovery after failed Undo without sending the remaining row', async () => {
+  await failQueueUndo();
+  const oldCopy = copyRemoved();
+  await activateRemoved(restoreRemoved());
+  expect(field().value).toBe('Original queued');
+  expect(loadDrafts()[draftStorageKey(SESSION_ID)]).toBe('Original queued');
+  expect(document.activeElement).toBe(field());
+  expect(copyRemoved()).toBeNull();
+  expect(restoreRemoved()).toBeNull();
+  expect(oldCopy.isConnected).toBe(false);
+  await finishRun();
+  expect(queued().map(row => row.text)).toEqual(['Second queued']);
+  expect(sends()).toEqual([]);
+});
+
+it.each([true, false])('copies removed text only on request after failed Undo, clear all %s', async clear => {
+  const copy = vi.fn(async (_text: string) => {});
+  const original = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: copy } });
+  try {
+    await failQueueUndo(clear, clear ? '' : 'New draft');
+    expect(restoreRemoved()).toBeNull();
+    expect(copy).not.toHaveBeenCalled();
+    const button = copyRemoved();
+    await activateRemoved(button);
+    await activateRemoved(button);
+    expect(copy.mock.calls).toEqual([[clear ? 'Original queued\n\nSecond queued' : 'Original queued']]);
+    expect(copyRemoved()).toBeNull();
+    expect(field().value).toBe(clear ? '' : 'New draft');
+    await finishRun();
+    expect(queued().map(row => row.text)).toEqual(clear ? [] : ['Second queued']);
+    expect(sends()).toEqual([]);
+  } finally {
+    if (original) Object.defineProperty(navigator, 'clipboard', original);
+    else Reflect.deleteProperty(navigator, 'clipboard');
+  }
+});
+
+it.each(['composer', 'peer draft', 'peer queue', 'expired', 'hidden', 'unavailable'])(
+  'refuses a stale restore of removed text after failed Undo and a %s change', async kind => {
+    await failQueueUndo();
+    const restore = restoreRemoved();
+    expect(restore).not.toBeNull();
+    if (kind === 'composer') await edit('New local draft');
+    if (kind === 'peer draft') writeOtherDrafts({ [draftStorageKey(SESSION_ID)]: 'Other window' });
+    if (kind === 'peer queue') {
+      const current = loadQueueStore();
+      const target = queued()[0].target;
+      saveQueueStore(enqueuePrompt(current, SESSION_ID, 'Peer queue', { typed: true, target }).store);
+      await act(async () => { window.dispatchEvent(new StorageEvent('storage', { key: FOLLOWUPS_STORAGE_KEY })); });
+    }
+    if (kind === 'expired') vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 8_001);
+    if (kind === 'hidden') vi.spyOn(document, 'hasFocus').mockReturnValue(false);
+    if (kind === 'unavailable') vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw Error('Quota'); });
+    await activateRemoved(restore);
+    expect(field().value).toBe(kind === 'composer' ? 'New local draft' : '');
+    expect(loadDrafts()[draftStorageKey(SESSION_ID)]).toBe(
+      kind === 'peer draft' ? 'Other window' : kind === 'composer' ? 'New local draft' : undefined,
+    );
+    expect(queued().map(row => row.text)).toEqual(
+      kind === 'peer queue' ? ['Second queued', 'Peer queue'] : ['Second queued'],
+    );
+    if (kind === 'peer queue') expect(copyRemoved()).toBeNull();
+    if (kind === 'unavailable') expect(copyRemoved()).not.toBeNull();
+    expect(sends()).toEqual([]);
+  },
+);
+
+it('keeps removed text recovery inert during a permission request after failed Undo', async () => {
+  await failQueueUndo();
+  const restore = restoreRemoved();
+  await emit({ type: 'permission_requested', request: livePermission });
+  expect(get('[data-decision=allow]')).not.toBeNull();
+  await activateRemoved(restore);
+  expect(permissionActions()).toEqual([]);
+  expect(field().value).toBe('');
+  expect(loadDrafts()[draftStorageKey(SESSION_ID)]).toBeUndefined();
+  expect(queued().map(row => row.text)).toEqual(['Second queued']);
+  expect(sends()).toEqual([]);
+});

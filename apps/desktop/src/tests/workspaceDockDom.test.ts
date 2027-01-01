@@ -901,6 +901,87 @@ describe('App remembers safe panels only with explicit per-chat recall', () => {
       'load_session', 'open_session_anywhere', 'read_workspace_media'].includes(cmd))).toEqual([]);
   }
 
+  it('opens a visible source search below Review at its matching column without disturbing the diff', async () => {
+    const { review, action } = await sourceFromReview();
+    await activate('.file-keep-review');
+    await flushTimer();
+    const source = element('[data-source-snapshot]');
+    const frame = element('.source-snapshot .file-viewer-code-wrap');
+    frame.getBoundingClientRect = () => new DOMRect(0, 0, 430, 110);
+    const original = Object.getOwnPropertyDescriptor(Range.prototype, 'getBoundingClientRect');
+    Object.defineProperty(Range.prototype, 'getBoundingClientRect', {
+      configurable: true, value: () => new DOMRect(126, 30, 10, 16),
+    });
+    try {
+      await activate('.source-snapshot .file-find-toggle');
+      const query = element('.source-snapshot .file-find-bar input') as HTMLInputElement;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(query, 'panel');
+        query.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      noExtraReads();
+      await activate('.source-snapshot [aria-label="Open current file"]');
+      await flushTimer();
+      expect(source.isConnected).toBe(false);
+      expect(panel('review')).toBe(review);
+      expect(element('.review-open-file')).toBe(action);
+      expect(element('.file-viewer-code').getAttribute('aria-description')).toBe('Line 2, column 14 highlighted');
+      expect(element('.file-viewer-line[data-selected], .review-find-bar, .composer-quote')).toBeNull();
+      expect(reviewChanges).toHaveBeenCalledOnce();
+      expect(native.invoke.mock.calls.filter(([cmd]) => cmd === 'read_workspace_file')).toHaveLength(2);
+    } finally {
+      if (original) Object.defineProperty(Range.prototype, 'getBoundingClientRect', original);
+      else Reflect.deleteProperty(Range.prototype, 'getBoundingClientRect');
+    }
+  });
+
+  it.each(['same', 'repeat', 'hidden', 'disabled', 'refreshed', 'late', 'moved'])(
+    'returns to the original Review control or its visible tab after a lower source round trip (%s)', async reason => {
+      const { review, action } = await sourceFromReview();
+      const rounds = reason === 'repeat' ? 2 : 1;
+      const exact = !['hidden', 'disabled', 'refreshed'].includes(reason);
+      for (let step = 0; step < rounds; step++) {
+        await activate('.file-keep-review');
+        await flushTimer();
+        const source = element('[data-source-snapshot]');
+        expect(source).not.toBeNull();
+        if (reason === 'hidden') action.hidden = true;
+        if (reason === 'disabled') action.setAttribute('disabled', '');
+        if (reason === 'refreshed') {
+          await activate('[aria-label="Refresh changes"]');
+          await flushTimer();
+          expect(action.isConnected).toBe(false);
+          expect(element('.review-open-file').dataset.reviewSourcePath).toBe('src/first.ts');
+        }
+        await activate('.source-snapshot [aria-label="Open current file"]');
+        await flushTimer();
+        expect(source.isConnected).toBe(false);
+        expect(panel('review')).toBe(review);
+        expect(element('.file-keep-source')).toBeTruthy();
+        expect(!!element('.file-keep-review')).toBe(exact);
+      }
+      // Commit dismissal synchronously. An async act can yield to the
+      // real restore frame before the simulated retirement or focus move.
+      act(() => element('.file-viewer-close').click());
+      expect(element('.file-viewer-layer')).toBeNull();
+      if (reason === 'late') {
+        expect(action.hidden).toBe(false);
+        action.hidden = true;
+      }
+      const composer = element('.composer-input');
+      if (reason === 'moved') {
+        composer.focus();
+        expect(document.activeElement).toBe(composer);
+      }
+      await act(async () => { await new Promise<void>(resolve => requestAnimationFrame(() => resolve())); });
+      expect(document.activeElement === (reason === 'moved' ? composer : exact && reason !== 'late' ? action : tabButton('review'))).toBe(true);
+      expect(element('[data-source-snapshot]')).toBeNull();
+      expect(element('.file-viewer-layer')).toBeNull();
+      expect(native.invoke.mock.calls.filter(([cmd]) => cmd === 'read_workspace_file')).toHaveLength(1 + rounds);
+      expect(reviewChanges).toHaveBeenCalledTimes(reason === 'refreshed' ? 2 : 1);
+      expect(listWorkspaceTree).not.toHaveBeenCalled();
+    });
+
   it('pairs an already reviewed file with the same patch and keeps Find, notes and dismissal local', async () => {
     const { review, action } = await sourceFromReview();
     await activate('.file-keep-review');

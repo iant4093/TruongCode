@@ -96,3 +96,29 @@ it('keeps the newer preference and does not announce a rejected wheel edit as sa
   expect(container.textContent).toContain('Preferences changed in another window');
   expect(container.textContent).not.toContain('Interface zoom: 110%.');
 });
+
+it('keeps the same prompt and selection through WebKit pinch updates and a direction change', async () => {
+  async function send(name: string, scale: number) {
+    await act(async () => {
+      const event = Object.assign(new Event('gesture' + name, { bubbles: true, cancelable: true }), { scale });
+      editor.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(true);
+    });
+  }
+  await act(async () => {
+    editor.focus();
+    setFieldValue(editor, 'Draft before pinch', 4);
+    editor.setSelectionRange(3, 8, 'backward');
+  });
+  await send('start', 1);
+  await send('change', 1.1);
+  expect(saved()).toMatchObject({ zoom: 110, future: 'preserve' });
+  await send('change', 1.22);
+  expect(zoom()).toBe('120');
+  await send('change', 1.12);
+  await send('end', 1.12);
+  expect(saved()).toMatchObject({ zoom: 110, future: 'preserve' });
+  expect(document.activeElement).toBe(editor);
+  expect(editor.value).toBe('Draft before pinch');
+  expect([editor.selectionStart, editor.selectionEnd, editor.selectionDirection]).toEqual([3, 8, 'backward']);
+});

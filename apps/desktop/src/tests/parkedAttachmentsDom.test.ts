@@ -2597,3 +2597,176 @@ it('restores a failed submission only in the original chat after a project round
   expect(editor().value).toBe('Original failed message');
   expect(attempts).toBe(1);
 });
+
+it.each(['return', 'discard', 'replacement', 'external edit', 'reversed edit'])(
+  'restores inactive trays only to a proven original draft after %s', async mode => {
+    const origin = displayed;
+    const note = 'Still my own draft';
+    await type(note);
+    await attach();
+    await pick(other.id);
+    const visit = recoveryProjects(origin, mode === 'replacement');
+    await visit(false);
+    expect(host.querySelector('.parked-attachments')).toBeNull();
+    expect(tray()).toHaveLength(0);
+    expect(host.innerHTML).not.toContain(photo);
+    expect(JSON.stringify(localStorage)).not.toContain(png);
+    if (mode === 'external edit' || mode === 'reversed edit') {
+      writeOtherDrafts({ [draftStorageKey(first.id)]: 'Edited elsewhere' });
+      if (mode === 'reversed edit') {
+        const newValue = localStorage.getItem(DRAFTS_STORAGE_KEY);
+        writeOtherDrafts({ [draftStorageKey(first.id)]: note });
+        // A delayed cross-window event still invalidates an intervening edit.
+        await act(async () => {
+          window.dispatchEvent(new StorageEvent('storage', { key: DRAFTS_STORAGE_KEY, newValue }));
+        });
+      }
+    }
+    await visit(true);
+    expect(sent()).toEqual([]);
+    expect(tray()).toHaveLength(0);
+    if (mode !== 'return' && mode !== 'discard') {
+      expect(restore()).toBeNull();
+      return;
+    }
+    expect(editor().value).toBe(note);
+    expect(restore()).toBeTruthy();
+    expect(host.innerHTML).not.toContain(photo);
+    if (mode === 'discard') {
+      await click(button('Discard unsent attachments'));
+      await visit(false);
+      await visit(true);
+      expect(restore()).toBeNull();
+      expect(tray()).toHaveLength(0);
+    } else {
+      await click(restore());
+      expect(tray()[0].querySelector('img')?.alt).toBe(photo);
+    }
+    expect(editor().value).toBe(note);
+    expect(sent()).toEqual([]);
+  },
+);
+
+it('rechecks parked quotes and files after an inactive project is reopened in another chat', async () => {
+  const { settle } = await transcript();
+  await quote('user');
+  await attach();
+  await pick(other.id);
+  const visit = recoveryProjects(displayed);
+  await visit(false);
+  expect(host.querySelector('.parked-attachments')).toBeNull();
+  await visit(true);
+  expect(mixed()).toBeNull();
+  await pick(first.id);
+  await settle();
+  expect(mixed()).toBeTruthy();
+  expect(quoted()).toHaveLength(0);
+  expect(tray()).toHaveLength(0);
+  expect(host.innerHTML).not.toContain(photo);
+  expect(JSON.stringify(localStorage)).not.toContain(prompt);
+  await click(mixed());
+  expect(tray()[0].querySelector('img')?.alt).toBe(photo);
+  expect(quoted()[0].getAttribute('title')).toBe(prompt);
+  expect(sent()).toEqual([]);
+});
+
+const leaveHere = () => button('Keep follow-ups here and review move');
+
+async function offerUnrelatedMove() {
+  await remount(true);
+  await type('Private held follow-up');
+  await attach();
+  await click(hold());
+  await finishHeld();
+  await requestMove(first.id);
+  expect(leaveHere()).toBeNull();
+  await pick(other.id);
+  const previous = bridge.invoke;
+  const workflow: Array<{ name: string; args: unknown }> = [];
+  const source = displayed.workspace_path;
+  const destination = '/work/elsewhere';
+  const visit = recoveryProjects({ ...displayed, session: first });
+  const projects = bridge.invoke;
+  bridge.invoke = async (name, args) => {
+    if (!['move_session_targets', 'prepare_session_move', 'discard_session_move', 'move_session'].includes(name)) {
+      return ['open_workspace', 'list_projects'].includes(name) ? projects(name, args) : previous(name, args);
+    }
+    workflow.push({ name, args });
+    if (name === 'move_session_targets') return {
+      session_id: other.id, workspace_path: source, warnings: [],
+      groups: [source, destination].map(path => ({
+        project_path: path, project_name: path.split('/').at(-1),
+        is_active: path === source, is_current: path === source,
+        locations: [{ path, name: path.split('/').at(-1), kind: 'root', branch: null,
+          is_active: path === source, is_current: path === source }],
+      })),
+    };
+    if (name === 'prepare_session_move') return {
+      session_id: other.id, review_id: 'fresh', title: other.title, source, destination, branch: null,
+      workers: 0, snapshots: 0,
+    };
+    if (name === 'move_session') {
+      displayed = { ...displayed, workspace_path: destination, sessions: [other], session: other };
+      return displayed;
+    }
+  };
+  await requestMove(other.id);
+  expect(workflow).toEqual([]);
+  const action = leaveHere();
+  expect(action).toBeTruthy();
+  expect(action.closest('.toast')?.innerHTML).not.toMatch(/Private held|café|iVBOR/);
+  return { action, workflow, visit, destination };
+}
+
+it('keeps unrelated held messages for explicit recovery after a separately reviewed move', async () => {
+  const { action, workflow, visit, destination } = await offerUnrelatedMove();
+  await click(action);
+  expect(leaveHere()).toBeNull();
+  expect(workflow).toEqual([
+    { name: 'move_session_targets', args: { sessionId: other.id } },
+    { name: 'prepare_session_move', args: { sessionId: other.id, workspacePath: destination } },
+  ]);
+  expect(host.querySelector('[data-testid=move-session-dialog]')?.innerHTML).not.toMatch(/Private held|café|iVBOR/);
+  await click(host.querySelector('[data-testid=move-session-confirm]')!);
+  expect(workflow[2]).toEqual({ name: 'move_session', args: {
+    sessionId: other.id, workspacePath: destination, reviewId: 'fresh',
+  } });
+  expect(displayed.workspace_path).toBe(destination);
+  expect(returnHeld()).toBeNull();
+  expect(tray()).toEqual([]);
+  expect(editor().value).toBe('');
+  await visit(true);
+  expect(tray()).toEqual([]);
+  await click(returnHeld());
+  expect(editor().value).toBe('Private held follow-up');
+  expect(tray()[0].querySelector('img')?.alt).toBe(photo);
+  expect(sent()).toEqual([]);
+});
+
+it.each(['draft', 'owner', 'blur', 'archive', 'dismiss'])(
+  'refuses an unrelated hold move shortcut after %s', async change => {
+    const { action, workflow } = await offerUnrelatedMove();
+    if (change === 'draft') await type('Newer text');
+    if (change === 'owner') { await pick(first.id); await pick(other.id); }
+    if (change === 'blur') vi.mocked(document.hasFocus).mockReturnValue(false);
+    if (change === 'dismiss') await click(action.closest('.toast')!.querySelector('.toast-close')!);
+    if (change === 'archive') localStorage.setItem(SESSION_STATE_STORAGE_KEY,
+      JSON.stringify({ version: 1, archived: [first.id] }));
+    await click(action);
+    expect(workflow).toEqual([]);
+    expect(sent()).toEqual([]);
+    expect(host.querySelector('[data-testid=move-session-dialog]')).toBeNull();
+  },
+);
+
+it('rechecks a held owner before the native move even if its storage event is delayed', async () => {
+  const { action, workflow } = await offerUnrelatedMove();
+  await click(action);
+  expect(workflow[1]?.name).toBe('prepare_session_move');
+  localStorage.setItem(SESSION_STATE_STORAGE_KEY, JSON.stringify({ version: 1, hidden: [first.id] }));
+  await click(host.querySelector('[data-testid=move-session-confirm]')!);
+  expect(workflow.slice(2)).toEqual([{ name: 'discard_session_move', args: { reviewId: 'fresh' } }]);
+  expect(host.querySelector('[data-testid=move-session-dialog]')).toBeNull();
+  expect(host.textContent).toContain('Review the move again');
+  expect(sent()).toEqual([]);
+});

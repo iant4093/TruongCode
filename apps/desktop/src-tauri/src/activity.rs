@@ -11,6 +11,39 @@ use uuid::Uuid;
 #[cfg(any(windows, target_os = "macos"))]
 mod native;
 
+/// A manually requested display hold. The server owns only its release
+/// callback. The native token always stays on the desktop thread.
+pub(crate) struct ScreenHold(Option<Box<dyn FnOnce() + Send + Sync>>);
+
+impl ScreenHold {
+    pub(crate) fn new(release: impl FnOnce() + Send + Sync + 'static) -> Self {
+        Self(Some(Box::new(release)))
+    }
+}
+
+impl Drop for ScreenHold {
+    fn drop(&mut self) {
+        if let Some(release) = self.0.take() {
+            release();
+        }
+    }
+}
+
+pub(crate) async fn request_screen<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+) -> Result<ScreenHold, String> {
+    #[cfg(any(windows, target_os = "macos"))]
+    if let Some(hold) = native::request_screen(app).await {
+        return Ok(hold);
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = app;
+    Err(
+        "Could not keep this display active. Check the system power settings and try again."
+            .to_owned(),
+    )
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Activity(Option<Arc<Controller>>);
 

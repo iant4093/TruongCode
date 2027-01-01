@@ -152,6 +152,8 @@ export interface UiPreferences extends TimelineDetail {
   themePreset: ThemePresetId;
   /** Whole-shell zoom percentage. */
   zoom: ZoomPercent;
+  /** Allow trackpad pinch and Ctrl + wheel to change the saved interface scale. */
+  pinchZoom: boolean;
   /** System follows prefers-reduced-motion; On disables animations app-wide; Off allows them. */
   reduceMotion: ReduceMotionPref;
   /** Optional turn cues and screen-reader keyboard navigation. */
@@ -265,6 +267,7 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   colorScheme: 'dark',
   themePreset: DEFAULT_THEME_PRESET,
   zoom: 100,
+  pinchZoom: true,
   reduceMotion: 'system',
   screenReader: 'auto',
   uiFont: 'system',
@@ -531,6 +534,7 @@ export function parsePreferences(raw: unknown, isMac = detectMacForPreferences()
     // T40: unknown/corrupt presets & packs fall back to Default; volume clamps to 0–100.
     themePreset: normalizeThemePreset(raw.themePreset),
     zoom: zoomOk ? (raw.zoom as ZoomPercent) : DEFAULT_PREFERENCES.zoom,
+    pinchZoom: typeof raw.pinchZoom === 'boolean' ? raw.pinchZoom : DEFAULT_PREFERENCES.pinchZoom,
     reduceMotion:
       raw.reduceMotion === 'on' || raw.reduceMotion === 'off' || raw.reduceMotion === 'system'
         ? raw.reduceMotion

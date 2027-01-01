@@ -235,6 +235,7 @@ export function SettingsView({
   remoteBusy,
   onRefreshRemote,
   onStartRemote,
+  onRemoteScreen,
   onStopRemote,
   onRegenerateRemotePin,
   onRemoteTailscaleEnable,
@@ -404,6 +405,7 @@ export function SettingsView({
   remoteBusy: boolean;
   onRefreshRemote: () => void;
   onStartRemote: (port: number) => void;
+  onRemoteScreen: (revision: string, enable: boolean) => void;
   onStopRemote: () => void;
   onRegenerateRemotePin: () => void;
   onRemoteTailscaleEnable: () => void;
@@ -980,6 +982,7 @@ export function SettingsView({
               busy={remoteBusy}
               onRefresh={onRefreshRemote}
               onStart={onStartRemote}
+              onScreen={onRemoteScreen}
               onStop={onStopRemote}
               onRegeneratePin={onRegenerateRemotePin}
               onTailscaleEnable={onRemoteTailscaleEnable}

@@ -417,3 +417,51 @@ it('links every display search result to a real label, without crossing into the
   }
   expect(host.action).not.toHaveBeenCalled();
 });
+
+it('pinches through the display bridge and waits for confirmation before painting', async () => {
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  await mount();
+  const pinch = (name: string, scale: number) => act(async () => {
+    const event = Object.assign(new Event('gesture' + name, { bubbles: true, cancelable: true }), { scale });
+    one('.content-viewport').dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+  });
+  await pinch('start', 1);
+  await pinch('change', 1.15);
+  await pinch('change', 1.29);
+  await pinch('end', 1.29);
+  expect(host.action).toHaveBeenCalledExactlyOnceWith({ type: 'change', patch: { zoom: 110 } });
+  expect(document.documentElement.style.getPropertyValue('--ui-zoom')).toBe('1');
+  await update(updates(null, { zoom: 110 }));
+  expect(host.action).toHaveBeenLastCalledWith({ type: 'change', patch: { zoom: 120 } });
+  await update(updates(null, { zoom: 120 }));
+  expect(document.documentElement.style.getPropertyValue('--ui-zoom')).toBe('1.2');
+});
+
+it('avoids queueing gestures behind an opt-out while keeping keyboard zoom available', async () => {
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  await mount();
+  const gesture = () => act(async () => {
+    const area = one('.content-viewport');
+    area.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, ctrlKey: true, deltaY: -100 }));
+    for (const name of ['gesturestart', 'gesturechange']) {
+      area.dispatchEvent(Object.assign(new Event(name, { bubbles: true, cancelable: true }), {
+        scale: name === 'gesturestart' ? 1 : 1.2,
+      }));
+    }
+  });
+  await update(updates('appearance'));
+  const selector = label('Pinch and wheel zoom');
+  expect(one(selector).getAttribute('aria-checked')).toBe('true');
+  await click(selector);
+  await gesture();
+  expect(host.action).toHaveBeenCalledExactlyOnceWith({ type: 'change', patch: { pinchZoom: false } });
+  await update(updates(null, { pinchZoom: false }));
+  expect(one(selector).getAttribute('aria-checked')).toBe('false');
+  await gesture();
+  expect(host.action).toHaveBeenCalledTimes(1);
+  await key('=', { code: 'Equal', metaKey: true });
+  expect(host.action).toHaveBeenLastCalledWith({ type: 'change', patch: { zoom: 110 } });
+  await update(updates(null, { pinchZoom: false, zoom: 110 }));
+  expect(document.documentElement.style.getPropertyValue('--ui-zoom')).toBe('1.1');
+});

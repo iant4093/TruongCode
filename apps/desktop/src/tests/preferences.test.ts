@@ -258,6 +258,7 @@ describe('UI preference defaults', () => {
       colorScheme: 'dark',
       themePreset: 'default',
       zoom: 100,
+      pinchZoom: true,
       reduceMotion: 'system',
       screenReader: 'auto',
       textRendering: 'default',
@@ -1505,4 +1506,13 @@ describe('T22 layout and tabs preferences', () => {
     expect(recovered.interfaceLayout).toBe('top');
     expect(recovered.zoom).toBe(100);
   });
+});
+
+it('retains wheel zoom for older profiles and round trips an explicit gesture opt-out', () => {
+  expect(parsePreferences({ zoom: 110 }).pinchZoom).toBe(true);
+  for (const invalid of ['false', {}, 0, null]) expect(parsePreferences({ pinchZoom: invalid }).pinchZoom).toBe(true);
+  const store = memoryStorage({ [PREFS_STORAGE_KEY]: '{"zoom":120,"pinchZoom":false}' });
+  expect(loadPreferences(store)).toMatchObject({ zoom: 120, pinchZoom: false });
+  savePreferences({ ...loadPreferences(store), zoom: 90 }, store);
+  expect(loadPreferences(store)).toMatchObject({ zoom: 90, pinchZoom: false });
 });

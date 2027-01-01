@@ -320,6 +320,7 @@ async fn detached_chat_is_bound_to_one_primary_and_never_invokes_workbench_comma
         "read_image_attachment",
         "worktree_create",
         "remote_start",
+        "remote_set_screen_active",
         "read_clipboard_text",
         "install_update",
     ] {

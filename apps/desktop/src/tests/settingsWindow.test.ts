@@ -10,9 +10,9 @@ const preferences = displayPrefs({
   openTabs: [{ id: 'tab', sessionId: 'private' }], activeTabId: 'tab',
 });
 
-it('exports exactly the twenty-nine presentation fields and accepts each valid full update and patch', () => {
+it('exports exactly the thirty presentation fields and accepts each valid full update and patch', () => {
   expect(Object.keys(preferences).sort()).toEqual([
-    'colorScheme', 'themePreset', 'uiFont', 'codeFont', 'textRendering', 'zoom', 'reduceMotion', 'screenReader',
+    'colorScheme', 'themePreset', 'uiFont', 'codeFont', 'textRendering', 'zoom', 'pinchZoom', 'reduceMotion', 'screenReader',
     'timelineShell', 'timelineEdits', 'timelineReasoning', 'timelineWorkers', 'timelineTools',
     'timelineNotices', 'timelineCommentary',
     'timelineWidth', 'highReadability', 'turnTokens', 'wrapCodeBlocks', 'wrapFileLines', 'wrapProseLines', 'foldUserMessages', 'scrollToBottomOnSubmit',
@@ -26,6 +26,12 @@ it('exports exactly the twenty-nine presentation fields and accepts each valid f
   for (const tab of [null, 'layout', 'appearance', 'timeline']) expect(validDisplayUpdate({ tab, preferences })).toBe(true);
   for (const { id } of SETTINGS_TABS) expect(validSettingsWindowAction({ type: 'open', tab: id })).toBe(true);
   expect(validDisplayPatch({ rememberTranscriptPosition: true })).toBe(true);
+  for (const pinchZoom of [true, false]) expect(validDisplayPatch({ pinchZoom })).toBe(true);
+  for (const pinchZoom of [1, 'true', null, {}, undefined]) {
+    expect(validDisplayPatch({ pinchZoom })).toBe(false);
+    expect(validDisplayUpdate({ tab: 'appearance', preferences: { ...preferences, pinchZoom } })).toBe(false);
+  }
+  expect(validDisplayPatch({ pinchZoom: false, openTabs: [] })).toBe(false);
   for (const wrapProseLines of [true, false]) expect(validDisplayPatch({ wrapProseLines })).toBe(true);
   for (const wrapProseLines of ['true', 1, null, {}, undefined]) {
     expect(validDisplayPatch({ wrapProseLines })).toBe(false);

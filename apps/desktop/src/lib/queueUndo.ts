@@ -1,10 +1,27 @@
 import type { QueueTarget } from '../contract';
 import {
   clearQueuedPrompts, MAX_QUEUE_BUCKETS, NEW_THREAD_QUEUE_KEY, queueStorageKey,
-  removeQueuedPrompt, sameQueueTarget, type QueuedPrompt, type QueueStore,
+  queuedDraftSeparator, removeQueuedPrompt, sameQueueTarget, type QueuedPrompt, type QueueStore,
 } from './followups';
 
 export const QUEUE_UNDO_MS = 8_000;
+
+// Only after a valid Undo produced this exact snapshot but the write
+// failed. The typed-row witness excludes imported, edited and generated
+// text. A mixed removal must not offer a partial copy.
+export function removedQueueText(restored: QueueStore, owner: QueueTarget, index: number, count: number) {
+  if (owner.kind !== 'chat' || !Number.isSafeInteger(index) || index < 0 ||
+      !Number.isSafeInteger(count) || count < 1) return;
+  const rows = restored[queueStorageKey(owner.sessionId)]?.slice(index, index + count);
+  if (rows?.length !== count) return;
+  const parts: string[] = [];
+  for (const row of rows) {
+    const separator = queuedDraftSeparator(row);
+    if (separator === undefined || row.inPlace || !sameQueueTarget(row.target, owner)) return;
+    parts.push(row.text + separator);
+  }
+  return parts.join('\n\n');
+}
 
 function metadata(row: QueuedPrompt) {
   return JSON.stringify([row.target, row.overrides, row.inPlace, row.quotePreview,

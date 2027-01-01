@@ -242,3 +242,119 @@ it('forgets interrupted scrolls and ignores hidden or inactive windows without r
   partial();
   expect(change).toHaveBeenCalledExactlyOnceWith(1);
 });
+
+function pinch(name: 'start' | 'change' | 'end', scale: number, target: HTMLElement = host, cancelable = true) {
+  const event = Object.assign(new Event('gesture' + name, { cancelable, bubbles: true }), { scale });
+  target.dispatchEvent(event);
+  return event.defaultPrevented;
+}
+
+it('maps WebKit cumulative pinch to bounded steps and ignores duplicate wheel delivery', () => {
+  mount();
+  expect(pinch('start', 1)).toBe(true);
+  expect(pinch('change', 1.04)).toBe(true);
+  expect(change).not.toHaveBeenCalled();
+  expect(pinch('change', 1.1)).toBe(true);
+  expect(wheel()).toBe(true);
+  pinch('change', 1.1);
+  pinch('change', 1.12);
+  expect(change).toHaveBeenCalledExactlyOnceWith(1);
+  const next = vi.fn();
+  act(() => root.render(createElement(StrictMode, {}, createElement(Probe, { enabled: true, onZoom: next }))));
+  pinch('change', 1.21);
+  pinch('change', 1.1);
+  expect(pinch('end', 1.1)).toBe(true);
+  pinch('change', 1.6);
+  expect(next.mock.calls).toEqual([[1], [-1]]);
+  expect(wheel()).toBe(true);
+  expect(next.mock.calls).toEqual([[1], [-1], [1]]);
+});
+
+it('rejects orphaned, malformed, resumed and expired magnifications', () => {
+  const clock = vi.spyOn(performance, 'now').mockReturnValue(100);
+  mount();
+  pinch('change', 1.3);
+  for (const value of [0, -1, NaN, Infinity]) {
+    pinch('start', 1);
+    pinch('change', value);
+    pinch('change', 1.3);
+  }
+  pinch('start', 1);
+  clock.mockReturnValue(2_500);
+  pinch('change', 1.3);
+  pinch('start', 1);
+  window.dispatchEvent(new Event('blur'));
+  pinch('change', 1.3);
+  pinch('start', 1);
+  mount(false);
+  mount(true);
+  pinch('change', 1.3);
+  pinch('start', 1);
+  expect(pinch('change', 1.3, host, false)).toBe(false);
+  pinch('change', 1.6);
+  pinch('start', 1);
+  host.addEventListener('gesturechange', event => event.stopPropagation(), { once: true });
+  pinch('change', 1.3);
+  pinch('change', 1.6);
+  expect(change).not.toHaveBeenCalled();
+  pinch('start', 1);
+  pinch('change', 0.85);
+  expect(change).toHaveBeenCalledExactlyOnceWith(-1);
+});
+
+it('keeps local magnification, menus and nested cancellations out of interface zoom', () => {
+  mount();
+  const local = document.createElement('div');
+  host.append(local);
+  for (const name of ['xterm', 'image-viewer', 'browser-panel', 'display-titlebar']) {
+    local.className = name;
+    pinch('start', 1, local);
+    pinch('change', 1.3);
+  }
+  local.className = '';
+  local.setAttribute('aria-modal', 'true');
+  local.addEventListener('gesturestart', () => local.removeAttribute('aria-modal'), { once: true });
+  pinch('start', 1, local);
+  pinch('change', 1.3);
+  pinch('start', 1);
+  local.addEventListener('gesturechange', event => event.preventDefault(), { once: true });
+  pinch('change', 1.3, local);
+  pinch('change', 1.6);
+  expect(change).not.toHaveBeenCalled();
+  pinch('start', 1);
+  pinch('change', 1.3);
+  expect(change).toHaveBeenCalledExactlyOnceWith(1);
+  act(() => root.render(null));
+  expect(pinch('start', 1)).toBe(false);
+});
+
+it('drops partial gesture state across opt-out while leaving keyboard, native suppression and ordinary scroll intact', () => {
+  function WindowProbe({ gestures }: { gestures: boolean }) {
+    useWheelZoom(change, { enabled: true, keyboard: true, gestures });
+    return null;
+  }
+  const render = (gestures: boolean) => act(() => root.render(createElement(WindowProbe, { gestures })));
+  render(true);
+  const partial = () => wheel({ deltaMode: 0, deltaY: -12 });
+  partial();
+  render(false);
+  expect(wheel()).toBe(true);
+  expect(wheel({ ctrlKey: false })).toBe(false);
+  expect(pinch('start', 1)).toBe(true);
+  expect(pinch('change', 1.3)).toBe(true);
+  render(true);
+  pinch('change', 1.6);
+  partial();
+  expect(change).not.toHaveBeenCalled();
+  pinch('start', 1);
+  render(false);
+  render(true);
+  pinch('change', 1.2);
+  expect(change).not.toHaveBeenCalled();
+  render(false);
+  host.dispatchEvent(new KeyboardEvent('keydown', { key: '=', code: 'Equal', ctrlKey: true, bubbles: true, cancelable: true }));
+  expect(change).toHaveBeenCalledExactlyOnceWith(1);
+  render(true);
+  wheel();
+  expect(change.mock.calls).toEqual([[1], [1]]);
+});

@@ -1,6 +1,8 @@
 import { memo, PureComponent, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode, type Ref, type RefObject } from 'react';
 import type { WorkspaceFileContent } from '../contract';
 import { splitFileLines } from '../lib/files';
+import { validSnapshotColumn } from '../lib/fileSnapshot';
+import type { SourcePoint } from '../lib/sourceJumpHistory';
 import type { FileFindPosition, FileHit } from '../lib/fileSearch';
 import type { SourceEscape } from '../lib/fileViewerKeys';
 import type { LinkedLines, SourceFind } from '../lib/fileFindMemory';
@@ -566,7 +568,7 @@ export function selectedSourceRange(root: HTMLElement): SourceRange | null {
 export function FileSource({
   file, context, initialLine, initialColumn, initialEndLine, suspended, find, wrapLines = false, commentsReady,
   onSelectionCommands, symbolJump, onCommentOpen, passiveJump, tabReference, currentSource, sourceEscape,
-  readRevision, refreshing, tabPosition, sameReadAfterMove, focusCursor,
+  readRevision, refreshing, tabPosition, sameReadAfterMove, focusCursor, captureLocation,
 }: {
   file: WorkspaceFileContent;
   context?: FileContextActions;
@@ -580,6 +582,7 @@ export function FileSource({
   sameReadAfterMove?: () => boolean;
   sourceEscape?: Ref<SourceEscape>;
   focusCursor?: Ref<() => boolean>;
+  captureLocation?: Ref<() => SourcePoint | undefined>;
   readRevision?: number;
   refreshing?: boolean;
   onSelectionCommands?: (command: FileSelectionCommand | null) => void;
@@ -942,6 +945,50 @@ export function FileSource({
   // Keep the lookup coordinate available to F12 on a verified tab return.
   // A passive return must not replay the initial scroll or paint a new hit.
   const entryColumn = column ?? (jump === entryLine && !find ? linked?.column : undefined);
+
+  // Keep only a visible position from this read. Measure at activation,
+  // since either axis can scroll without rerendering the source. A dormant
+  // Find query must not replace the user's current viewport.
+  useImperativeHandle(captureLocation, () => () => {
+    const code = root.current;
+    const scroll = code?.parentElement;
+    if (!code || !scroll || !currentRead() || !sourceReady()) return;
+    const view = scroll.getBoundingClientRect();
+    if (!view.width || !view.height) return;
+    const visible = (line: number) => {
+      const rect = sourceRow(code, line)?.getBoundingClientRect();
+      return rect && rect.height > 0 && rect.bottom > view.top && rect.top < view.bottom;
+    };
+    const native = code.ownerDocument.getSelection();
+    const selecting = native && !native.isCollapsed &&
+      (code.contains(native.anchorNode) || code.contains(native.focusNode));
+    if (selection || selecting) {
+      const owner = selectionOwner.current;
+      if (selection && (owner?.read !== read || owner.selection !== selection || owner.current?.() === false)) return;
+      const range = selecting ? selectedSourceRange(code) : selection?.gutterFile === file ? selection : null;
+      if (!range) return;
+      const first = Math.min(range.anchor, range.focus);
+      const last = Math.max(range.anchor, range.focus);
+      if (last <= complete && (visible(first) || visible(last))) return { line: first, endLine: last };
+      return;
+    }
+    if (highlight) {
+      const hit = highlight.hits.at(highlight.current);
+      if (!hit || highlight.passive || hit.line > complete || (!find && jump !== entryLine)) return;
+      const at = find ? hit.start + 1 : column;
+      const text = lines[hit.line - 1];
+      if (!at || !validSnapshotColumn(text, at)) return;
+      // The start glyph, not a bounding box covering multiple wrapped
+      // rows, must still be visible beyond the pinned line numbers.
+      const glyph = find ? columnPosition(text, hit.line, at)?.hits.at(0) : hit;
+      const rect = glyph && hitRange(code, glyph)?.getBoundingClientRect();
+      const gutter = wrapLines ? 0 : code.querySelector('.file-viewer-ln')?.getBoundingClientRect().width ?? 0;
+      if (rect && rect.width > 0 && rect.height > 0 && rect.bottom > view.top && rect.top < view.bottom &&
+          rect.right > view.left + gutter && rect.left < view.right) return { line: hit.line, column: at };
+      return;
+    }
+    if (jump && entryLine === jump && referenceEnd && visible(jump)) return { line: jump, endLine: referenceEnd };
+  });
 
   // The selected tab can return to the roving gutter without replaying a
   // link, selecting a line or searching the DOM for a virtualized row.

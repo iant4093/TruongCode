@@ -4,12 +4,15 @@ import type { QueueEdits } from './queueEdits';
 import { runningSessionIdsOf, type WorkbenchState } from './workbench';
 import type { DraftBook, WorkspaceDraftQueues } from './workspaceDrafts';
 
+type ReviewTray = { files: readonly unknown[]; quotes?: { cards: readonly unknown[] } };
+
 type RestartContext = {
   board: Pick<WorkbenchState, 'workspacePath' | 'busy' | 'activeSessionId' | 'runningSessionId' | 'runningSessionIds'>;
   draft: string;
   historyDraft: string;
   pendingAttachments: readonly unknown[];
-  parkedAttachments?: readonly { files: readonly unknown[]; quotes?: { cards: readonly unknown[] } }[];
+  parkedAttachments?: readonly ReviewTray[];
+  inactiveAttachments?: readonly ReviewTray[];
   quotes: readonly unknown[];
   rejected: readonly unknown[];
   sourceComments: readonly { session: string | null }[];
@@ -45,7 +48,8 @@ export function liveTerminalPanes(): Element[] {
 
 function sources(input: PendingInputs, s: RestartContext) {
   return [input.queues, input.drafts, input.book, input.recoveries, ...input.terminals, ...(input.reviewDrafts ?? []),
-    ...(s.parkedAttachments ? [s.parkedAttachments] : [])];
+    ...(s.parkedAttachments ? [s.parkedAttachments] : []),
+    ...(s.inactiveAttachments ? [s.inactiveAttachments] : [])];
 }
 
 export function reviewUpdateWork(s: RestartContext, input: PendingInputs): UpdateReview {
@@ -65,8 +69,9 @@ export function reviewUpdateWork(s: RestartContext, input: PendingInputs): Updat
   }
   if (storageFailed && book.entries.some(entry => entry.text)) items.push('Project drafts may be unsaved');
   add(draftCount, 'draft to review', 'drafts to review');
-  const parked = s.parkedAttachments?.reduce((sum, row) => sum + row.files.length, 0) ?? 0;
-  const quotes = s.parkedAttachments?.reduce((sum, row) => sum + (row.quotes?.cards.length ?? 0), 0) ?? 0;
+  const trays = [...(s.parkedAttachments ?? []), ...(s.inactiveAttachments ?? [])];
+  const parked = trays.reduce((sum, row) => sum + row.files.length, 0);
+  const quotes = trays.reduce((sum, row) => sum + (row.quotes?.cards.length ?? 0), 0);
   add(s.pendingAttachments.length + parked, 'unsent attachment', 'unsent attachments');
   add(s.quotes.length + quotes, 'unsent quote', 'unsent quotes');
   add(s.sourceComments.filter(note => note.session === null).length, 'draft file comment', 'draft file comments');

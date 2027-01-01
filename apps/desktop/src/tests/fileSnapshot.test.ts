@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { WorkspaceFileContent } from '../contract';
 import { completeSourceLines, requestedSourceLine } from '../lib/sourceRanges';
-import { requestedSnapshotLine, snapshotFile, snapshotLineCount } from '../lib/fileSnapshot';
+import { matchesSnapshotSelection, requestedSnapshotLine, snapshotFile, snapshotLineCount } from '../lib/fileSnapshot';
 
 const ticket = '98765432-1111-4111-8111-111111111111';
 const content = 'fn main() { println!("café 🐈"); }\r\n';
@@ -61,6 +61,24 @@ describe('a source snapshot is display-only', () => {
       { mtime_ms: 0 }, { mtime_ms: Number.NaN }, { content: '' }, file('a\0b'), file('\ud800'),
     ]) expect(snapshotFile({ ...file(), ...invalid } as WorkspaceFileContent, 'none')).toBeNull();
     expect(snapshotFile(file(), 'image')).toBeNull();
+  });
+
+  it('restores an exact UTF-16 snapshot column only on the matching complete read', () => {
+    const live = file('one\r\nα🕊z\r\n\r\n');
+    const snapshot = { file: snapshotFile(live, 'none')!, line: 2, column: 4 };
+    const position = { snapshot, first: 2, last: 2 };
+    const matches = (column: number, read = live) =>
+      matchesSnapshotSelection('/work/test', read, { ...position, column });
+    expect(matches(2)).toBe(true);
+    expect(matches(4)).toBe(true);
+    for (const value of [0, 1.5, 3, 5, Infinity]) expect(matches(value), String(value)).toBe(false);
+    expect(matchesSnapshotSelection('/work/test', live, { ...position, first: 1, column: 1 })).toBe(false);
+    expect(matchesSnapshotSelection('/work/test', live, { ...position, first: 3, last: 3, column: 1 })).toBe(false);
+    expect(matchesSnapshotSelection('/work/test', live, { ...position, last: 3 })).toBe(true);
+    for (const changed of [
+      { copy_ticket: undefined }, { truncated: true }, { mtime_ms: 2 },
+      { content: live.content.replace('one', 'two') }, { path: 'src/other.rs', name: 'other.rs' },
+    ]) expect(matches(4, { ...live, ...changed })).toBe(false);
   });
 
   it('honors the native text cap and bounds total mounted rows independently', () => {

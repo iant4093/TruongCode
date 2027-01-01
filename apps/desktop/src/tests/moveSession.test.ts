@@ -307,6 +307,17 @@ describe('recovery before moving a chat', () => {
     }
   });
 
+  it('accepts only the same reviewed list and never releases the moving chat’s own recovery', () => {
+    const rows = [held];
+    const reviewed = new WeakRef(rows);
+    expect(moveRecoveryBlock('b', target, 'b', A, rows, reviewed)).toBeUndefined();
+    expect(moveRecoveryBlock('b', target, 'b', A, [held], reviewed)).toContain('Other chats');
+    expect(moveRecoveryBlock('b', target, 'b', A, [{ ...held }], reviewed)).toContain('Other chats');
+    expect(moveRecoveryBlock('a', target, 'a', A, rows, reviewed)).toContain('Restore');
+    const failed = [message];
+    expect(moveRecoveryBlock('a', target, 'a', A, failed, new WeakRef(failed))).toContain('Restore');
+  });
+
   it('checks other held follow-ups at the time of confirmation', () => {
     expect(moveRecoveryBlock('b', target, 'b', A, [])).toBeUndefined();
     expect(moveRecoveryBlock('b', target, 'b', A, [held])).toContain('Other chats');

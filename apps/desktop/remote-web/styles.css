@@ -2654,6 +2654,99 @@ img {
   overscroll-behavior: contain;
   padding: 0 8px 6px;
 }
+/* Keep the status-row height and Stop position stable when a question arrives. */
+#questionBtn {
+  min-width: 0;
+  min-height: 42px;
+  padding: 4px 10px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.sheet.question-sheet {
+  max-height: min(100%, 84vh, 720px);
+  max-height: min(100%, 84dvh, 720px);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.question-sheet .sheet-head {
+  align-items: center;
+}
+.question-sheet .sheet-body {
+  padding: 0 16px 16px;
+}
+.question-sheet fieldset {
+  min-width: 0;
+  margin: 0 0 16px;
+  padding: 0;
+  border: 0;
+}
+.question-sheet legend {
+  width: 100%;
+  padding: 0 0 6px;
+  font-size: 15px;
+  font-weight: 500;
+  white-space: pre-wrap;
+}
+.question-note {
+  display: block;
+  margin: 2px 0 6px;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 400;
+}
+.question-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-height: 44px;
+  margin-top: 6px;
+  padding: 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  font-size: 14px;
+  cursor: pointer;
+}
+.question-option:has(:checked) {
+  border-color: var(--text-2);
+  background: #232326;
+}
+.question-option input {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin: 1px 0 0;
+  accent-color: var(--text);
+}
+.question-option .question-note {
+  margin-bottom: 0;
+}
+.question-text {
+  display: block;
+  width: 100%;
+  min-height: 72px;
+  margin-top: 8px;
+  padding: 10px;
+  resize: vertical;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 16px;
+}
+.question-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 12px;
+}
+.question-actions .button {
+  min-height: 44px;
+  padding: 6px 10px;
+  white-space: normal;
+}
+
 .model-group + .model-group {
   margin-top: 6px;
 }

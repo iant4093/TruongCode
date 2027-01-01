@@ -633,6 +633,7 @@ export function FileViewer({
   const snapshot = useMemo(() => snapshotReady && file ? snapshotFile(file, previewKind) : null,
     [snapshotReady, file, previewKind]);
   const reviewRoom = useRoomBelowReview(!!snapshot && !!onKeepBelowReview);
+  const captureLocation = useRef<() => SourcePoint | undefined>(null);
 
   function keepButton(keep?: (source: FileSnapshot) => void, below = false) {
     if (!snapshot || !keep) return null;
@@ -640,6 +641,7 @@ export function FileViewer({
       aria-label={below ? 'Keep source below Review' : 'Keep source beside chat'}
       title={below ? 'Keep this read-only snapshot below Review' : 'Keep this read-only snapshot beside chat'}
       disabled={viewerInert || commentOpen || !!request || !!outline.panel || !!definition.panel}
+      onMouseDown={keepSourceSelection}
       onClick={event => {
         const panel = panelRef.current;
         if (!panel || !windowVisible() || event.defaultPrevented || event.ctrlKey || event.metaKey ||
@@ -647,8 +649,12 @@ export function FileViewer({
             panel.closest('[hidden], [inert]') || getContextMenuRequest() || !copyCurrent() ||
             panel.querySelector('[data-source-editor], .file-outline') ||
             !panel.querySelector('.file-viewer-code')) return;
-        const line = snapshotLine(panel);
-        if (line !== null) keep({ file: snapshot, line });
+        const location = captureLocation.current?.();
+        if (location) keep({ file: snapshot, ...location });
+        else {
+          const line = snapshotLine(panel);
+          if (line !== null) keep({ file: snapshot, line });
+        }
       }}>
       {below ? <PanelBottomOpen size={14} aria-hidden="true" /> : <PanelRightOpen size={14} aria-hidden="true" />}
     </button>;
@@ -2420,7 +2426,7 @@ export function FileViewer({
                 tabReference={!fileContext?.comments?.reveal && (!findCaptureOnly || initialColumn === undefined)
                   ? findSource?.reference : undefined}
                 currentSource={currentSource} sameReadAfterMove={sameReadAfterMove}
-                sourceEscape={sourceEscape} focusCursor={focusCursor}
+                sourceEscape={sourceEscape} focusCursor={focusCursor} captureLocation={snapshot ? captureLocation : undefined}
                 readRevision={mediaRefreshKey} refreshing={refreshing}
                 suspended={suspended || (unavailable && !commentOpen)}
                 symbolJump={symbolJump} onCommentOpen={setCommentOpen}

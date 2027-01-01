@@ -1685,6 +1685,74 @@ it('keeps a read-only source snapshot beside the draft and only reads the curren
 
 const openSnapshot = '.source-snapshot [aria-label="Open current file"]';
 
+function visibleSnapshotRows() {
+  const frame = container.querySelector<HTMLElement>('.file-viewer-code-wrap')!;
+  frame.getBoundingClientRect = () => new DOMRect(0, 0, 420, 100);
+  frame.querySelectorAll<HTMLElement>('.file-viewer-line').forEach((row, index) => {
+    row.getBoundingClientRect = () => new DOMRect(0, index * 20, 420, 20);
+  });
+}
+
+it.each(['live', 'kept', 'bytes', 'revision', 'unverified', 'partial', 'watch'])(
+  'uses the visible Find position on a snapshot switch only for the exact read (%s)', async mode => withSourceSearch(async () => {
+    const scheduled = mode === 'watch' ? await holdWatchDuring(() => displaySnapshot(false)) : undefined;
+    if (!scheduled) await displaySnapshot(false);
+    const findIt = async () => {
+      await activate('.file-find-toggle');
+      const field = container.querySelector<HTMLInputElement>('.file-find-bar .find-input')!;
+      await localInput(field, 'ree');
+      expect(container.querySelector('.file-viewer-code')?.getAttribute('data-source-cursor')).toBe('3');
+    };
+    visibleSnapshotRows();
+    if (mode === 'live') await findIt();
+    await activate('.file-keep-source');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    visibleSnapshotRows();
+    if (mode === 'live') {
+      expect(linkedLabel()).toBe('Line 3, column 3 highlighted');
+      expect(snapshotField()).toBeNull();
+    } else await findIt();
+    expect(bridge.read).toHaveBeenCalledTimes(1);
+    let finish!: (file: WorkspaceFileContent) => void;
+    bridge.read.mockReturnValueOnce(new Promise<WorkspaceFileContent>(resolve => { finish = resolve; }));
+    await activate(openSnapshot);
+    if (scheduled) await changeSource(snapPath);
+    const fresh = source(snapPath);
+    await act(async () => finish({
+      ...fresh, content: mode === 'bytes' ? fresh.content.replace('one', 'six') : fresh.content,
+      mtime_ms: mode === 'revision' ? 45 : fresh.mtime_ms,
+      copy_ticket: mode === 'unverified' ? undefined : snapshotTicket, truncated: mode === 'partial',
+    }));
+    const same = mode === 'live' || mode === 'kept';
+    expect(jumpedLine()).toBe(same ? '3' : '2');
+    expect(container.querySelector('.file-viewer-code')?.getAttribute('data-source-column')).toBe(same ? '3' : null);
+    expect(container.querySelector('.file-find-bar, .file-viewer-line[data-selected], .composer-quote, [data-source-editor]')).toBeNull();
+    expect(bridge.read).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(localStorage)).not.toContain(snapshotTicket);
+    expect(bridge.invoke.mock.calls.some(([cmd]) => cmd === 'list_workspace_tree' || cmd === 'send_prompt')).toBe(false);
+  }),
+);
+
+it.each(['#L2C2', '#L1-L3'])('keeps a visible source link %s through both surfaces without quoting it', async suffix =>
+  withSourceSearch(async () => {
+    bridge.read.mockImplementation(async (path: string) => ({ ...source(path), copy_ticket: snapshotTicket }));
+    await mount('[Source](src/lines.rs' + suffix + ')');
+    await activate(link);
+    visibleSnapshotRows();
+    const expected = suffix === '#L2C2' ? 'Line 2, column 2 highlighted' : 'Lines 1–3 highlighted';
+    expect(linkedLabel()).toBe(expected);
+    await activate('.file-keep-source');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    visibleSnapshotRows();
+    expect(linkedLabel()).toBe(expected);
+    expect(document.activeElement).toBe(container.querySelector(dockedSource + ' .file-viewer-code'));
+    await activate(openSnapshot);
+    expect(linkedLabel()).toBe(expected);
+    expect(container.querySelector('.file-viewer-line[data-selected], .composer-quote, [data-source-editor]')).toBeNull();
+    expect(bridge.read).toHaveBeenCalledTimes(2);
+  }),
+);
+
 function selectSnapshot(backwards = false, endOffset = 2) {
   const code = container.querySelector<HTMLElement>(dockedSource + ' .file-viewer-code')!;
   code.focus();
@@ -2274,6 +2342,48 @@ it('replays a source location through the scoped reader, leaving the composer an
   await activate('.file-viewer-close');
   await settleSourceTravel(() => activate(link));
   expect(container.querySelector('.file-viewer-locations')).toBeNull();
+});
+
+it.each(['back', 'forward'])('keeps the surviving %s control when the middle source tab closes', async direction => {
+  await followSourceDefinition();
+  const third = { id: '66666666-6666-4666-8666-666666666666', path: 'src/c.rs', line: 1, column: 2 };
+  const prior = bridge.invoke.getMockImplementation()!;
+  bridge.invoke.mockImplementation((name, args) => {
+    if (name === 'workspace_file_definitions') return Promise.resolve({ locations: [third], truncated: false });
+    if (name === 'open_workspace_definition') return Promise.resolve({
+      file: { ...source(third.path), copy_ticket: snapshotTicket, outline_ticket: snapshotTicket },
+      line: third.line, column: third.column,
+    });
+    return prior(name, args);
+  });
+  await activate('.file-definition-toggle');
+  await activate('.file-definition .button-primary');
+  await settleSourceTravel(() => activate('.file-definition [role=option]'));
+  expect(jumpedLine()).toBe('1');
+  const back = direction === 'back';
+  if (back) {
+    const middle = locationButton(sourceTabB);
+    middle.focus();
+    expect(await localKey(middle, 'Delete')).toBe(true);
+  } else {
+    await settleSourceTravel(() => activate(locationBack));
+    await settleSourceTravel(() => activate(locationBack));
+    await activate('[aria-label="Close file src/b.rs"]');
+  }
+  const active = back ? locationBack : locationForward;
+  const inactive = back ? locationForward : locationBack;
+  expect(container.querySelector(sourceTabB)).toBeNull();
+  expect(jumpedLine()).toBe(back ? '1' : '2');
+  expect(bridge.read).toHaveBeenCalledTimes(back ? 1 : 3);
+  expect(locationButton(active)?.disabled).toBe(false);
+  expect(locationButton(inactive).disabled).toBe(true);
+  await settleSourceTravel(() => activate(active));
+  expect(jumpedLine()).toBe(back ? '2' : '1');
+  expect(bridge.read).toHaveBeenCalledTimes(back ? 2 : 4);
+  expect(bridge.read).toHaveBeenLastCalledWith(back ? 'src/sample.rs' : third.path);
+  expect(locationButton(inactive).disabled).toBe(false);
+  expect(locationButton(active).disabled).toBe(true);
+  expect(container.querySelector(sourceTabB)).toBeNull();
 });
 
 it('returns to a linked source range, then branches without reading or changing saved tab state', async () => {
@@ -6331,6 +6441,42 @@ it('opens Review at the first changed line and leaves the selected patch availab
   await activate('button[aria-label="Close file viewer"]');
   expect(container.querySelector('.review-diff-path')?.textContent).toContain('src/a.rs');
 });
+
+it.each(['changed', 'returned'])(
+  'retires a reused Review button when its file changed under a kept source (%s)', async reason => {
+    const first = review.files[0];
+    review.files.push({ ...first, path: 'src/b.rs', diff: first.diff.replaceAll('src/a.rs', 'src/b.rs') });
+    review.totals = { ...review.totals, files: 2, additions: 2, deletions: 2 };
+    bridge.read.mockImplementation(async (path: string) => ({ ...source(path), copy_ticket: snapshotTicket }));
+    vi.stubGlobal('innerWidth', 1440);
+    await mount('Done.');
+    await openReview();
+    const dock = container.querySelector('.workspace-dock-body')!;
+    Object.defineProperty(dock, 'clientHeight', { configurable: true, value: 700 });
+    await act(async () => { window.dispatchEvent(new Event('resize')); });
+    const action = container.querySelector<HTMLButtonElement>('.review-open-file')!;
+    await activate('.review-open-file');
+    await activate('.file-keep-review');
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(container.querySelector(dockedSource)).toBeTruthy();
+    await activate('.review-row[title="src/b.rs"]');
+    expect(action.dataset.reviewSourcePath).toBe('src/b.rs');
+    if (reason === 'returned') {
+      await activate('.review-row[title="src/a.rs"]');
+      expect(action.dataset.reviewSourcePath).toBe(first.path);
+    }
+    expect(container.querySelector('.review-open-file')).toBe(action);
+    await activate('.source-snapshot [aria-label="Open current file"]');
+    expect(bridge.read.mock.calls.map(([path]) => path)).toEqual([first.path, first.path]);
+    expect(container.querySelector('.file-keep-review')).toBeNull();
+    expect(container.querySelector('.file-keep-source')).not.toBeNull();
+    await activate('.file-viewer-close');
+    await act(async () => { await new Promise<void>(resolve => requestAnimationFrame(() => resolve())); });
+    expect(document.activeElement?.id).toBe('dock-tab-review');
+    expect(container.querySelector('.review-open-file')).toBe(action);
+    expect(container.querySelector('.source-snapshot, .file-viewer-layer')).toBeNull();
+    expect(bridge.invoke.mock.calls.filter(([cmd]) => cmd === 'review_changes')).toHaveLength(1);
+  });
 
 it('does not offer a file action for review data from a different chat', async () => {
   review.session_id = SESSION_ID_2;

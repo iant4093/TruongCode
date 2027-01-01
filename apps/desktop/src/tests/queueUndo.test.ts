@@ -3,7 +3,7 @@ import {
   canSteerQueued, enqueuePrompt, MAX_QUEUE_BUCKETS, queueStorageKey, replaceSavedQueues,
   saveQueueStore, type QueueStore,
 } from '../lib/followups';
-import { QUEUE_UNDO_MS, removeForUndo } from '../lib/queueUndo';
+import { QUEUE_UNDO_MS, removedQueueText, removeForUndo } from '../lib/queueUndo';
 
 const chat = { kind: 'chat', sessionId: 'one', createdAt: 19, workspace: '/project' } as const;
 const key = queueStorageKey(chat.sessionId);
@@ -99,5 +99,35 @@ describe('undo a queue removal', () => {
     storage.setItem.mockImplementationOnce(() => { throw new Error('quota'); });
     expect(replaceSavedQueues(next, store, storage)).toBe(false);
     expect(replaceSavedQueues(next, store, null)).toBe(false);
+  });
+});
+
+describe('recover removed text after failed Undo', () => {
+  it('returns each eligible local row in order with its literal completion space', () => {
+    const a = enqueuePrompt({}, chat.sessionId, 'Use @main.ts ', { typed: true, target: chat, id: 'a' });
+    const b = enqueuePrompt(a.store, chat.sessionId, 'Then verify', { typed: true, target: chat, id: 'b' });
+    const removal = removeForUndo(b.store, chat)!;
+    const restored = removal.restore(removal.next, chat)!;
+    expect(removedQueueText(restored, chat, 1, 1)).toBe('Then verify');
+    expect(removedQueueText(restored, chat, 0, 2)).toBe('Use @main.ts \n\nThen verify');
+  });
+
+  it('refuses mixed rows, reloaded copies, commands, mismatched or missing ownership and invalid ranges', () => {
+    const original = seed();
+    expect(removedQueueText(original, chat, 0, 1)).toBe('First');
+    expect(removedQueueText(original, chat, 0, 3)).toBeUndefined();
+    expect(removedQueueText(original, chat, 1, 1)).toBeUndefined();
+    expect(removedQueueText(original, chat, 2, 1)).toBeUndefined();
+    expect(removedQueueText(JSON.parse(JSON.stringify(original)), chat, 0, 1)).toBeUndefined();
+    expect(removedQueueText(original, { ...chat, workspace: '/elsewhere' }, 0, 1)).toBeUndefined();
+    expect(removedQueueText(original, { ...chat, createdAt: 900 }, 0, 1)).toBeUndefined();
+    expect(removedQueueText(original, { kind: 'draft', workspace: chat.workspace }, 0, 1)).toBeUndefined();
+    for (const [index, count] of [[-1, 1], [0, 0], [0, 4], [0.5, 1], [0, Infinity]]) {
+      expect(removedQueueText(original, chat, index, count)).toBeUndefined();
+    }
+    const command = enqueuePrompt({}, chat.sessionId, '/review', { typed: true, target: chat, id: 'cmd' });
+    expect(removedQueueText(command.store, chat, 0, 1)).toBeUndefined();
+    original[key][0].text = 'Edited after removal';
+    expect(removedQueueText(original, chat, 0, 1)).toBeUndefined();
   });
 });

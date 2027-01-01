@@ -15,6 +15,11 @@ use tower::ServiceExt;
 
 use super::*;
 
+#[path = "remote_tests/question.rs"]
+mod paired_question;
+#[path = "remote_tests/screen.rs"]
+mod screen;
+
 // ---------------------------------------------------------------------------
 // Image attachment redaction
 // ---------------------------------------------------------------------------
@@ -407,7 +412,7 @@ fn test_app() -> TestApp {
     }
 }
 
-async fn raw_send(
+pub(crate) async fn raw_send(
     router: &Router,
     method: &str,
     path: &str,
@@ -445,7 +450,7 @@ fn auth_headers(token: &str) -> Vec<(String, String)> {
     )]
 }
 
-fn csrf_headers(token: &str) -> Vec<(String, String)> {
+pub(crate) fn csrf_headers(token: &str) -> Vec<(String, String)> {
     let mut headers = auth_headers(token);
     headers.push(("x-tc-remote".to_owned(), "1".to_owned()));
     headers.push((
@@ -2920,3 +2925,6 @@ async fn successful_cli_exit_does_not_imply_a_verified_private_serve_route() {
     );
     assert!(!probe_tailscale(runner.as_ref(), 38421).await.serve_enabled);
 }
+
+#[path = "remote_tests/question_privacy.rs"]
+mod question_privacy;

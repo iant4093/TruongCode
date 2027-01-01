@@ -50,8 +50,8 @@ interface Display {
   parkedAttachments: readonly ParkedFiles[];
 }
 
-const LIMIT = 6;
-const BUDGET = MAX_TOTAL_ATTACHMENT_BYTES;
+export const PARKED_LIMIT = 6;
+export const PARKED_BUDGET = MAX_TOTAL_ATTACHMENT_BYTES;
 function visible(state: Visibility, id: string) {
   const matches = (key: string) => normalizeSessionId(key) === id;
   return !state.archived.some(matches) && !state.hidden.some(matches);
@@ -159,6 +159,23 @@ export function editedHeldFiles(row: UnsentMessage, draft: string, marks: SavedM
   Object.freeze(files);
   heldTrays.add(files);
   return files;
+}
+
+// Only unrelated held roots that can remain in this window qualify for a
+// reviewed move. Check live storage again even if its event hasn't arrived.
+export function canKeepMoveHolds(s: Omit<Display, 'rejected'> & { rejected: readonly UnsentMessage[] }, id: string) {
+  if (s.board.activeSessionId !== id || !savedRoot(s, id)) return false;
+  const ui = readSessionState();
+  if (!ui || !visible(ui, id)) return false;
+  let found = false;
+  for (const row of s.rejected) {
+    if (row.activeSessionId === id) return false;
+    if (!row.heldForReview || row.workspacePath !== s.board.workspacePath) continue;
+    if (!row.activeSessionId || !visible(ui, row.activeSessionId) ||
+        !ownsHeldFollowUp(s, row) || !originalHeldTray(row)) return false;
+    found = true;
+  }
+  return found;
 }
 
 export function appendedFiles(row: UnsentMessage, draft: string) {
@@ -313,7 +330,7 @@ export function reconcileAttachments(
   const result: ParkedFiles[] = [];
   let bytes = 0;
   for (const row of added ? [added, ...rows] : rows) {
-    if (result.length >= LIMIT) break;
+    if (result.length >= PARKED_LIMIT) break;
     if (row.workspace !== next.board.workspacePath || owner(next, row.session) !== row.created ||
         savedDraft(row.session) !== row.draft || (row !== added && row.session === added?.session) ||
         (next.board.activeSessionId === row.session && (next.pendingAttachments.length ||
@@ -322,7 +339,7 @@ export function reconcileAttachments(
     // the newly displayed tray here, and again when Restore is pressed.
     if (previous.board.activeSessionId !== row.session && next.board.activeSessionId === row.session &&
         !stillSaved(row)) continue;
-    if (bytes + row.bytes > BUDGET) continue;
+    if (bytes + row.bytes > PARKED_BUDGET) continue;
     bytes += row.bytes;
     if (row.quotes && row.session === next.board.activeSessionId && next.quotes?.length) {
       if (row.files.length) result.push(withoutQuotes(row));

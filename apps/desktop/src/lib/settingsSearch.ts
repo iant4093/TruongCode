@@ -76,6 +76,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['Code Font', 'editor monospace typeface family'],
     ['Text rendering', 'display font smoothing macos kerning ligatures legibility geometric precision'],
     ['Zoom', 'size scale interface'],
+    ['Pinch and wheel zoom', 'gesture ctrl control scroll trackpad touchpad magnify'],
     ['Reduce motion', 'animation accessibility'],
     ['Screen reader', 'accessibility voiceover narrator NVDA keyboard navigation spoken activity announcements'],
   ],
@@ -125,7 +126,7 @@ const sections: Record<SettingsTabId, readonly Section[]> = {
     ['Updates', 'check for updates at startup install upgrade updater automatic launch github releases'],
     ['Diagnostics', 'inspect open save copy offline capture tcdiag troubleshooting runtime provider check key source'],
   ],
-  server: [['Server', 'connection local runtime status']],
+  server: [['Server', 'connection local runtime status remote control pairing keep screen active awake display sleep']],
   permissions: [
     ['Permissions', 'allow deny ask approval rules replace global patterns glob read edit bash shell webfetch browser mcp'],
     ['Saved project approvals', 'review forget remove revoke reset always allow remembered paid classifications'],

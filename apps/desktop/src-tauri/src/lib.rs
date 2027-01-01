@@ -156,9 +156,9 @@ pub use questions::{
     QUESTION_RESOLVED_EVENT,
 };
 pub use remote::{
-    build_router, remote_regenerate_pin, remote_start, remote_status, remote_stop,
-    remote_tailscale_disable, remote_tailscale_enable, remote_tailscale_refresh, RemoteAuth,
-    RemoteBackend, RemoteContext, RemoteControl, RemoteStatus,
+    build_router, remote_regenerate_pin, remote_set_screen_active, remote_start, remote_status,
+    remote_stop, remote_tailscale_disable, remote_tailscale_enable, remote_tailscale_refresh,
+    RemoteAuth, RemoteBackend, RemoteContext, RemoteControl, RemoteStatus,
 };
 pub use secret_requests::{
     NullSecretRequestSink, PendingSecretRequest, SecretRequestBroker, SecretRequestError,
@@ -718,6 +718,7 @@ fn with_commands<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
             read_clipboard_text,
             remote_status,
             remote_start,
+            remote_set_screen_active,
             remote_stop,
             remote_regenerate_pin,
             remote_tailscale_enable,

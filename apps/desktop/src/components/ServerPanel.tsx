@@ -20,6 +20,7 @@ import {
   tailscaleStateLabel,
 } from '../lib/remote';
 import type { ShellPhase } from './Sidebar';
+import { ToggleSwitch, useSwitchFocusRestore } from './SettingsPages';
 
 interface ServerPanelProps {
   phase: ShellPhase;
@@ -29,6 +30,7 @@ interface ServerPanelProps {
   busy: boolean;
   onRefresh: () => void;
   onStart: (port: number) => void;
+  onScreen: (revision: string, enable: boolean) => void;
   onStop: () => void;
   onRegeneratePin: () => void;
   onTailscaleEnable: () => void;
@@ -36,7 +38,7 @@ interface ServerPanelProps {
 }
 
 const SECURITY_TOOLTIP =
-  'Shares this session, Home overview and pending permissions only; keys, config and arbitrary files stay local. Code rotates on start/regenerate; stopping revokes paired clients. 5 failed attempts/min → 429. Cookie is HttpOnly + SameSite=Strict; mutations need X-TC-Remote: 1 and JSON.';
+  'Paired devices can view Home and the active chat, send prompts, answer ordinary questions and review eligible permissions. Secret prompts stay on this computer. Regenerate the code or stop remote control to disconnect all paired devices.';
 
 export function ServerPanel({
   phase,
@@ -46,6 +48,7 @@ export function ServerPanel({
   busy,
   onRefresh,
   onStart,
+  onScreen,
   onStop,
   onRegeneratePin,
   onTailscaleEnable,
@@ -53,6 +56,9 @@ export function ServerPanel({
 }: ServerPanelProps) {
   const runtimeReady = phase === 'ready';
   const running = status?.running === true;
+  const screenRevision = running && status.screenRevision;
+  const screenLocked = !runtimeReady || !screenRevision || loading;
+  const saveScreenFocus = useSwitchFocusRestore(busy, screenLocked);
   const [portInput, setPortInput] = useState(String(status?.port ?? DEFAULT_REMOTE_PORT));
   const [portError, setPortError] = useState<string | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
@@ -233,6 +239,27 @@ export function ServerPanel({
                 )}
               </div>
             </div>
+            {running && status && (
+              <div className="settings-pref-row">
+                <div className="settings-pref-copy">
+                  <div className="settings-pref-title">Keep screen active</div>
+                  <div className="settings-pref-desc" id="remote-screen-hint">
+                    Keeps this computer’s display on until you stop remote control. Uses more battery.
+                  </div>
+                </div>
+                <ToggleSwitch
+                  label="Keep screen active"
+                  descriptionId="remote-screen-hint"
+                  checked={status.keepScreenActive}
+                  disabled={busy || screenLocked}
+                  onChange={(enable) => {
+                    if (!screenRevision || busy || screenLocked) return;
+                    saveScreenFocus('remote-screen-hint');
+                    onScreen(screenRevision, enable);
+                  }}
+                />
+              </div>
+            )}
             {portError && (
               <div className="remote-port-error" role="alert">
                 {portError}
