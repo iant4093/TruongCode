@@ -11,6 +11,7 @@ import {
   initialMoveTargetPath,
   moveConfirmLabel,
   moveLocationKindLabel,
+  moveRecoveryBlock,
   moveSelectionError,
   moveSuccessToast,
   moveTargetOptions,
@@ -202,5 +203,27 @@ describe('copy helpers', () => {
     const many = moveWarningsCopy(['first problem', 'second problem']);
     expect(many).toContain("2 projects' worktrees could not be listed");
     expect(many).toContain('first problem');
+  });
+});
+
+describe('recovery before moving a chat', () => {
+  const target = { workspace: A, createdAt: 123 };
+  const message = { activeSessionId: 'a', workspacePath: A, sessionCreatedAt: 123 };
+  const held = { ...message, heldForReview: true as const };
+
+  it('keeps only messages of the exact target in the way of a background move', () => {
+    for (const entry of [message, held]) {
+      expect(moveRecoveryBlock('a', target, 'b', A, [entry])).toContain('Restore');
+      expect(moveRecoveryBlock('b', target, 'a', A, [entry])).toBeUndefined();
+      expect(moveRecoveryBlock('a', { ...target, workspace: B }, 'b', A, [entry])).toBeUndefined();
+      expect(moveRecoveryBlock('a', { ...target, createdAt: 456 }, 'b', A, [entry])).toBeUndefined();
+    }
+  });
+
+  it('checks other held follow-ups at the time of confirmation', () => {
+    expect(moveRecoveryBlock('b', target, 'b', A, [])).toBeUndefined();
+    expect(moveRecoveryBlock('b', target, 'b', A, [held])).toContain('Other chats');
+    expect(moveRecoveryBlock('b', target, 'b', A, [message])).toBeUndefined();
+    expect(moveRecoveryBlock('b', target, 'b', B, [held])).toBeUndefined();
   });
 });

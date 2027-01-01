@@ -2,10 +2,27 @@
 // or Tauri here so ordering, selection validation, empty-state detection and
 // copy stay unit-testable.
 import type { MoveTargetGroup, MoveTargetLocation, MoveTargets } from '../contract';
+import type { UnsentMessage } from './sendRecovery';
 import { workspaceBasename } from './view';
 
 /** Visible hint on the disabled Move item / disabled confirm for a running session. */
 export const MOVE_BUSY_HINT = 'Stop the turn before moving';
+
+// These messages have their own unsaved text. A displayed move also
+// leaves the current workspace, retiring holds from its other chats.
+export function moveRecoveryBlock(
+  session: string, owner: { workspace: string; createdAt: number } | null | undefined,
+  active: string | null, workspace: string,
+  messages: readonly Pick<UnsentMessage, 'activeSessionId' | 'workspacePath' | 'sessionCreatedAt' | 'heldForReview'>[],
+): string | undefined {
+  if (messages.some(row => row.activeSessionId === session &&
+      (!owner || (row.workspacePath === owner.workspace && row.sessionCreatedAt === owner.createdAt)))) {
+    return 'Open this chat. Restore and save its unsent messages or discard them before moving.';
+  }
+  if (session === active && messages.some(row => row.heldForReview && row.workspacePath === workspace)) {
+    return 'Other chats have held follow-ups. Restore and save them or discard them before moving this chat.';
+  }
+}
 
 /** Empty-state copy when the session has nowhere else known to go. */
 export const MOVE_NO_TARGETS_MESSAGE = 'No other workspaces or worktrees are available.';

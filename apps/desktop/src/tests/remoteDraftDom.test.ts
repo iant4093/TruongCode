@@ -56,7 +56,8 @@ async function mount(initial: Snapshot = view()) {
     }
     requests.push({ path, body: JSON.parse(String(init.body)) });
     if (path === '/api/prompt') return prompt.response;
-    if (['/api/cancel', '/api/mode', '/api/session/new', '/api/session/rename'].includes(path)) {
+    if (['/api/cancel', '/api/mode', '/api/session/new', '/api/session/rename',
+      '/api/session/open', '/api/project/open'].includes(path)) {
       prompt = deferred();
       return prompt.response;
     }
@@ -471,3 +472,79 @@ it('retains rejected title edits only while the original idle primary is display
   expect(phone.button('newSessionBtn').disabled).toBe(false);
   expect(phone.requests).toHaveLength(1);
 });
+
+function homeTap(target: HTMLElement, time: number, offset = 0) {
+  const browser = frame.contentWindow as Window & typeof globalThis;
+  const event = new browser.MouseEvent('click', {
+    detail: 1, bubbles: true, cancelable: true, clientX: 280 + offset, clientY: 446,
+  });
+  Object.defineProperty(event, 'timeStamp', { value: time });
+  return target.dispatchEvent(event);
+}
+
+it.each(['session', 'project'])('keeps a second Home %s tap from sending the destination draft', async kind => {
+  const destination = kind === 'session' ? firstSnapshot() : view();
+  const phone = await mount(destination);
+  phone.edit('Only send deliberately');
+  const from = Object.assign(view(a, other), { sessions: [firstSnapshot().session] });
+  await phone.change(from);
+  phone.edit('Different chat');
+  phone.button('homeBtn').click();
+  const pane = phone.button('homePane');
+  const row = pane.querySelector<HTMLButtonElement>(kind === 'session' ? '.home-session' : '.project-card')!;
+  homeTap(row, 1000);
+  expect(phone.requests).toEqual([kind === 'session'
+    ? { path: '/api/session/open', body: { sessionId: id } }
+    : { path: '/api/project/open', body: { path: a } }]);
+  await phone.finish({ snapshot: destination }, destination);
+  expect(pane.hidden).toBe(true);
+  expect(phone.input.value).toBe('Only send deliberately');
+  expect(phone.button('sendBtn').disabled).toBe(false);
+  expect(homeTap(phone.button('sendBtn'), 1090, 4)).toBe(false);
+  expect(phone.requests).toHaveLength(1);
+  expect(phone.input.value).toBe('Only send deliberately');
+  phone.button('sendBtn').click();
+  expect(phone.requests[1]).toEqual({
+    path: '/api/prompt',
+    body: { prompt: 'Only send deliberately', target: { ...chat, session_id: kind === 'session' ? id : null }, mode: 'plan' },
+  });
+});
+
+it.each(['new', 'resume', 'stop'])('guards the chat beneath the Home action after %s', async kind => {
+  const destination = kind === 'stop' ? { ...firstSnapshot(), busy: true, active_turn_id: firstTurn } : firstSnapshot();
+  const phone = await mount(kind === 'new' ? view() : destination);
+  phone.button('homeBtn').click();
+  const pane = phone.button('homePane');
+  homeTap(pane.querySelector<HTMLButtonElement>('.home-head-actions button')!, 1000);
+  if (kind === 'new') await phone.finish({ snapshot: destination, createdSessionId: id }, destination);
+  expect(pane.hidden).toBe(true);
+  const control = kind === 'stop' ? phone.button('stopBtn')
+    : frame.contentDocument!.querySelector<HTMLButtonElement>('.suggestion')!;
+  expect(control.disabled).toBe(false);
+  expect(homeTap(control, 1140, -5)).toBe(false);
+  expect(phone.requests.map(r => r.path)).toEqual(kind === 'new' ? ['/api/session/new'] : []);
+  expect(phone.input.value).toBe('');
+});
+
+it.each(['expired', 'moved', 'scrolled', 'edited', 'keyboard', 'switched'])(
+  'accepts a deliberate action after returning from Home (%s)', async kind => {
+    const phone = await mount(firstSnapshot());
+    phone.edit('Keep this');
+    const browser = frame.contentWindow as Window & typeof globalThis;
+    phone.button('homeBtn').click();
+    homeTap(phone.button('homePane').querySelector<HTMLButtonElement>('.home-head-actions button')!, 1000);
+    if (kind === 'scrolled') phone.input.dispatchEvent(new browser.Event('touchmove', { bubbles: true }));
+    if (kind === 'edited') phone.edit('Revised text');
+    if (kind === 'switched') {
+      await phone.change(view(a, other));
+      await phone.change(firstSnapshot());
+    }
+    const send = phone.button('sendBtn');
+    if (kind === 'keyboard') send.click();
+    else homeTap(send, kind === 'expired' ? 1401 : 1180, kind === 'moved' ? 25 : 0);
+    expect(phone.requests).toEqual([{
+      path: '/api/prompt',
+      body: { prompt: kind === 'edited' ? 'Revised text' : 'Keep this', target: chat, mode: 'plan' },
+    }]);
+  },
+);

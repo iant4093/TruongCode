@@ -157,6 +157,7 @@
     transcriptSig: null,
     navSig: null,
     homeSig: null,
+    homeTap: null,
     bannerSig: null,
     modelQuery: '',
     modelPendingId: null,
@@ -2391,10 +2392,44 @@
 
   /* ================================================================== views */
 
+  // A second tap on a Home row can reach Send, Stop or a starter once
+  // navigation replaces Home with the selected chat. Bind it to that
+  // destination only on success. A slow request must not extend the guard.
+  function homeTapOwner(snap) {
+    return JSON.stringify([draftKeyFor(snap), actionTarget(snap), snap && snap.session && snap.session.createdAt,
+      snap && snap.reasoningEffort, state.draftRevision]);
+  }
+
+  function forgetHomeTap() {
+    state.homeTap = null;
+  }
+
+  function guardHomeTap(event) {
+    var tap = state.homeTap;
+    forgetHomeTap();
+    if (!event.detail || event.button !== 0 || event.ctrlKey || event.metaKey ||
+        event.shiftKey || event.altKey || overlayContainer()) return;
+    if (state.view === 'home') {
+      if (!state.actionInFlight && homePane.contains(event.target) && event.target.closest && event.target.closest('button')) {
+        state.homeTap = { x: event.clientX, y: event.clientY, at: event.timeStamp };
+      }
+      return;
+    }
+    if (!tap || tap.owner !== homeTapOwner(snapshot()) || event.timeStamp < tap.at ||
+        event.timeStamp - tap.at > 400 || Math.hypot(event.clientX - tap.x, event.clientY - tap.y) > 24) return;
+    event.preventDefault();
+    event.stopPropagation();
+  }
+
   function setView(view, opts) {
     opts = opts || {};
     var next = view === 'home' ? 'home' : 'session';
     var previous = state.view;
+    if (state.homeTap && previous === 'home' && next === 'session' && !overlayContainer()) {
+      state.homeTap.owner = homeTapOwner(snapshot());
+    } else {
+      forgetHomeTap();
+    }
     state.view = next;
     updateHeader();
     renderNavigation();
@@ -3625,6 +3660,8 @@
     state.data = buildState(raw);
     state.epoch += 1;
     var snap = state.data.snapshot;
+    if (state.homeTap && (pendingPermissions().length ||
+        (state.homeTap.owner && state.homeTap.owner !== homeTapOwner(snap)))) forgetHomeTap();
     if (prevSnap && pickerOwner(prevSnap) !== pickerOwner(snap)) {
       closeModelSheet(false);
       closeVariantSheet(false);
@@ -3855,6 +3892,7 @@
   }
 
   function enterLoggedOut(notice) {
+    forgetHomeTap();
     state.authenticated = false;
     state.actionInFlight = null;
     state.epoch += 1;
@@ -4159,6 +4197,10 @@
       if (e.target === permissionOverlay) e.preventDefault();
     });
 
+    remoteApp.addEventListener('click', guardHomeTap, true);
+    remoteApp.addEventListener('touchmove', forgetHomeTap, { capture: true, passive: true });
+    remoteApp.addEventListener('wheel', forgetHomeTap, { capture: true, passive: true });
+
     // Composer
     promptInput.addEventListener('input', function () {
       recordDraftEdit();
@@ -4321,6 +4363,7 @@
   }
 
   function onGlobalKeydown(e) {
+    forgetHomeTap();
     if (!permissionOverlay.hidden && e.repeat && (e.key === 'Enter' || e.key === ' ')) {
       e.preventDefault();
       return;

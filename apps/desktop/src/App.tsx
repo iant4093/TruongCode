@@ -1060,7 +1060,7 @@ import {
   type SessionPreference,
   type SessionUiState,
 } from './lib/sessionState';
-import { MOVE_BUSY_HINT, moveSuccessToast } from './lib/moveSession';
+import { MOVE_BUSY_HINT, moveRecoveryBlock, moveSuccessToast } from './lib/moveSession';
 import {
   DELETE_UNDO_LABEL,
   SESSION_DELETED_TOAST,
@@ -13121,6 +13121,15 @@ export function App() {
   }
 
   // --- T89: move session to another project workspace / worktree -----------
+  function blockedByUnsentMove(s: AppState, sessionId: string) {
+    if (!s.rejected.length) return false;
+    const reason = moveRecoveryBlock(sessionId, closedOwner(s, sessionId),
+      s.board.activeSessionId, s.board.workspacePath, s.rejected);
+    if (!reason) return false;
+    pushToast('warning', reason);
+    return true;
+  }
+
   /**
    * Open the Move session dialog for `sessionId` (from the row kebab,
    * right-click menu, tab → Session actions or the top-bar ⋯ menu). The
@@ -13138,6 +13147,10 @@ export function App() {
       cur.stoppingSessionIds.includes(sessionId)
     ) {
       pushToast('info', MOVE_BUSY_HINT);
+      return;
+    }
+    if (blockedByUnsentMove(cur, sessionId)) {
+      if (proposal) void discardSessionMove(proposal.request_id).catch(() => undefined);
       return;
     }
     const returnToPrompt = proposal ? undefined : sessionActionReturn(anchor, sessionId);
@@ -13261,6 +13274,13 @@ export function App() {
       cur.stoppingSessionIds.includes(target.sessionId)
     ) {
       update((s) => ({ ...s, moveError: MOVE_BUSY_HINT }));
+      return;
+    }
+    // Recovery may have arrived while the destination was being reviewed.
+    // The dialog has marked this ticket submitted, so release it here.
+    if (blockedByUnsentMove(cur, target.sessionId)) {
+      void discardSessionMove(reviewId).catch(() => undefined);
+      closeMoveDialog();
       return;
     }
     const reviewed = inboxDraftOwners.current.get(target.sessionId);

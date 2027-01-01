@@ -2435,3 +2435,71 @@ it.each(['restore', 'append', 'send'])(
       expect(requests).toEqual([]);
     });
   });
+
+async function requestMove(id: string) {
+  await act(async () => {
+    host.querySelector('.session-row[data-session-id="' + id + '"]')!
+      .dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, button: 2 }));
+  });
+  await click(document.querySelector<HTMLButtonElement>('[data-session-action="move"]')!);
+}
+
+it.each(['active', 'background', 'other hold'])('protects a held follow-up before Move for %s', async kind => {
+  await remount(true);
+  await type('Private held text');
+  await attach();
+  await click(hold());
+  await finishHeld();
+  if (kind !== 'active') await pick(other.id);
+  await requestMove(kind === 'other hold' ? other.id : first.id);
+  expect(calls).not.toContain('move_session_targets');
+  expect(calls).not.toContain('move_session');
+  expect(host.textContent).toContain('Restore and save');
+  expect(host.querySelector('.toast')?.textContent).not.toContain('Private held text');
+  if (kind !== 'active') await pick(first.id);
+  await click(returnHeld());
+  expect(editor().value).toBe('Private held text');
+  expect(tray()).toHaveLength(1);
+  expect(sent()).toEqual([]);
+});
+
+it('protects a failed send and the newer draft independently before Move', async () => {
+  const previous = bridge.invoke;
+  let reject!: () => void;
+  bridge.invoke = async (name, args) => {
+    if (name !== 'send_prompt') return previous(name, args);
+    return new Promise((_, fail) => { reject = () => fail(Error('Synthetic failure')); });
+  };
+  await type('Earlier private message');
+  await act(async () => {
+    editor().focus();
+    editor().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  });
+  await type('Keep my new draft');
+  await act(async () => reject());
+  await requestMove(first.id);
+  expect(calls).not.toContain('move_session_targets');
+  expect(calls).not.toContain('move_session');
+  expect(host.textContent).toContain('Restore and save');
+  expect(editor().value).toBe('Keep my new draft');
+  expect(button('Discard unsent message')).toBeTruthy();
+});
+
+it('releases a proposed move when this chat still owns a held message', async () => {
+  const previous = bridge.invoke;
+  const discarded: unknown[] = [];
+  bridge.invoke = async (name, args) => {
+    if (name !== 'discard_session_move') return previous(name, args);
+    discarded.push(args);
+  };
+  await remount(true);
+  await act(async () => { window.dispatchEvent(new Event('focus')); });
+  await attach();
+  await click(hold());
+  displayed = { ...displayed, proposed_move: { request_id: 'suggested', session_id: first.id, destination: '/work/other' } };
+  await finishHeld();
+  expect(discarded).toEqual([{ reviewId: 'suggested' }]);
+  expect(calls).not.toContain('move_session_targets');
+  expect(returnHeld().disabled).toBe(false);
+  expect(sent()).toEqual([]);
+});
